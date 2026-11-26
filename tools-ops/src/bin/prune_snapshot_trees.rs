@@ -37,6 +37,11 @@
 //! → 505.0 MB（31.6%）。只改编码不改内容，因此**不清缓存**（hash 未变）；小于
 //! 4 KB 的树不压（压缩反而膨胀）。
 //!
+//! `--to-v3`：把树重写成**分层格式**——目录节点按内容寻址存 `tree-objects/`，
+//! 树文件只剩根指针。收益来自「相邻树共享未变子树」：实测某会话 151 棵扁平树
+//! 140 MB，而相邻两棵只差 1 条路径，因此只有「根到变更路径」上的节点是新的。
+//! 归属（`workdir`）原样透传：v1 树迁移后仍是「无归属」，回退行为不变。
+//!
 //! **重写不需要停服务**：树文件是原子写，与运行中的捕获互不损坏（最坏情况是某棵
 //! 「最新树」被本脚本的通用规则版覆盖，下一次捕获会写回精确版）。**`--gc` 必须
 //! 停服务**：标记-清扫与运行中的捕获有竞态（对象已写、树未落盘时会被判成孤儿），
@@ -51,7 +56,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use tianyan::common::error::{Result, TianyanError};
-use tianyan::snapshot::SnapshotManager;
+use tianyan::snapshot::{write_tree_v3, SnapshotManager};
 
 /// 通用排除目录名（与项目无关的构建产物 / 缓存 / 依赖目录，大小写不敏感）。
 const PRUNED_DIRS: &[&str] = &[
@@ -151,6 +156,8 @@ struct Stats {
     trees_scanned: usize,
     trees_rewritten: usize,
     trees_recompressed: usize,
+    /// 成功转成 v3 分层树的棵数（`--to-v3`）。
+    trees_converted: usize,
     trees_unchanged: usize,
     trees_failed: usize,
     entries_before: usize,
@@ -159,6 +166,14 @@ struct Stats {
     skipped_folded: usize,
     bytes_before: u64,
     bytes_after: u64,
+}
+/// 单次运行的开关（收成一个结构：`process_tree` 的形参已到 clippy 上限）。
+#[derive(Debug, Clone, Copy)]
+struct Options {
+    aggressive: bool,
+    recompress: bool,
+    to_v3: bool,
+    dry_run: bool,
 }
 
 #[tokio::main]
@@ -174,6 +189,7 @@ async fn run() -> Result<()> {
     let dry_run = args.iter().any(|a| a == "--dry-run");
     let aggressive = args.iter().any(|a| a == "--aggressive");
     let recompress = args.iter().any(|a| a == "--recompress");
+    let to_v3 = args.iter().any(|a| a == "--to-v3");
     let gc = args.iter().any(|a| a == "--gc");
     let data_dir_override: Option<PathBuf> = args
         .iter()
@@ -191,13 +207,14 @@ async fn run() -> Result<()> {
     println!("数据目录：{}", config.storage.data_dir.display());
     println!("快照根：{}", snap_root.display());
     println!(
-        "模式：{}  排除集：{}{}{}",
+        "模式：{}  排除集：{}{}{}{}",
         if dry_run {
             "dry-run（只读预览）"
         } else {
             "执行"
         },
         if aggressive { "aggressive" } else { "默认" },
+        if to_v3 { "  +v3 分层迁移" } else { "" },
         if recompress { "  +压缩迁移" } else { "" },
         match limit {
             Some(n) => format!("  限 {n} 棵树"),
@@ -222,12 +239,17 @@ async fn run() -> Result<()> {
         trees.len()
     );
 
-    let mgr = SnapshotManager::new(snap_root.clone(), snap_root.clone());
+    let tree_objects_root = snap_root.join("tree-objects");
+    let opts = Options {
+        aggressive,
+        recompress,
+        to_v3,
+        dry_run,
+    };
     let mut stats = Stats::default();
     let started = Instant::now();
     for (idx, path) in trees.iter().enumerate() {
-        if let Err(e) = process_tree(&mgr, path, aggressive, recompress, dry_run, &mut stats).await
-        {
+        if let Err(e) = process_tree(&tree_objects_root, path, &opts, &mut stats).await {
             stats.trees_failed += 1;
             eprintln!("  [跳过] {}：{e}", path.display());
         }
@@ -246,6 +268,7 @@ async fn run() -> Result<()> {
     println!("  扫描树文件：{}", stats.trees_scanned);
     println!("  重写：{}", stats.trees_rewritten);
     println!("  压缩迁移（仅改编码）：{}", stats.trees_recompressed);
+    println!("  转 v3 分层树：{}", stats.trees_converted);
     println!("  无需改动：{}", stats.trees_unchanged);
     println!("  失败/跳过：{}", stats.trees_failed);
     println!(
@@ -297,20 +320,17 @@ async fn run() -> Result<()> {
     Ok(())
 }
 
-/// 处理单个树文件：过滤 → 写回（原子写；内容无变化则跳过）。
+/// 处理单个树文件：过滤 →（可选）转 v3 → 写回（原子写；无变化且不迁移则跳过）。
 async fn process_tree(
-    mgr: &SnapshotManager,
+    objects_root: &Path,
     path: &Path,
-    aggressive: bool,
-    recompress: bool,
-    dry_run: bool,
+    opts: &Options,
     stats: &mut Stats,
 ) -> Result<()> {
-    let _ = mgr;
     let bytes_before = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     // 只改编码的迁移：明文 + 够大（≥ 4 KB 才值得压，小了反而膨胀）
     let needs_recompress =
-        recompress && !is_gzip_file(path) && bytes_before >= RECOMPRESS_MIN_BYTES;
+        opts.recompress && !is_gzip_file(path) && bytes_before >= RECOMPRESS_MIN_BYTES;
     let mut tree = SnapshotManager::read_tree_file(path).await?;
     stats.trees_scanned += 1;
     stats.bytes_before += bytes_before;
@@ -324,7 +344,7 @@ async fn process_tree(
     let mut pruned = 0usize;
     let mut folded = 0usize;
     for (rel, hash) in std::mem::take(&mut tree.files) {
-        match prune_entry(&rel, aggressive) {
+        match prune_entry(&rel, opts.aggressive) {
             Some(fold) => {
                 pruned += 1;
                 if can_carry_skipped && tree.skipped.insert(fold) {
@@ -338,15 +358,20 @@ async fn process_tree(
     }
     tree.files = keep;
 
-    if pruned == 0 && !needs_recompress {
+    if pruned == 0 && !needs_recompress && !opts.to_v3 {
         stats.trees_unchanged += 1;
         stats.entries_after += tree.files.len();
         stats.bytes_after += bytes_before;
         return Ok(());
     }
 
-    if !dry_run {
-        SnapshotManager::write_tree_file(path, &tree).await?;
+    if !opts.dry_run {
+        if opts.to_v3 {
+            write_tree_v3(path, objects_root, &tree).await?;
+            stats.trees_converted += 1;
+        } else {
+            SnapshotManager::write_tree_file(path, &tree).await?;
+        }
         stats.bytes_after += std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     } else {
         stats.bytes_after += bytes_before;
@@ -356,7 +381,7 @@ async fn process_tree(
     stats.entries_after += tree.files.len();
     if pruned > 0 {
         stats.trees_rewritten += 1;
-    } else {
+    } else if !opts.to_v3 {
         stats.trees_recompressed += 1;
     }
     Ok(())
@@ -387,7 +412,9 @@ fn collect_tree_files(snap_root: &Path) -> Vec<PathBuf> {
         if !dir.is_dir() {
             continue;
         }
-        for sub in ["trees", "redo"] {
+        // `after/` 是轮末树（产出物口径）：同样要参与排除集重写与 v3 迁移，
+        // 漏掉它会留下一批永不瘦身、永不迁移的树。
+        for sub in ["trees", "after", "redo"] {
             let Ok(entries) = std::fs::read_dir(dir.join(sub)) else {
                 continue;
             };

@@ -36,6 +36,25 @@
 //! （`prune_snapshot_trees` 重写树会 `clear_caches`），每次遍历都退化为「逐文件
 //! 读内容 + sha256」（该工作区 28 k 文件 / 7.6 GB 实测 6.5 s）。
 //!
+//! # 分层树（v3）：相同子树只存一份
+//!
+//! 扁平树每棵都是 `{路径 → hash}` 的全量清单：某会话 151 棵 140 MB，而相邻两棵
+//! 只差 1 条路径 —— 重复度极高。v3 把树拆成目录节点：
+//!
+//! - 节点 `{f: {名 → blob hash}, d: {名 → 子节点 hash}}`，按**内容寻址**存
+//!   `{root}/tree-objects/{前2位}/{hash}.json`（gzip）；
+//! - 树文件退化成指针 `{workdir?, root, skipped}`；
+//! - 用 `BTreeMap` 保证序列化确定性（键序固定 ⇒ 同内容同 hash ⇒ 去重才生效）。
+//!
+//! 实测（真实会话 10 棵相邻树 / 281,218 条目）：**11.69 MB → 1.09 MB（10.7×）**，
+//! 展开后条目数与转换前逐条一致。读取时展开成扁平 map（[`SnapshotManager::read_tree_file`]），
+//! diff / restore / GC 标记等消费方零改动。
+//!
+//! 存量 v1（裸 map）与 v2（带 `workdir`/`skipped`）仍照读，新捕获一律写 v3；
+//! 存量由 `tools-ops` 的 `prune_snapshot_trees --to-v3` 迁移。**v3 的 `workdir`
+//! 必须是 `Option`**：实测全库抽样 v1 : v2 ≈ 111 : 9，强制要求归属会让九成存量树
+//! 迁不动（而空间收益恰恰在那些大树上）。
+//!
 //! # 对象压缩（磁盘格式决策）
 //!
 //! 对象库中的字节自 **2026-08-06** 起以 gzip 流存储（`flate2` 默认压缩级别，
@@ -78,7 +97,7 @@
 //! 但必须经 [`RestoreReport`] 一路回报到前端——用户要知道「文件没回退干净」。
 //! 旧格式（v1 裸 `{path → hash}`）无归属证据，只保留一道数量上限兜底。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -233,6 +252,46 @@ pub(crate) struct TreeFileV2 {
     pub(crate) skipped: Vec<String>,
 }
 
+/// 分层树（**v3**）的目录节点：本层文件 + 子目录。
+///
+/// 这是「相同子树只存一份」的落点：节点按内容寻址（`tree-objects/{前2}/{hash}.json`），
+/// 相邻两棵树只差几处路径时，绝大多数节点字节相同 → 同一 hash → 只存一份。
+/// 实测某会话 151 棵扁平树 140 MB，而相邻两棵只差 1 条 —— 分层后只有「根到变更
+/// 路径」上那几个节点是新的，其余全部共享。
+///
+/// 用 `BTreeMap` 而**不是** `HashMap`：序列化必须确定性（键序固定），否则同一内容
+/// 会算出不同 hash，去重直接失效。
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DirNode {
+    /// 本层文件：`名字 → 内容 sha256`。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) f: BTreeMap<String, String>,
+    /// 子目录：`名字 → 节点内容 sha256`。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) d: BTreeMap<String, String>,
+}
+
+/// 快照树落盘格式（**v3**）：只存根指针，节点在 `tree-objects/`。
+///
+/// 树文件从「28 k 条扁平 map」退化成一行指针，读取时按需展开（见
+/// [`SnapshotManager::read_tree_file`]）。
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct TreeFileV3 {
+    /// 捕获时的工作目录（同 v2）。
+    ///
+    /// **可选**：`None` = 该树没有归属信息（v1 迁移而来）。这镜像 v1 的语义
+    /// （回退删除只受数量上限约束），因此迁移**不改变任何回退行为**；
+    /// 若强制要求 workdir，92.5% 的存量树（实测全库抽样：v1 111 / v2+ 9）
+    /// 会被挡在迁移之外——空间优化就只覆盖了个位数百分比。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) workdir: Option<String>,
+    /// 根目录节点 hash（节点文件：`tree-objects/{前2位}/{hash}.json`）。
+    pub(crate) root: String,
+    /// 捕获时未纳入快照的路径（同 v2）。
+    #[serde(default)]
+    pub(crate) skipped: Vec<String>,
+}
+
 /// 树文件解析（兼容 v1 裸 map）。
 ///
 /// 变体顺序即匹配优先级：v1 格式是 `{相对路径 → hash}`，v2 是
@@ -242,10 +301,24 @@ pub(crate) struct TreeFileV2 {
 #[derive(Debug, serde::Deserialize)]
 #[serde(untagged)]
 enum TreeFile {
+    /// 分层树（v3）：树文件只存根指针。
+    V3(TreeFileV3),
     /// 当前格式。
     V2(TreeFileV2),
     /// 0.x 旧格式：裸 `{path → hash}`。
     V1(SnapshotTree),
+}
+
+/// 树内容解析结果：v1/v2 内容已在内存，v3 只有指针（展开需要读节点文件）。
+enum ParsedTree {
+    /// v1 / v2：已完整。
+    Flat(LoadedTree),
+    /// v3：节点在 `tree-objects/`，按需展开。
+    Layered {
+        workdir: Option<String>,
+        root: String,
+        skipped: HashSet<String>,
+    },
 }
 
 /// 载入的快照树（统一 v1/v2 差异）。
@@ -459,6 +532,11 @@ pub(crate) type FileCache = HashMap<String, CachedFile>;
 pub struct GcStats {
     /// 删除的孤儿对象数。
     pub objects_removed: usize,
+    /// 删除的孤儿**分层树节点**数（v3）。
+    ///
+    /// 与 blob 分开统计：混进 `objects_removed` 会污染它的历史语义（那份计数
+    /// 一直是「内容对象」），且 v2 与 v3 树的对比统计会失真。
+    pub tree_nodes_removed: usize,
     /// 保留的对象数（`total_objects - objects_removed`）。
     pub objects_retained: usize,
     /// 删除的孤儿重做缓存文件数。
@@ -1032,6 +1110,7 @@ impl SnapshotManager {
         if !self.root.is_dir() {
             return Ok(GcStats {
                 objects_removed: 0,
+                tree_nodes_removed: 0,
                 objects_retained: 0,
                 cache_files_removed: 0,
                 total_objects: 0,
@@ -1043,6 +1122,9 @@ impl SnapshotManager {
 
         // ── 标记阶段：收集可达对象哈希 ────────────────────────────
         let mut reachable: HashSet<String> = HashSet::new();
+        // 分层树（v3）的目录节点引用：与 blob 分开记，因为清扫目录不同
+        // （`objects/` vs `tree-objects/`），混成一个集合会让两类哈希互相「保活」。
+        let mut node_reachable: HashSet<String> = HashSet::new();
         let mut session_dirs: Vec<PathBuf> = Vec::new();
 
         let mut root_entries = fs::read_dir(&self.root)
@@ -1054,7 +1136,12 @@ impl SnapshotManager {
             .map_err(|e| TianyanError::Custom(format!("snapshot: 遍历快照根目录失败: {e}")))?
         {
             let is_dir = entry.file_type().await.map(|t| t.is_dir()).unwrap_or(false);
-            if is_dir && entry.file_name().to_string_lossy() != "objects" {
+            let name = entry.file_name().to_string_lossy().to_string();
+            // `objects/` 与 `tree-objects/` 是**全局共享**的内容库，不是会话目录：
+            // 漏排除会让「空会话目录清理」把它们整个 `remove_dir_all` —— 表现是
+            // 一轮 GC 之后所有 v3 树都读不动（节点没了，而 `tree_nodes_removed`
+            // 还是 0，因为那是另一条路径删的）。
+            if is_dir && name != "objects" && name != TREE_OBJECTS_DIR {
                 session_dirs.push(entry.path());
             }
         }
@@ -1071,17 +1158,24 @@ impl SnapshotManager {
         let mut scan_ok = true;
         for session_dir in &session_dirs {
             let trees_dir = session_dir.join("trees");
-            if trees_dir.is_dir() && !collect_tree_hashes(&trees_dir, "", &mut reachable).await {
+            if trees_dir.is_dir()
+                && !collect_tree_hashes(&trees_dir, "", &mut reachable, &mut node_reachable).await
+            {
                 scan_ok = false;
             }
             // 轮末树（产出物口径）与回退锚点分目录存放，标记阶段必须一并扫描：
             // 漏掉会让它们引用的对象被判为孤儿回收，随后读树报「对象缺失」。
             let after_dir = session_dir.join("after");
-            if after_dir.is_dir() && !collect_tree_hashes(&after_dir, "", &mut reachable).await {
+            if after_dir.is_dir()
+                && !collect_tree_hashes(&after_dir, "", &mut reachable, &mut node_reachable).await
+            {
                 scan_ok = false;
             }
             let redo_dir = session_dir.join("redo");
-            if redo_dir.is_dir() && !collect_tree_hashes(&redo_dir, "tree-", &mut reachable).await {
+            if redo_dir.is_dir()
+                && !collect_tree_hashes(&redo_dir, "tree-", &mut reachable, &mut node_reachable)
+                    .await
+            {
                 scan_ok = false;
             }
         }
@@ -1091,6 +1185,7 @@ impl SnapshotManager {
             tracing::warn!("snapshot: 存在无法解析/读取的树文件，跳过本轮 GC 清扫（防误删活对象）");
             return Ok(GcStats {
                 objects_removed: 0,
+                tree_nodes_removed: 0,
                 objects_retained: 0,
                 cache_files_removed: 0,
                 total_objects: 0,
@@ -1104,6 +1199,16 @@ impl SnapshotManager {
         // ── 清扫阶段：删除不可达对象并清理空子目录 ──────────────────
         let mut objects_removed = 0usize;
         let mut total_objects = 0usize;
+        // 分层树节点（v3）：与 blob 同为内容寻址对象，但目录/后缀不同，单独清扫与
+        // 单独计数（`tree_nodes_removed`）——混进 `objects_removed` 会让既有口径
+        // （「内容对象」）失真。
+        let mut tree_nodes_removed = 0usize;
+        let tree_objects_dir = self.root.join(TREE_OBJECTS_DIR);
+        if tree_objects_dir.is_dir() {
+            let (removed, _total) =
+                sweep_hash_dir(&tree_objects_dir, ".json", &node_reachable).await;
+            tree_nodes_removed += removed;
+        }
         let objects_dir = self.root.join("objects");
         if objects_dir.is_dir() {
             let mut dir_entries = fs::read_dir(&objects_dir)
@@ -1211,6 +1316,7 @@ impl SnapshotManager {
 
         Ok(GcStats {
             objects_removed,
+            tree_nodes_removed,
             objects_retained: total_objects.saturating_sub(objects_removed),
             cache_files_removed,
             total_objects,
@@ -1256,7 +1362,8 @@ impl SnapshotManager {
             workdir: Some(Self::normalize_workdir(workdir).await),
             skipped,
         };
-        Self::write_tree_file(tree_path, &loaded).await?;
+        // v3：树文件只存根指针，节点落 `tree-objects/`（同内容跨树、跨会话共享）
+        write_tree_v3(tree_path, &self.root.join(TREE_OBJECTS_DIR), &loaded).await?;
 
         // 写入本轮缓存,供下一轮复用
         let cache_json = serde_json::to_string(&cache)
@@ -1270,10 +1377,15 @@ impl SnapshotManager {
         Ok(loaded.files)
     }
 
-    /// 读取任意树文件（`trees/*.json` / `redo/tree-*.json`），v1/v2 兼容。
+    /// 读取任意树文件（`trees/*.json` / `after/*.json` / `redo/tree-*.json`），
+    /// **v1 / v2 / v3 全兼容**。
     ///
     /// **运维工具的读取入口**（`tools-ops` 重写存量树）：解析只有
-    /// [`parse_tree_file`] 一处实现，工具不另写一份。
+    /// [`parse_tree_content`] 一处实现，工具不另写一份。
+    ///
+    /// v3 是分层树（树文件只存根指针）：这里负责把节点展开成扁平
+    /// `{path → hash}`，让 diff / restore / GC 标记等消费方不必各写一遍遍历。
+    /// 快照根由树文件路径反推（`{root}/{session}/{trees|after|redo}/{key}.json`）。
     ///
     /// 内容可能是 **gzip 压缩**的（[`Self::write_tree_file`] 对 ≥ 4 KB 的树压缩），
     /// 也可能是明文（旧树 / 小树）——按 [`GZIP_MAGIC`] 魔数识别，与对象库同一套口径。
@@ -1288,9 +1400,31 @@ impl SnapshotManager {
                 path.display()
             ))
         })?;
-        parse_tree_file(&content).map_err(|e| {
+        let parsed = parse_tree_content(&content).map_err(|e| {
             TianyanError::Custom(format!("snapshot: 解析树文件失败 {}: {e}", path.display()))
-        })
+        })?;
+        match parsed {
+            ParsedTree::Flat(tree) => Ok(tree),
+            ParsedTree::Layered {
+                workdir,
+                root,
+                skipped,
+            } => {
+                let snapshots_root = snapshots_root_of(path).ok_or_else(|| {
+                    TianyanError::Custom(format!(
+                        "snapshot: v3 树无法定位快照根（{}）",
+                        path.display()
+                    ))
+                })?;
+                let objects_root = snapshots_root.join(TREE_OBJECTS_DIR);
+                let files = expand_dir_nodes(&objects_root, &root).await?;
+                Ok(LoadedTree {
+                    files,
+                    workdir,
+                    skipped,
+                })
+            }
+        }
     }
 
     /// 写出树文件（原子写；捕获路径与运维工具共用）。
@@ -2231,6 +2365,51 @@ async fn prune_tree_dir(dir: &Path, keep: usize, keep_oldest: bool) -> usize {
     removed
 }
 
+/// 清扫一个「哈希分桶」目录（`{hash 前 2 位}/{hash}{ext}`）：删除不在 `reachable` 的项。
+///
+/// 返回 `(removed, total)`。`tree-objects/` 用它；`objects/` 有一段同构的历史实现
+/// （带额外的空子目录清理），暂不合并——两处同时改的风险高于收益。
+async fn sweep_hash_dir(dir: &Path, ext: &str, reachable: &HashSet<String>) -> (usize, usize) {
+    let mut removed = 0usize;
+    let mut total = 0usize;
+    let Ok(mut buckets) = fs::read_dir(dir).await else {
+        return (0, 0);
+    };
+    while let Ok(Some(bucket)) = buckets.next_entry().await {
+        if !bucket
+            .file_type()
+            .await
+            .map(|t| t.is_dir())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let bucket_path = bucket.path();
+        let Ok(mut files) = fs::read_dir(&bucket_path).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = files.next_entry().await {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(hash) = name.strip_suffix(ext) else {
+                continue;
+            };
+            total += 1;
+            if !reachable.contains(hash) {
+                match fs::remove_file(entry.path()).await {
+                    Ok(()) => removed += 1,
+                    Err(e) => tracing::warn!(
+                        error = %e, hash = %hash,
+                        "snapshot: GC 删除孤儿树节点失败"
+                    ),
+                }
+            }
+        }
+        // 桶空了就移除（非空时 remove_dir 失败属预期）
+        let _ = fs::remove_dir(&bucket_path).await;
+    }
+    (removed, total)
+}
+
 /// 目录下是否存在任何 `*.json` 文件（GC 判定会话目录是否仍持有数据）。
 async fn has_json_file(dir: &Path) -> bool {
     let Ok(mut entries) = fs::read_dir(dir).await else {
@@ -2252,7 +2431,12 @@ async fn has_json_file(dir: &Path) -> bool {
 ///
 /// 返回 `false` = 存在无法读取/解析的树文件（引用不完整）——调用方必须
 /// **放弃本轮清扫**：照常清扫会把该树引用的活对象判为孤儿并删除。
-async fn collect_tree_hashes(dir: &Path, prefix: &str, reachable: &mut HashSet<String>) -> bool {
+async fn collect_tree_hashes(
+    dir: &Path,
+    prefix: &str,
+    blob_reachable: &mut HashSet<String>,
+    node_reachable: &mut HashSet<String>,
+) -> bool {
     let Ok(mut entries) = fs::read_dir(dir).await else {
         tracing::warn!(?dir, "snapshot: GC 无法读取树目录（本轮清扫跳过）");
         return false;
@@ -2274,14 +2458,71 @@ async fn collect_tree_hashes(dir: &Path, prefix: &str, reachable: &mut HashSet<S
         if index.is_empty() {
             continue;
         }
-        // 读取与解析走 `read_tree_file`（v1/v2 兼容 + gzip/明文兼容）：标记阶段
+        // 解析走 `parse_tree_content`（v1/v2/v3 + gzip/明文统一入口）：标记阶段
         // 必须看到**压缩树**引用的对象，否则会把活对象判成孤儿（ADR-055 §6）。
-        match SnapshotManager::read_tree_file(&entry.path()).await {
-            Ok(tree) => reachable.extend(tree.files.into_values()),
+        //
+        // v3 还要额外把**目录节点**本身标记为可达——漏掉这一步，节点会被当孤儿
+        // 回收，随后整棵树读不动（表现为「对象缺失」而不是「树缺失」）。
+        let Ok(raw) = fs::read(entry.path()).await else {
+            return false;
+        };
+        let Ok(bytes) = read_object_bytes(&raw) else {
+            return false;
+        };
+        let Ok(content) = String::from_utf8(bytes) else {
+            return false;
+        };
+        match parse_tree_content(&content) {
+            Ok(ParsedTree::Flat(tree)) => {
+                blob_reachable.extend(tree.files.into_values());
+            }
+            Ok(ParsedTree::Layered { root, .. }) => {
+                let Some(snapshots_root) = dir.parent().and_then(Path::parent) else {
+                    tracing::warn!(?dir, "snapshot: 无法从树目录反推快照根（本轮清扫跳过）");
+                    return false;
+                };
+                let objects_root = snapshots_root.join(TREE_OBJECTS_DIR);
+                if !collect_layered_refs(&objects_root, &root, blob_reachable, node_reachable).await
+                {
+                    tracing::warn!(
+                        path = %name,
+                        "snapshot: 分层树节点无法读取/解析（本轮清扫跳过，防误删活对象）"
+                    );
+                    return false;
+                }
+            }
             Err(e) => {
                 tracing::warn!(path = %name, error = %e, "snapshot: 树文件无法读取/解析（本轮清扫跳过，防误删活对象）");
                 return false;
             }
+        }
+    }
+    true
+}
+
+/// 递归收集分层树引用的 **blob + 目录节点**（一次遍历两类都收，不读两遍）。
+///
+/// `node_reachable.insert` 返回 false 表示该节点已访问（多棵树共享节点是常态），
+/// 直接跳过——顺带把「内容寻址理论上不可能成环」变成实际上的防环。
+async fn collect_layered_refs(
+    objects_root: &Path,
+    root_hash: &str,
+    blob_reachable: &mut HashSet<String>,
+    node_reachable: &mut HashSet<String>,
+) -> bool {
+    let mut stack = vec![root_hash.to_string()];
+    while let Some(hash) = stack.pop() {
+        if !node_reachable.insert(hash.clone()) {
+            continue;
+        }
+        let Ok(node) = read_tree_node(objects_root, &hash).await else {
+            return false;
+        };
+        for blob in node.f.into_values() {
+            blob_reachable.insert(blob);
+        }
+        for child in node.d.into_values() {
+            stack.push(child);
         }
     }
     true
@@ -2293,18 +2534,191 @@ async fn collect_tree_hashes(dir: &Path, prefix: &str, reachable: &mut HashSet<S
 /// （restore / diff / redo / GC 标记）就会各自漂移——GC 曾因直接按
 /// `SnapshotTree` 解析而在 v2 树上永久跳过清扫。运维重写（`tools-ops`）同样
 /// 经它，`read_tree_file` 是文件级封装。
-pub fn parse_tree_file(content: &str) -> std::result::Result<LoadedTree, serde_json::Error> {
+fn parse_tree_content(content: &str) -> std::result::Result<ParsedTree, serde_json::Error> {
     match serde_json::from_str::<TreeFile>(content)? {
-        TreeFile::V2(v2) => Ok(LoadedTree {
+        TreeFile::V3(v3) => Ok(ParsedTree::Layered {
+            workdir: v3.workdir,
+            root: v3.root,
+            skipped: v3.skipped.into_iter().collect(),
+        }),
+        TreeFile::V2(v2) => Ok(ParsedTree::Flat(LoadedTree {
             files: v2.files,
             workdir: Some(v2.workdir),
             skipped: v2.skipped.into_iter().collect(),
-        }),
-        TreeFile::V1(files) => Ok(LoadedTree {
+        })),
+        TreeFile::V1(files) => Ok(ParsedTree::Flat(LoadedTree {
             files,
             workdir: None,
             skipped: HashSet::new(),
-        }),
+        })),
+    }
+}
+
+/// 解析为**已展开**的树（v1 / v2 专用）。
+///
+/// v3 只存根指针，展开要读 `tree-objects/` 下的节点文件（IO），因此那条路只走
+/// [`SnapshotManager::read_tree_file`]。这里明确报错而不是返回半成品：静默给出
+/// 空 `files` 会让回退把整个工作区都当成「目标树里没有」的删除候选。
+pub fn parse_tree_file(content: &str) -> std::result::Result<LoadedTree, serde_json::Error> {
+    match parse_tree_content(content)? {
+        ParsedTree::Flat(tree) => Ok(tree),
+        ParsedTree::Layered { .. } => Err(<serde_json::Error as serde::de::Error>::custom(
+            "snapshot: v3 分层树需读节点文件，请走 SnapshotManager::read_tree_file",
+        )),
+    }
+}
+
+/// 从树文件路径反推快照根目录。
+///
+/// 树文件固定位于 `{root}/{session}/{trees|after|redo}/{key}.json`（三级），
+/// 因此 `parent × 3`。`None` = 路径层级不符（v3 读不动时明确报错，不猜）。
+fn snapshots_root_of(tree_path: &Path) -> Option<PathBuf> {
+    let session_dir = tree_path.parent()?.parent()?;
+    session_dir.parent().map(Path::to_path_buf)
+}
+
+/// 分层树节点文件路径（`{objects_root}/{hash 前 2 位}/{hash}.json`）。
+fn tree_node_path(objects_root: &Path, hash: &str) -> PathBuf {
+    let prefix = hash.get(..2).unwrap_or("00");
+    objects_root.join(prefix).join(format!("{hash}.json"))
+}
+
+/// 分层树构建结果：`(根节点 hash, [(节点 hash, 节点 JSON 字节)])`。
+///
+/// 抽成类型别名是为了过 clippy 的 `type_complexity`（不是为了让调用方多认一个概念）。
+type DirNodeBuild = (String, Vec<(String, Vec<u8>)>);
+
+/// 扁平树 → 分层节点：逐层构建、后序序列化，返回 `(根节点 hash, 节点字节表)`。
+///
+/// 同内容节点天然同 hash（`BTreeMap` 保证键序固定），因此写侧按 hash 去重即可
+/// 让相邻两棵树共享全部未变子树。
+fn build_dir_nodes(files: &SnapshotTree) -> Result<DirNodeBuild> {
+    #[derive(Default)]
+    struct BuildNode {
+        files: BTreeMap<String, String>,
+        dirs: BTreeMap<String, BuildNode>,
+    }
+    fn emit(node: &BuildNode, out: &mut Vec<(String, Vec<u8>)>) -> Result<String> {
+        let mut dir = DirNode {
+            f: node.files.clone(),
+            d: BTreeMap::new(),
+        };
+        for (name, child) in &node.dirs {
+            let hash = emit(child, out)?;
+            dir.d.insert(name.clone(), hash);
+        }
+        let bytes = serde_json::to_vec(&dir)
+            .map_err(|e| TianyanError::Custom(format!("snapshot: 序列化目录节点失败: {e}")))?;
+        let hash = hex_sha256(&bytes);
+        out.push((hash.clone(), bytes));
+        Ok(hash)
+    }
+
+    let mut root = BuildNode::default();
+    for (path, hash) in files {
+        let mut cur = &mut root;
+        let mut segs = path.split('/').peekable();
+        while let Some(seg) = segs.next() {
+            if segs.peek().is_some() {
+                cur = cur.dirs.entry(seg.to_string()).or_default();
+            } else {
+                cur.files.insert(seg.to_string(), hash.clone());
+            }
+        }
+    }
+    let mut nodes = Vec::new();
+    let root_hash = emit(&root, &mut nodes)?;
+    Ok((root_hash, nodes))
+}
+
+/// 写一个目录节点（内容寻址：同 hash 已存在即跳过 —— 去重就是这一步）。
+async fn write_tree_node(objects_root: &Path, hash: &str, bytes: &[u8]) -> Result<()> {
+    let path = tree_node_path(objects_root, hash);
+    if path.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .await
+            .map_err(|e| TianyanError::Custom(format!("snapshot: 创建节点目录失败: {e}")))?;
+    }
+    let compressed = gzip_compress(bytes)?;
+    write_atomic_bytes(&path, &compressed).await
+}
+
+/// 读一个目录节点（gzip / 明文同一套魔数口径）。
+async fn read_tree_node(objects_root: &Path, hash: &str) -> Result<DirNode> {
+    let path = tree_node_path(objects_root, hash);
+    let raw = fs::read(&path).await.map_err(|e| {
+        TianyanError::Custom(format!(
+            "snapshot: 读取目录节点失败 {}: {e}",
+            path.display()
+        ))
+    })?;
+    let bytes = read_object_bytes(&raw)?;
+    serde_json::from_slice(&bytes).map_err(|e| {
+        TianyanError::Custom(format!(
+            "snapshot: 解析目录节点失败 {}: {e}",
+            path.display()
+        ))
+    })
+}
+
+/// 展开分层树：读根节点与全部子节点，拼回扁平 `{path → hash}`。
+///
+/// 用显式栈迭代而不是递归：目录深度由用户工作区决定，不为它冒栈溢出的风险。
+async fn expand_dir_nodes(objects_root: &Path, root_hash: &str) -> Result<SnapshotTree> {
+    let mut out = SnapshotTree::new();
+    let mut stack: Vec<(String, String)> = vec![(String::new(), root_hash.to_string())];
+    while let Some((prefix, hash)) = stack.pop() {
+        let node = read_tree_node(objects_root, &hash).await?;
+        for (name, blob) in node.f {
+            out.insert(join_rel(&prefix, &name), blob);
+        }
+        for (name, child) in node.d {
+            stack.push((join_rel(&prefix, &name), child));
+        }
+    }
+    Ok(out)
+}
+
+/// 相对路径拼接（空前缀 → 名字本身）。
+fn join_rel(prefix: &str, name: &str) -> String {
+    if prefix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{prefix}/{name}")
+    }
+}
+
+/// 写 v3 分层树：节点落 `objects_root`，树文件只存根指针。
+///
+/// 归属（`workdir`）**原样透传**，可为 `None`：v1 树没有归属信息，迁移时保持
+/// 「无归属」而不是编造一个——错归属会让回退删除被全量抑制，比「无信息 + 数量
+/// 上限」更糟（同 [`SnapshotManager::write_tree_file`] 的取舍）。
+pub async fn write_tree_v3(path: &Path, objects_root: &Path, tree: &LoadedTree) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .await
+            .map_err(|e| TianyanError::Custom(format!("snapshot: 创建树目录失败: {e}")))?;
+    }
+    let (root, nodes) = build_dir_nodes(&tree.files)?;
+    for (hash, bytes) in &nodes {
+        write_tree_node(objects_root, hash, bytes).await?;
+    }
+    let mut skipped: Vec<String> = tree.skipped.iter().cloned().collect();
+    skipped.sort_unstable();
+    let json = serde_json::to_string(&TreeFileV3 {
+        workdir: tree.workdir.clone(),
+        root,
+        skipped,
+    })
+    .map_err(|e| TianyanError::Custom(format!("snapshot: 序列化 v3 树失败: {e}")))?;
+    if json.len() >= TREE_COMPRESS_MIN_BYTES {
+        let compressed = gzip_compress(json.as_bytes())?;
+        write_atomic_bytes(path, &compressed).await
+    } else {
+        write_atomic(path, &json).await
     }
 }
 
@@ -2359,6 +2773,11 @@ const TREE_COMPRESS_MIN_BYTES: usize = 4096;
 
 /// 快照缓存指针文件名（每会话一份，供下一次捕获复用 mtime/size 缓存）。
 const LATEST_CACHE_FILE: &str = "latest.cache.json";
+
+/// 分层树节点目录名（相对快照根）：`{root}/tree-objects/{hash 前 2 位}/{hash}.json`。
+///
+/// 全局共享、不按会话分：节点按内容寻址，跨会话的同内容目录天然复用。
+const TREE_OBJECTS_DIR: &str = "tree-objects";
 
 /// 轮末树键后缀（`{anchor}_after`，落在 `{session}/after/`）。
 ///
@@ -4106,6 +4525,13 @@ mod tests {
         mgr.capture("s1", "0").await.unwrap();
 
         let tree_path = mgr.trees_dir("s1").join("0.json");
+        // 捕获路径自 v3 起写「指针树」（几十字节），这里显式走 v2 写入路径验证
+        // 「≥ 4 KB 压缩 + 读取/恢复/GC 全链路透明」这层兼容语义（运维工具重写
+        // 存量树时走的正是这条）。
+        let loaded = mgr.load_tree("s1", "0").await.unwrap();
+        SnapshotManager::write_tree_file(&tree_path, &loaded)
+            .await
+            .unwrap();
         let raw = std::fs::read(&tree_path).unwrap();
         assert_eq!(
             &raw[..2],
@@ -4129,6 +4555,79 @@ mod tests {
         let stats = mgr.gc().await.unwrap();
         assert_eq!(stats.objects_removed, 0, "压缩树引用的对象不得被判孤儿");
         assert_eq!(count_files(&mgr.root.join("objects")), before);
+    }
+
+    /// v3 分层树：树文件退化为指针，节点内容寻址跨树共享。
+    ///
+    /// 锁住空间优化的两个关键事实：① 树文件不再随工作区大小膨胀；② 相邻两棵树
+    /// **共享**未变子树（只改一个文件 → 只新增「根到该文件」路径上的节点）。
+    /// 反向注入「节点按随机/时间命名」→ 第二步的 `<= 4` 断言立刻红。
+    #[tokio::test]
+    async fn test_tree_v3_shares_nodes_between_captures() {
+        let (_dir, mgr) = setup().await;
+        for i in 0..60 {
+            write(&mgr.workdir, &format!("src/a/file_{i}.rs"), "same");
+            write(&mgr.workdir, &format!("src/b/file_{i}.rs"), "same");
+        }
+        mgr.capture("s1", "k0").await.unwrap();
+        let nodes_first = count_files(&mgr.root.join(TREE_OBJECTS_DIR));
+        assert!(nodes_first > 0, "应写出目录节点");
+
+        write(&mgr.workdir, "src/a/file_0.rs", "changed");
+        mgr.capture("s1", "k1").await.unwrap();
+        let nodes_second = count_files(&mgr.root.join(TREE_OBJECTS_DIR));
+        assert!(
+            nodes_second - nodes_first <= 4,
+            "只改一个文件应只新增少量节点（根 / src / src/a），实际 +{}",
+            nodes_second - nodes_first
+        );
+
+        let tree_bytes = std::fs::metadata(mgr.trees_dir("s1").join("k1.json"))
+            .unwrap()
+            .len();
+        assert!(
+            tree_bytes < 1024,
+            "v3 树文件应只是指针（实际 {tree_bytes} 字节）"
+        );
+
+        // 展开后仍是完整扁平树，且内容正确
+        let files = mgr.load_tree("s1", "k1").await.unwrap().files;
+        assert_eq!(files.len(), 120, "展开后条目数不变");
+        assert_ne!(
+            files.get("src/a/file_0.rs"),
+            files.get("src/a/file_1.rs"),
+            "改过的文件哈希必须不同"
+        );
+    }
+
+    /// v3 节点在 GC 里必须被正确标记与回收：
+    /// ① 树仍引用时**不得删**（漏标记的症状是「树读不动 + 对象缺失」，不是「树缺失」）；
+    /// ② 树被删后**应回收**（否则节点永久累积）。
+    #[tokio::test]
+    async fn test_gc_keeps_live_tree_nodes_and_collects_orphans() {
+        let (_dir, mgr) = setup().await;
+        write(&mgr.workdir, "a/b/c.txt", "x");
+        mgr.capture("s1", "k0").await.unwrap();
+        let nodes_dir = mgr.root.join(TREE_OBJECTS_DIR);
+        let nodes_before = count_files(&nodes_dir);
+        assert!(nodes_before > 0, "分层树应写出节点");
+
+        // ① 活树引用 → 节点全部存活
+        let stats = mgr.gc().await.unwrap();
+        assert_eq!(stats.tree_nodes_removed, 0, "活树引用的节点不得被回收");
+        assert_eq!(count_files(&nodes_dir), nodes_before);
+        // 树仍可读（节点没被删）
+        assert_eq!(mgr.load_tree("s1", "k0").await.unwrap().files.len(), 1);
+
+        // ② 删掉树 → 节点变孤儿，下一轮回收
+        std::fs::remove_file(mgr.trees_dir("s1").join("k0.json")).unwrap();
+        let stats = mgr.gc().await.unwrap();
+        assert_eq!(
+            stats.tree_nodes_removed, nodes_before,
+            "孤儿节点应被回收（实际 {}）",
+            stats.tree_nodes_removed
+        );
+        assert_eq!(count_files(&nodes_dir), 0);
     }
 
     /// 明文（未压缩）树仍可读：迁移期是混合存储，旧树不迁移也必须能工作。
