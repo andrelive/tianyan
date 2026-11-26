@@ -609,6 +609,26 @@ pub struct ChangedPath {
     pub size: u64,
 }
 
+/// 遍历当前工作区的**只读**上下文（`walk_current` 的输入集合）。
+///
+/// 收成结构而不是继续加形参：这四项语义上是一体的（「拿什么依据判断未变更」），
+/// 而且是 clippy `too_many_arguments` 的边界。
+struct WalkContext<'a> {
+    /// 上一次捕获写下的 mtime/size 缓存（`None` = 全量读内容重算哈希）。
+    prev_cache: Option<&'a FileCache>,
+    /// git 忽略清单（相对路径，目录不展开子项）。
+    ignored: &'a HashSet<String>,
+    /// racy 判据的时刻 T（cache 写入时刻）。
+    snapshot_at_ns: Option<u128>,
+    /// 是否逐文件校验「对象仍存在」。
+    ///
+    /// `true`：捕获 / 恢复 / diff 路径 —— 那里「对象已回收却复用 hash」会让恢复
+    /// 误判「未变更」而不写回内容，或让 diff 读对象失败。
+    /// `false`：`changed_paths` 的比对路径 —— 产物只有 path/status/size，hash
+    /// 比较纯内存、不读对象；这一档省掉 28 k 次额外 stat（实测占该路耗时的一半）。
+    verify_objects: bool,
+}
+
 impl SnapshotManager {
     /// 创建快照管理器。
     ///
@@ -787,9 +807,12 @@ impl SnapshotManager {
                 &self.workdir,
                 "",
                 &mut current,
-                prev_cache.as_ref(),
-                &ignored,
-                snapshot_at_ns,
+                &WalkContext {
+                    prev_cache: prev_cache.as_ref(),
+                    ignored: &ignored,
+                    snapshot_at_ns,
+                    verify_objects: true,
+                },
             )
             .await?;
         }
@@ -933,9 +956,14 @@ impl SnapshotManager {
                 &self.workdir,
                 "",
                 &mut scan,
-                prev_cache.as_ref(),
-                &ignored,
-                snapshot_at_ns,
+                &WalkContext {
+                    prev_cache: prev_cache.as_ref(),
+                    ignored: &ignored,
+                    snapshot_at_ns,
+                    // 只做「树 vs 当前工作区」比对：不产生新树，也不读对象内容，
+                    // 因此不必逐文件校验对象存在性。
+                    verify_objects: false,
+                },
             )
             .await?;
         }
@@ -1508,9 +1536,12 @@ impl SnapshotManager {
                     workdir,
                     "",
                     &mut scanned,
-                    prev_cache,
-                    &ignored,
-                    snapshot_at_ns,
+                    &WalkContext {
+                        prev_cache,
+                        ignored: &ignored,
+                        snapshot_at_ns,
+                        verify_objects: true,
+                    },
                 )
                 .await?;
                 scanned.tree
@@ -1759,9 +1790,7 @@ impl SnapshotManager {
         dir: &Path,
         prefix: &str,
         scan: &mut CurrentScan,
-        prev_cache: Option<&FileCache>,
-        ignored: &HashSet<String>,
-        snapshot_at_ns: Option<u128>,
+        ctx: &WalkContext<'_>,
     ) -> Result<()> {
         // 一个目录**一次调度**（与 `walk_and_capture` 同一手法，见 `read_dir_stat`）
         let entries = read_dir_stat(dir).await?;
@@ -1771,33 +1800,25 @@ impl SnapshotManager {
             } else {
                 format!("{}/{}", prefix, entry.name)
             };
-            if self.is_excluded(&entry.name) || path_under(&rel, ignored) {
+            if self.is_excluded(&entry.name) || path_under(&rel, ctx.ignored) {
                 continue;
             }
 
             if entry.is_dir {
-                Box::pin(self.walk_current(
-                    &entry.path,
-                    &rel,
-                    scan,
-                    prev_cache,
-                    ignored,
-                    snapshot_at_ns,
-                ))
-                .await?;
+                Box::pin(self.walk_current(&entry.path, &rel, scan, ctx)).await?;
             } else if entry.is_file {
                 if entry.len > self.max_file_bytes {
                     continue;
                 }
                 let mtime_ns = entry.mtime_ns;
                 // 命中缓存：同 mtime(纳秒) + 同 size → 复用哈希，不读内容
-                if let Some(prev) = prev_cache.and_then(|c| c.get(&rel)) {
+                if let Some(prev) = ctx.prev_cache.and_then(|c| c.get(&rel)) {
                     // 对象缺失时**不能**复用（同 `walk_and_capture` 的判据）：否则
                     // 「当前工作区内容 == 目标树」的判定会用两个都失效的 hash 成立，
                     // 掩盖「对象其实已被回收」的事实（diff 随后读对象失败）。
                     // 是否信任缓存由 racy 判据决定（见 `can_trust_cached`）。
-                    if can_trust_cached(prev, entry.len, mtime_ns, snapshot_at_ns)
-                        && self.object_path(&prev.hash).exists()
+                    if can_trust_cached(prev, entry.len, mtime_ns, ctx.snapshot_at_ns)
+                        && (!ctx.verify_objects || self.object_path(&prev.hash).exists())
                     {
                         scan.insert(rel, prev.hash.clone(), entry.len, mtime_ns);
                         continue;
