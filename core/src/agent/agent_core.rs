@@ -696,11 +696,20 @@ impl Agent {
             return;
         };
         let workdir_label = workdir.display().to_string();
-        match sm
-            .with_workdir(workdir)
-            .changed_paths(session_id, anchor)
-            .await
-        {
+        let mgr = sm.with_workdir(workdir);
+        // 轮末捕获「本轮结束」这一时刻的树（键 `{anchor}.after`）：树链由此补齐，
+        // 「这一轮改了哪些文件」成为纯树对树 diff（28 k 条目实测 27 ms），不再
+        // 需要重新感知工作区（同规模工作区实测 6.5 s）。
+        // 捕获失败时下游 diff 得到 `not_found` → 展示侧回退扫描口径（不中断）。
+        let after = SnapshotManager::after_key(anchor);
+        if let Err(e) = mgr.capture(session_id, &after).await {
+            tracing::warn!(
+                error = %e,
+                session = %session_id,
+                "轮末快照捕获失败（产出物将退化为全量扫描）"
+            );
+        }
+        match mgr.diff_trees(session_id, anchor, &after).await {
             Ok(files) => {
                 let artifacts = TurnArtifacts {
                     anchor_message_id: anchor.to_string(),
@@ -758,7 +767,25 @@ impl Agent {
         let mgr = sm.with_workdir(workdir.clone());
         let files = match next_anchor {
             Some(next) => mgr.diff_trees(session_id, anchor, next).await?,
-            None => mgr.changed_paths(session_id, anchor).await?,
+            None => {
+                // 最近一轮：优先读轮末树（[`SnapshotManager::after_key`]）——常态
+                // 路径，只读两份索引，与工作区大小无关。缺失（进程在轮末崩溃 /
+                // 该轮早于轮末捕获机制）才回退到「树 vs 当前工作区」的扫描，
+                // 那条路与工作区大小成正比（28 k 文件实测 6.5 s）。
+                let after = SnapshotManager::after_key(anchor);
+                match mgr.diff_trees(session_id, anchor, &after).await {
+                    Ok(files) => files,
+                    Err(e) if e.is_not_found() => {
+                        tracing::warn!(
+                            session = %session_id,
+                            anchor = %anchor,
+                            "缺轮末树，产出物退化为全量扫描（每轮首次打开发生一次）"
+                        );
+                        mgr.changed_paths(session_id, anchor).await?
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
         };
         Ok(TurnArtifacts {
             anchor_message_id: anchor.to_string(),

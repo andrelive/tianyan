@@ -9,6 +9,33 @@
 //!   恢复差异文件、删除快照中不存在的新增文件
 //! - **排除规则**：`.git`、`node_modules`、`target` 等大目录与超大文件不纳入快照
 //!
+//! # 树链：一个时刻一棵树，连起来就是历史
+//!
+//! | 目录 | 键 | 语义 | 用途 | 保留策略 |
+//! |------|-----|------|------|----------|
+//! | `trees/` | `{消息 id}` | 该轮**开始前**的工作区 | 回退锚点（回退到该消息之前） | 最老 1 棵 + 最近 N 棵 |
+//! | `after/` | `{消息 id}_after` | 该轮**结束后**的工作区 | 「这一轮改了哪些文件」 | 最近 N 棵 |
+//!
+//! 「第 i 轮改了什么」= [`SnapshotManager::diff_trees`]（轮前树, 轮末树）—— 纯读
+//! 两份索引（28 k 条目实测 27 ms），与工作区大小无关。**不要**改用「树 vs 当前
+//! 工作区」表达同一件事：后者必须先重新感知整个工作区（同规模实测 6.5 s），
+//! 等于把回退预览的成本搬进打开会话的路径。
+//!
+//! 轮末树单独放 `after/` 是因为保留策略不同（它不是回退锚点，可以更早丢）；
+//! 混在 `trees/` 里按棵数裁剪会删掉某轮的轮前树却留下它的轮末树 —— 回退断链，
+//! 同时把可回退轮数凭空腰斩。
+//!
+//! 缺轮末树（进程在轮末崩溃 / 该轮早于本机制）时，展示侧回退到「树 vs 当前
+//! 工作区」的扫描（`not_found` 是那条分支的信号），并顺带把扫描结果写回缓存。
+//!
+//! # mtime/size 缓存（Git `index` 同款）
+//!
+//! `{session}/latest.cache.json` 记 `{path → (mtime_ns, size, hash)}`，供下一次
+//! 遍历短路（判据见 [`can_trust_cached`] 的 racy 窗口）。**捕获与扫描都写它**：
+//! [`SnapshotManager::changed_paths`] 全量扫完即写回 —— 否则运维工具清掉缓存后
+//! （`prune_snapshot_trees` 重写树会 `clear_caches`），每次遍历都退化为「逐文件
+//! 读内容 + sha256」（该工作区 28 k 文件 / 7.6 GB 实测 6.5 s）。
+//!
 //! # 对象压缩（磁盘格式决策）
 //!
 //! 对象库中的字节自 **2026-08-06** 起以 gzip 流存储（`flate2` 默认压缩级别，
@@ -170,12 +197,19 @@ pub(crate) struct CurrentScan {
     pub(crate) tree: SnapshotTree,
     /// 相对路径 → 字节数（`tree` 的子集：只含本次扫到的文件）。
     pub(crate) sizes: HashMap<String, u64>,
+    /// 相对路径 → mtime（纳秒；`tree` 的子集）。
+    ///
+    /// 扫描时已经为 racy 判据取过它，顺手记下来即可把整次扫描原样落盘为
+    /// 下一轮的 mtime/size 缓存（见 [`SnapshotManager::persist_scan_cache`]）——
+    /// 这是「一次全量感知换此后只 stat」的唯一途径。
+    pub(crate) mtimes: HashMap<String, u128>,
 }
 
 impl CurrentScan {
-    /// 记一个文件（哈希与大小同时落，避免两个表各自漏项）。
-    fn insert(&mut self, path: String, hash: String, size: u64) {
+    /// 记一个文件（哈希 / 大小 / mtime 同时落，避免三个表各自漏项）。
+    fn insert(&mut self, path: String, hash: String, size: u64, mtime_ns: u128) {
         self.sizes.insert(path.clone(), size);
+        self.mtimes.insert(path.clone(), mtime_ns);
         self.tree.insert(path, hash);
     }
 }
@@ -581,11 +615,13 @@ impl SnapshotManager {
             return Ok(());
         }
 
-        let trees_dir = self.trees_dir(session_id);
-        fs::create_dir_all(&trees_dir)
-            .await
-            .map_err(|e| TianyanError::Custom(format!("snapshot: 创建快照树目录失败: {e}")))?;
-        let tree_path = trees_dir.join(format!("{}.json", sanitize_key(anchor_message_id)));
+        // 目录按键后缀选（轮末树 → `after/`，回退锚点 → `trees/`），见 [`Self::tree_path`]
+        let tree_path = self.tree_path(session_id, anchor_message_id);
+        if let Some(parent) = tree_path.parent() {
+            fs::create_dir_all(parent)
+                .await
+                .map_err(|e| TianyanError::Custom(format!("snapshot: 创建快照树目录失败: {e}")))?;
+        }
         // 缓存复用：单一 latest 指针（键不再是递增编号，无法靠"上一号"定位上一轮
         // 缓存）。放在 trees/ 之外，避免 GC 的树收集把它当作快照树解析。
         let cache_path = self.latest_cache_path(session_id);
@@ -800,6 +836,11 @@ impl SnapshotManager {
     /// * 会话 ID 非法、树缺失（已被 GC）或工作区遍历失败时返回 `TianyanError`。
     pub async fn changed_paths(&self, session_id: &str, key: &str) -> Result<Vec<ChangedPath>> {
         self.validate_session_id(session_id)?;
+        // 本次扫描的开始时刻：写回缓存前用它判断「缓存是否已被更新的扫描覆盖」。
+        let scan_started_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
         let tree = self.load_tree(session_id, key).await?;
         let mut scan = CurrentScan::default();
         if self.workdir.exists() {
@@ -847,7 +888,54 @@ impl SnapshotManager {
             }
         }
         out.sort_by(|a, b| a.path.cmp(&b.path));
+        // 扫描结果写回 mtime/size 缓存（Git `status` 刷新 `.git/index` 同款）：
+        // 本次是全量感知，(mtime, size, hash) 正是下一轮短路所需的全部依据。
+        // 缓存缺失（被运维工具清掉 / 该会话首次扫描）时，这一步把「下次还要全读
+        // 内容」补成「下次只 stat」——打开会话的 6.5 s 由此降为秒级。
+        self.persist_scan_cache(session_id, &scan, scan_started_ns)
+            .await;
         Ok(out)
+    }
+
+    /// 把一次「当前工作区扫描」的结果落盘为 mtime/size 缓存（覆盖写）。
+    ///
+    /// 与 [`Self::capture`] 写的是同一种事实（`{path → (mtime_ns, size, hash)}`）：
+    /// 扫描侧本来就算出了这三项，不落盘就等于让下一次遍历从零再读一遍 7.6 GB。
+    /// 语义对齐 Git 的 `index`（覆盖写、纯优化、可随时丢弃）。
+    ///
+    /// `started_ns` 是本次扫描的起点：若缓存文件的 mtime 比它还新，说明期间有
+    /// 另一次捕获写过更新的快照，本次结果可能偏旧——直接跳过，让新缓存留着。
+    async fn persist_scan_cache(&self, session_id: &str, scan: &CurrentScan, started_ns: u128) {
+        if scan.mtimes.is_empty() {
+            return;
+        }
+        let cache_path = self.latest_cache_path(session_id);
+        if let Some(written_ns) = cache_write_time_ns(&cache_path).await {
+            if written_ns > started_ns {
+                return;
+            }
+        }
+        let mut cache: FileCache = HashMap::with_capacity(scan.tree.len());
+        for (path, hash) in &scan.tree {
+            let (Some(size), Some(mtime_ns)) = (scan.sizes.get(path), scan.mtimes.get(path)) else {
+                continue;
+            };
+            cache.insert(
+                path.clone(),
+                CachedFile {
+                    mtime_ns: *mtime_ns,
+                    size: *size,
+                    hash: hash.clone(),
+                },
+            );
+        }
+        let Ok(json) = serde_json::to_string(&cache) else {
+            return;
+        };
+        if let Err(e) = write_atomic(&cache_path, &json).await {
+            // 缓存是纯优化：写失败只降级，不影响本次结果。
+            tracing::debug!(error = %e, "snapshot: 写回 mtime/size 缓存失败（忽略）");
+        }
     }
 
     /// 比较两棵快照树，列出 `b` 相对 `a` 的净变更（历史轮产出物口径）。
@@ -986,6 +1074,12 @@ impl SnapshotManager {
             if trees_dir.is_dir() && !collect_tree_hashes(&trees_dir, "", &mut reachable).await {
                 scan_ok = false;
             }
+            // 轮末树（产出物口径）与回退锚点分目录存放，标记阶段必须一并扫描：
+            // 漏掉会让它们引用的对象被判为孤儿回收，随后读树报「对象缺失」。
+            let after_dir = session_dir.join("after");
+            if after_dir.is_dir() && !collect_tree_hashes(&after_dir, "", &mut reachable).await {
+                scan_ok = false;
+            }
             let redo_dir = session_dir.join("redo");
             if redo_dir.is_dir() && !collect_tree_hashes(&redo_dir, "tree-", &mut reachable).await {
                 scan_ok = false;
@@ -1102,8 +1196,9 @@ impl SnapshotManager {
         let mut session_dirs_removed = 0usize;
         for session_dir in &session_dirs {
             let has_trees = has_json_file(&session_dir.join("trees")).await;
+            let has_after = has_json_file(&session_dir.join("after")).await;
             let has_redo = has_json_file(&session_dir.join("redo")).await;
-            if has_trees || has_redo {
+            if has_trees || has_after || has_redo {
                 continue;
             }
             match fs::remove_dir_all(session_dir).await {
@@ -1377,9 +1472,7 @@ impl SnapshotManager {
     }
 
     async fn load_tree(&self, session_id: &str, key: &str) -> Result<LoadedTree> {
-        let tree_path = self
-            .trees_dir(session_id)
-            .join(format!("{}.json", sanitize_key(key)));
+        let tree_path = self.tree_path(session_id, key);
         // 存在性单独判：`not_found` 是「该锚点无快照 → 只回退消息」的分支信号，
         // 不能与「解析失败」混为一谈。读取与解析统一走 `read_tree_file`
         // （gzip / 明文兼容）。
@@ -1572,12 +1665,12 @@ impl SnapshotManager {
                     if can_trust_cached(prev, entry.len, mtime_ns, snapshot_at_ns)
                         && self.object_path(&prev.hash).exists()
                     {
-                        scan.insert(rel, prev.hash.clone(), entry.len);
+                        scan.insert(rel, prev.hash.clone(), entry.len, mtime_ns);
                         continue;
                     }
                 }
                 if let Ok(bytes) = fs::read(&entry.path).await {
-                    scan.insert(rel, hex_sha256(&bytes), entry.len);
+                    scan.insert(rel, hex_sha256(&bytes), entry.len, mtime_ns);
                 }
             }
         }
@@ -1897,12 +1990,50 @@ impl SnapshotManager {
     fn trees_dir(&self, session_id: &str) -> PathBuf {
         self.root.join(session_id).join("trees")
     }
+
+    /// 轮末树目录（`{root}/{session_id}/after/`）：只服务「这一轮改了哪些文件」。
+    ///
+    /// 与 `trees/` 分开放的理由是**保留策略不同**：`trees/` 是回退锚点，按
+    /// 「最老 1 棵 + 最近 N 棵」裁剪；而轮末树只服务最近一页消息的产出物展示，
+    /// 可以更早丢弃。混在一个目录里会让按棵数裁剪把某一轮的轮前树删掉、却留下
+    /// 它的轮末树（回退断链），且保留轮数被凭空腰斩。
+    fn after_dir(&self, session_id: &str) -> PathBuf {
+        self.root.join(session_id).join("after")
+    }
+
+    /// 树文件路径：轮末树进 `after/`，其余（回退锚点）进 `trees/`。
+    ///
+    /// 目录选择只由键后缀决定（[`AFTER_KEY_SUFFIX`]），读写共用这一处，
+    /// 避免 `load_tree` 与 `capture` 各拼一次路径。
+    fn tree_path(&self, session_id: &str, key: &str) -> PathBuf {
+        let dir = if key.ends_with(AFTER_KEY_SUFFIX) {
+            self.after_dir(session_id)
+        } else {
+            self.trees_dir(session_id)
+        };
+        dir.join(format!("{}.json", sanitize_key(key)))
+    }
+
     /// 快照缓存指针路径（`{root}/{session_id}/latest.cache.json`）。
     ///
     /// 放在 `trees/` 之外：GC 的树收集会遍历 `trees/` 下所有 `*.json` 并尝试
     /// 解析为快照树，缓存文件（另一种结构）会被误当树解析。
     fn latest_cache_path(&self, session_id: &str) -> PathBuf {
         self.root.join(session_id).join(LATEST_CACHE_FILE)
+    }
+
+    /// 轮末树键（`{anchor}.after`）：该轮**处理完成**后的工作区状态。
+    ///
+    /// 与轮前树（键 `{anchor}`，同一 anchor）构成树链上相邻的两个时刻：
+    /// 「第 i 轮改了哪些文件」= `diff_trees({anchor}, {anchor}.after)` —— 纯读两份
+    /// 索引（实测 28 k 条目 ≈ 27 ms），与工作区大小无关；打开会话任意多次都不会
+    /// 触发「重新感知工作区」的全量扫描。
+    ///
+    /// 为什么成对而不是只留轮末：轮前树是**回退锚点**（回退到该消息之前），
+    /// 语义不能变；轮末树只服务「这一轮改了什么」。两者各自是独立时刻，
+    /// 键上带 `.after` 后缀即可共存，无需迁移存量树。
+    pub fn after_key(anchor_message_id: &str) -> String {
+        format!("{anchor_message_id}{AFTER_KEY_SUFFIX}")
     }
 
     fn object_path(&self, hash: &str) -> PathBuf {
@@ -2040,52 +2171,63 @@ async fn purge_expired_redo(session_dirs: &[PathBuf], ttl: std::time::Duration) 
 ///
 /// `keep == 0` 表示不限制（配置里显式关闭）。
 async fn prune_old_trees(session_dirs: &[PathBuf], keep: usize) -> usize {
-    if keep == 0 {
-        return 0;
-    }
     let mut removed = 0usize;
     for session_dir in session_dirs {
-        let trees_dir = session_dir.join("trees");
-        if !trees_dir.is_dir() {
+        // 回退锚点：**最老 1 棵（会话起点）+ 最近 keep 棵**——最老那棵是回退到
+        // 第一轮之前的唯一证据，必须无条件保留。
+        removed += prune_tree_dir(&session_dir.join("trees"), keep, true).await;
+        // 轮末树：只服务最近几页的产出物展示（不是回退锚点），只留最近 keep 棵。
+        removed += prune_tree_dir(&session_dir.join("after"), keep, false).await;
+    }
+    removed
+}
+
+/// 按棵数裁剪一个树目录（`keep == 0` = 不限）。
+///
+/// `keep_oldest` 决定是否额外保留最老一棵：`trees/` 需要（会话起点锚点），
+/// `after/` 不需要。分开成两个目录正是为了让这条差异表达得直白——混在一个
+/// 目录里按棵数裁剪，会把某一轮的轮前树删掉却留下它的轮末树（回退断链），
+/// 同时把可回退轮数凭空腰斩。
+async fn prune_tree_dir(dir: &Path, keep: usize, keep_oldest: bool) -> usize {
+    if keep == 0 || !dir.is_dir() {
+        return 0;
+    }
+    let Ok(mut entries) = fs::read_dir(dir).await else {
+        return 0;
+    };
+    let mut files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let name = entry.file_name().to_string_lossy().to_string();
+        // 缓存指针（`{index}.cache.json`）不是树
+        if !name.ends_with(".json") || name.ends_with(".cache.json") {
             continue;
         }
-        let Ok(mut entries) = fs::read_dir(&trees_dir).await else {
+        let Ok(meta) = entry.metadata().await else {
             continue;
         };
-        let mut files: Vec<(PathBuf, std::time::SystemTime)> = Vec::new();
-        while let Ok(Some(entry)) = entries.next_entry().await {
-            let name = entry.file_name().to_string_lossy().to_string();
-            // 缓存指针（`{index}.cache.json`）不是树
-            if !name.ends_with(".json") || name.ends_with(".cache.json") {
-                continue;
-            }
-            let Ok(meta) = entry.metadata().await else {
-                continue;
-            };
-            files.push((
-                entry.path(),
-                meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
-            ));
-        }
-        // 除最老 1 棵外还有余量才需要裁剪
-        if files.len() <= keep + 1 {
-            continue;
-        }
-        files.sort_by_key(|f| f.1);
-        // 保留：第 0 棵（会话起点）+ 最后 keep 棵；删除中间那段
-        let drop_count = files.len() - keep - 1;
-        for (path, _) in files.iter().skip(1).take(drop_count) {
-            if fs::remove_file(path).await.is_ok() {
-                removed += 1;
-            }
-        }
-        tracing::debug!(
-            session = %session_dir.display(),
-            kept = keep + 1,
-            dropped = drop_count,
-            "snapshot: 清理超龄快照树"
-        );
+        files.push((
+            entry.path(),
+            meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH),
+        ));
     }
+    let reserved = usize::from(keep_oldest);
+    if files.len() <= keep + reserved {
+        return 0;
+    }
+    files.sort_by_key(|f| f.1);
+    let drop_count = files.len() - keep - reserved;
+    let mut removed = 0usize;
+    for (path, _) in files.iter().skip(reserved).take(drop_count) {
+        if fs::remove_file(path).await.is_ok() {
+            removed += 1;
+        }
+    }
+    tracing::debug!(
+        dir = %dir.display(),
+        kept = keep + reserved,
+        dropped = drop_count,
+        "snapshot: 清理超龄快照树"
+    );
     removed
 }
 
@@ -2217,6 +2359,12 @@ const TREE_COMPRESS_MIN_BYTES: usize = 4096;
 
 /// 快照缓存指针文件名（每会话一份，供下一次捕获复用 mtime/size 缓存）。
 const LATEST_CACHE_FILE: &str = "latest.cache.json";
+
+/// 轮末树键后缀（`{anchor}_after`，落在 `{session}/after/`）。
+///
+/// 用 `_after` 而不是 `.after`：`sanitize_key` 会把 `.` 替换成 `_`，键与文件名
+/// 若不一致，按日志里的键去找文件会找不到。
+const AFTER_KEY_SUFFIX: &str = "_after";
 
 /// 快照键消毒（消息 ID → 安全文件名）。
 ///
@@ -2497,6 +2645,141 @@ mod tests {
             h1.get("a.txt"),
             "stat 一致但内容变了 → racy 判据必须靠「mtime 是否早于快照时刻」兜住"
         );
+    }
+
+    /// 轮末树落在独立目录，且「轮前树 vs 轮末树」与扫描口径给出**同一份改动**。
+    ///
+    /// 这是「打开会话变快」的正确性前提：`diff_trees` 只有与 `changed_paths`
+    /// 等价，快才不是拿错换的。反向注入「after 树写错目录」→ 第一条断言先红。
+    #[tokio::test]
+    async fn test_after_tree_diff_matches_scan() {
+        let (_dir, mgr) = setup().await;
+        write(&mgr.workdir, "keep.txt", "same");
+        write(&mgr.workdir, "edit.txt", "v1");
+        mgr.capture("s1", "before").await.unwrap();
+
+        write(&mgr.workdir, "edit.txt", "v2");
+        write(&mgr.workdir, "new.txt", "n");
+        std::fs::remove_file(mgr.workdir.join("keep.txt")).unwrap();
+
+        let after = SnapshotManager::after_key("before");
+        mgr.capture("s1", &after).await.unwrap();
+
+        let mut from_trees: Vec<(String, String)> = mgr
+            .diff_trees("s1", "before", &after)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.path, f.status))
+            .collect();
+        from_trees.sort();
+        let mut from_scan: Vec<(String, String)> = mgr
+            .changed_paths("s1", "before")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|f| (f.path, f.status))
+            .collect();
+        from_scan.sort();
+
+        assert_eq!(from_trees, from_scan, "两条口径必须给出同一份改动");
+        assert_eq!(
+            from_trees,
+            vec![
+                ("edit.txt".to_string(), "modified".to_string()),
+                ("keep.txt".to_string(), "removed".to_string()),
+                ("new.txt".to_string(), "added".to_string()),
+            ]
+        );
+        // 目录分流：轮前树进 trees/（回退锚点），轮末树进 after/（产出物口径）
+        assert!(mgr.trees_dir("s1").join("before.json").exists());
+        assert!(mgr.after_dir("s1").join("before_after.json").exists());
+    }
+
+    /// `changed_paths` 扫描完必须把 mtime/size 缓存写回（Git `status` 刷新 index 同款）：
+    /// 缓存缺失时（运维重写树后 `clear_caches`）这一次全读必须换来「下次只 stat」。
+    ///
+    /// 反向注入「不写回」→ `cache_path.exists()` 断言变红。
+    #[tokio::test]
+    async fn test_changed_paths_persists_scan_cache() {
+        let (_dir, mgr) = setup().await;
+        write(&mgr.workdir, "a.txt", "A");
+        mgr.capture("s1", "k0").await.unwrap();
+        // 模拟 `prune_snapshot_trees` 重写树后的状态：缓存被清掉
+        std::fs::remove_file(mgr.latest_cache_path("s1")).unwrap();
+        write(&mgr.workdir, "b.txt", "B");
+
+        let files = mgr.changed_paths("s1", "k0").await.unwrap();
+        assert!(files.iter().any(|f| f.path == "b.txt"), "应报新增");
+
+        let cache_path = mgr.latest_cache_path("s1");
+        assert!(cache_path.exists(), "扫描结果必须落盘为 mtime/size 缓存");
+        let cache = mgr
+            .load_cache(&cache_path)
+            .await
+            .unwrap()
+            .expect("缓存可解析");
+        assert!(
+            cache.contains_key("a.txt"),
+            "未变更文件也进缓存（下次只 stat）"
+        );
+        assert!(cache.contains_key("b.txt"));
+    }
+
+    /// 缺轮末树必须是 `not_found`（而不是别的错误）：展示侧正是靠这个谓词
+    /// 决定「回退到全量扫描」——若分类变了，打开会话会直接 500 而不是慢。
+    #[tokio::test]
+    async fn test_missing_after_tree_is_not_found() {
+        let (_dir, mgr) = setup().await;
+        write(&mgr.workdir, "a.txt", "A");
+        mgr.capture("s1", "before").await.unwrap();
+        let after = SnapshotManager::after_key("before");
+        let err = match mgr.load_tree("s1", &after).await {
+            Ok(_) => panic!("缺轮末树时不应读成功"),
+            Err(e) => e,
+        };
+        assert!(
+            err.is_not_found(),
+            "缺轮末树须为 not_found（展示侧回退扫描的判据），实际：{err}"
+        );
+    }
+
+    /// 裁剪分流：`trees/` 保留最老 1 棵 + 最近 keep 棵；`after/` 不保留最老。
+    ///
+    /// 混在一个目录按棵数裁剪会删掉某轮的轮前树却留下它的轮末树（回退断链），
+    /// 这条测试锁住「两个目录各自的保留语义」。
+    #[tokio::test]
+    async fn test_prune_split_keeps_oldest_only_for_trees() {
+        let (_dir, mgr) = setup().await;
+        std::fs::create_dir_all(mgr.trees_dir("s1")).unwrap();
+        std::fs::create_dir_all(mgr.after_dir("s1")).unwrap();
+        fn touch(path: &Path, secs: u64) {
+            let f = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+            let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+            f.set_times(std::fs::FileTimes::new().set_modified(t))
+                .unwrap();
+        }
+        for (i, name) in ["t0", "t1", "t2", "t3"].iter().enumerate() {
+            for dir in [mgr.trees_dir("s1"), mgr.after_dir("s1")] {
+                let p = dir.join(format!("{name}.json"));
+                std::fs::write(&p, "{}").unwrap();
+                touch(&p, 1_000 + i as u64);
+            }
+        }
+
+        let removed = prune_tree_dir(&mgr.trees_dir("s1"), 2, true).await;
+        assert_eq!(removed, 1, "4 棵 → 保留最老 + 最近 2 棵，删 1");
+        assert!(
+            mgr.trees_dir("s1").join("t0.json").exists(),
+            "最老一棵必须保留"
+        );
+        assert!(!mgr.trees_dir("s1").join("t1.json").exists());
+        assert!(mgr.trees_dir("s1").join("t3.json").exists());
+
+        let removed_after = prune_tree_dir(&mgr.after_dir("s1"), 2, false).await;
+        assert_eq!(removed_after, 2, "after 不保留最老：4 棵留 2 删 2");
+        assert!(!mgr.after_dir("s1").join("t0.json").exists());
+        assert!(mgr.after_dir("s1").join("t3.json").exists());
     }
 
     /// A/B 实测：真实工作区上「旧方式（每文件两次 `tokio::fs` 调用）」vs
