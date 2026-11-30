@@ -3511,7 +3511,7 @@ mod tests {
     }
 
     /// ADR-040：回退 = 一把锁内「**先恢复文件、后截断链**」，结果完整回报
-    /// （截断数 / 恢复文件数 / 工作目录 / 可撤销），缓存与库同步推进。
+    /// （截断数 / 恢复文件数 / 工作目录），缓存与库同步推进。
     #[tokio::test]
     async fn test_rollback_restores_files_then_truncates_chain() {
         let dir = tempfile::tempdir().unwrap();
@@ -3539,7 +3539,6 @@ mod tests {
         let outcome = agent.rollback_to("s1", &ids[2]).await.unwrap();
         assert_eq!(outcome.truncated, 2, "锚点及其后的 2 条被截断");
         assert_eq!(outcome.workdir, Some(workdir.display().to_string()));
-        assert!(outcome.redo_available, "重做数据已保存（可撤销回退）");
         assert_eq!(outcome.restored_files, 1, "a.txt 回到锚点快照内容");
         // 文件已回退（先文件）
         assert_eq!(
@@ -3612,62 +3611,7 @@ mod tests {
         assert_eq!(outcome.truncated, 2);
         assert_eq!(outcome.workdir, None, "未绑定工作区：文件未回退（须明示）");
         assert_eq!(outcome.restored_files, 0);
-        assert!(
-            outcome.redo_available,
-            "消息层一定能撤销（可见水位已前移）——无工作区只影响「文件」那一半"
-        );
         assert_eq!(store.load("s1").await.unwrap().unwrap().1.len(), 2);
-
-        // 重做只恢复消息（没有文件那一半，不因此失败）
-        let redo = agent.redo_to("s1", &ids[2]).await.unwrap();
-        assert_eq!(redo.restored_messages, 2);
-        assert_eq!(redo.restored_files, 0);
-        assert_eq!(store.load("s1").await.unwrap().unwrap().1.len(), 4);
-    }
-
-    /// ADR-040：重做走同一排他事务入口——恢复被回退的消息与工作区文件，
-    /// 且重做数据一次性（再重做 → `invalid_input`）。
-    #[tokio::test]
-    async fn test_redo_restores_messages_and_files() {
-        let dir = tempfile::tempdir().unwrap();
-        let workdir = dir.path().join("work");
-        let snap_root = dir.path().join("snapshots");
-        std::fs::create_dir_all(&workdir).unwrap();
-        let db = Database::open_in_memory().unwrap();
-        db.init_schemas().await.unwrap();
-        let store = crate::session::store::SessionStore::new(db).unwrap();
-        let agent = make_agent_for_rollback(store.clone(), Some(workdir.clone()), Some(snap_root));
-
-        let ids = seed_rollback_chain(&store).await;
-        std::fs::write(workdir.join("a.txt"), "v1").unwrap();
-        agent
-            .snapshot_manager
-            .as_ref()
-            .unwrap()
-            .capture("s1", &ids[2])
-            .await
-            .unwrap();
-        // 与 v1 等长会撞上"mtime/size 短路"漏检 → 用不同长度加固测试前提
-        std::fs::write(workdir.join("a.txt"), "v2-changed").unwrap();
-        agent.rollback_to("s1", &ids[2]).await.unwrap();
-        // 回退后又改了文件（重做应恢复到「回退前」的 v2-changed）
-        std::fs::write(workdir.join("a.txt"), "v3").unwrap();
-
-        let redo = agent.redo_to("s1", &ids[2]).await.unwrap();
-        assert_eq!(redo.restored_messages, 2);
-        assert_eq!(redo.restored_files, 1);
-        let (_, chain) = store.load("s1").await.unwrap().unwrap();
-        assert_eq!(chain.len(), 4, "被回退的消息恢复（追加到链尾）");
-        assert_eq!(
-            std::fs::read_to_string(workdir.join("a.txt")).unwrap(),
-            "v2-changed"
-        );
-        // 一次性语义：重做数据读取即消费
-        let err = agent
-            .redo_to("s1", &ids[2])
-            .await
-            .expect_err("重做数据已消费");
-        assert!(err.is_invalid_input(), "{err}");
     }
 
     /// ADR-040：锚点消息不存在 → `not_found`（映射 404）且**不截断**。

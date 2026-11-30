@@ -1,19 +1,29 @@
-//! 会话回退 / 重做（ADR-040）：排他写事务内的完整编排。
+//! 会话回退（ADR-040）：排他写事务内的完整编排。
 //!
 //! # 职责
-//! 本模块拥有「回退事务」的全过程：终止活动轮与锚点后任务（锁外可等待）、保存
-//! 可逆数据、恢复工作区文件、截断时序链（锁内）。server 侧 handler 只做解析与
-//! 响应映射（薄壳）——此前截断由 server 在锁外编排（`get_session` → `save_redo`
-//! → `truncate` → `persist_messages`），「读链 → 改 → 写链」三段各自无锁，窗口内
-//! 新轮（用户轮 / 唤醒轮）落库的消息被整表重写覆盖（库为权威 → 不可自愈）。
+//! 本模块拥有「回退事务」的全过程：终止活动轮与锚点后任务（锁外可等待）、恢复
+//! 工作区文件、截断时序链（锁内）。server 侧 handler 只做解析与响应映射（薄壳）
+//! ——此前截断由 server 在锁外编排（`get_session` → 截断 → `persist_messages`），
+//! 「读链 → 改 → 写链」三段各自无锁，窗口内新轮（用户轮 / 唤醒轮）落库的消息被
+//! 整表重写覆盖（库为权威 → 不可自愈）。
 //!
 //! # 顺序（正确性所系）
 //! 1. 锁外：定位锚点 → 取消锚点后任务（**不等**终态，缩短后续持锁时间）；
 //! 2. 锁内：再取消一次（覆盖轮退出后新起的任务）+ 等命令任务终态（取消通知入库，
 //!    否则通知会追加到截断后的新链尾污染）；
-//! 3. 保存重做数据（回退前的工作区树 + 被截断消息）——必须在恢复文件**之前**；
-//! 4. **先恢复工作区文件**（可能失败的一步在前：失败即整体中止，链不动）；
-//! 5. **后截断时序链**（经工作集 `rewrite`，库与缓存同步推进）。
+//! 3. **先恢复工作区文件**（可能失败的一步在前：失败即整体中止，链不动）；
+//! 4. **后截断时序链**（经工作集 `rewrite`，库与缓存同步推进）。
+//!
+//! # 回退不可撤销（重做子系统已移除）
+//!
+//! 本模块只提供回退。**重做（redo）已整体移除**：它曾由 `save_redo` 在每次回退前
+//! 捕获一整棵工作区树、`restore_redo_tree` + 可见水位移回来实现，但 GPUI 客户端
+//! 从未接入入口（Web 版曾接过「撤销回退」按钮，随 Web 端一并删除）。结果是「每次
+//! 回退白捕一棵树、却无处可撤销」，且确认框写「不可恢复」、状态栏又说「可撤销」。
+//!
+//! 现在语义统一为**不可逆**：回退即丢弃，确认框是唯一的告知点。被回退的消息行仍
+//! 留在 SQLite 里（可见水位语义，ADR-056），但**没有任何恢复入口**——不要据此
+//! 认为还存在隐藏的重做能力。
 //!
 //! 「文件先、链后」把半成品挡在结构层：不可能出现「消息回退了、文件没回退」。
 //! 工作区未绑定（无快照根）或该锚点无快照树时，文件回退不可用但**不阻断**消息
@@ -58,25 +68,8 @@ pub struct RollbackOutcome {
     /// 「恢复了 0 个文件」而不知道该怪谁。
     #[serde(default)]
     pub snapshot_missing: bool,
-    /// 可撤销回退（重做数据已保存）。
-    pub redo_available: bool,
     /// 被取消的时序锚点后任务数（委托 + 命令）。
     pub cancelled_tasks: usize,
-}
-
-/// 重做结果：被回退的消息与工作区文件已恢复。
-#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-pub struct RedoOutcome {
-    /// 恢复的消息数。
-    pub restored_messages: usize,
-    /// 恢复的工作区文件数。
-    pub restored_files: usize,
-    /// 被安全护栏抑制的删除数（这些文件仍在工作区）。
-    #[serde(default)]
-    pub deletion_suppressed: usize,
-    /// 抑制删除的原因（护栏未触发时为 `None`）。
-    #[serde(default)]
-    pub suppression_reason: Option<String>,
 }
 
 impl Agent {
@@ -155,33 +148,20 @@ impl Agent {
                     let mut snapshot_missing = false;
                     // 分段耗时（未进入对应分支时保持 0）：回退是复合操作，总耗时看不出
                     // 钱花在哪一段——这几项是「还能不能再快」的唯一依据。
-                    let mut redo_ms = 0u64;
                     let mut restore_ms = 0u64;
 
                     if let Some(sm) = &self.snapshot_manager {
                         if let Some(wd) = workdir.clone() {
                             let sm = sm.with_workdir(wd);
-                            // ③ 保存可逆数据（重做基准 = 回退前的工作区树 + 被截断消息）。
-                            //    失败不阻断回退——代价只是该次回退不可撤销（可见 warn）。
-                            //    它的捕获结果同时是 ④ 的「当前状态」：复用可省一次全树扫描。
-                            let mut precomputed_current = None;
-                            let t_redo = Instant::now();
-                            match sm.save_redo(session_id, message_id).await {
-                                Ok(tree) => precomputed_current = Some(tree),
-                                Err(e) => tracing::warn!(
-                                    error = %e,
-                                    session = %session_id,
-                                    "保存重做状态失败（该次回退不可撤销）"
-                                ),
-                            }
-                            redo_ms = t_redo.elapsed().as_millis() as u64;
-                            // ④ **先恢复文件**：失败即整体中止（链保持不动）。
+                            // ③ **先恢复文件**：失败即整体中止（链保持不动）。
                             //    恢复本身「先校验后动手」（对象缺失即中止，工作区未改动）。
+                            //
+                            //    不再先存一棵「回退前工作区树」（redo 已移除）：那份捕获
+                            //    的唯一用途是「重做」与「把当前状态喂给 restore」。前者
+                            //    没有入口（见模块文档「回退不可撤销」），后者由 restore
+                            //    内部的 walk 承担——扫描次数不变，省掉一棵树的写盘。
                             let t_restore = Instant::now();
-                            match sm
-                                .restore_with_current(session_id, message_id, precomputed_current)
-                                .await
-                            {
+                            match sm.restore(session_id, message_id).await {
                                 Ok(report) => {
                                     restored_files = report.touched();
                                     deletion_suppressed = report.deletion_suppressed;
@@ -222,7 +202,6 @@ impl Agent {
                         locate_ms,
                         cancel_ms,
                         chain_ms,
-                        redo_ms,
                         restore_ms,
                         truncate_ms,
                         "回退分段耗时"
@@ -235,79 +214,23 @@ impl Agent {
                         suppression_reason,
                         workdir: workdir.map(|p| p.display().to_string()),
                         snapshot_missing,
-                        // 回退成功 = 水位已前移 = 消息层一定可撤销（与工作区树无关：
-                        // 缺树只是「文件不回来」，消息仍能撤销）
-                        redo_available: true,
                         cancelled_tasks,
                     })
                 })
                 .await?;
-        // 回退是重操作（重做捕获 + 工作区扫描 + 写文件 + 链截断），此前**一条 info 日志
-        // 都没有**——用户反馈「比之前快多了但还不够无感」时，无从定位时间花在哪。
-        // 这里记全量结果 + 服务端耗时（含重做捕获那一步）。
+        // 回退是重操作（工作区扫描 + 写文件 + 链截断），此前**一条 info 日志都没有**
+        // ——用户反馈「比之前快多了但还不够无感」时，无从定位时间花在哪。
+        // 这里记全量结果 + 服务端耗时。
         tracing::info!(
             session = %session_id,
             truncated = outcome.truncated,
             restored_files = outcome.restored_files,
             deletion_suppressed = outcome.deletion_suppressed,
-            redo_available = outcome.redo_available,
             cancelled_tasks = outcome.cancelled_tasks,
             elapsed_ms = started.elapsed().as_millis() as u64,
             "回退完成"
         );
         Ok(outcome)
-    }
-
-    /// 重做：恢复被回退的消息与工作区文件（与回退同一排他事务入口）。
-    ///
-    /// 消息层 = 「把可见水位移回」——行从未离开表，所以正文 / FTS 索引 / 派生列
-    /// 全部原样回来（不需要重新插入、更不需要重建索引）；文件层按锚点的重做树
-    /// 回放，缺树时只恢复消息（不算失败）。
-    ///
-    /// # Errors
-    /// * 会话不存在 → `not_found`（404）；
-    /// * 无待重做段（水位未被前移 / 已被新消息清理）→ `invalid_input`（400）。
-    pub(crate) async fn redo_to(&self, session_id: &str, message_id: &str) -> Result<RedoOutcome> {
-        // 存在性走 `EXISTS`（不全量加载消息——重做只为判断会话在不在）
-        if !self.session_manager.session_exists(session_id).await? {
-            return Err(TianyanError::not_found(format!(
-                "会话存储错误：会话未找到：{session_id}"
-            )));
-        }
-        self.working_sets
-            .with_session_exclusive(session_id, |ws| async move {
-                // 可重做性只看**消息层**（可见水位被前移过）。文件是附加项：
-                // 未装配快照 / 未绑定工作区时仍可撤销消息（那次回退本就只回退了消息）。
-                if ws.visible_from().await?.is_none() {
-                    return Err(TianyanError::invalid_input("没有可重做的状态"));
-                }
-
-                // ① 先恢复工作区文件（可能失败的一步在前：失败即整体中止，链不动）
-                let mut report = crate::snapshot::RestoreReport::default();
-                if let (Some(sm), Some(wd)) = (
-                    self.snapshot_manager.clone(),
-                    self.resolve_working_directory(session_id)
-                        .await
-                        .path()
-                        .map(std::path::Path::to_path_buf),
-                ) {
-                    report = sm
-                        .with_workdir(wd)
-                        .restore_redo_tree(session_id, message_id)
-                        .await?;
-                }
-
-                // ② 后移回水位（行一直在库里，段整体重建）
-                let restored_messages = ws.redo_visible().await?;
-
-                Ok(RedoOutcome {
-                    restored_messages,
-                    restored_files: report.touched(),
-                    deletion_suppressed: report.deletion_suppressed,
-                    suppression_reason: report.suppression_reason,
-                })
-            })
-            .await
     }
 
     /// 取消**时序锚点之后**的任务：委托任务 `cancel`、命令任务 `kill`（杀进程树），

@@ -132,10 +132,12 @@ mod tests {
         write(mgr.workdir(), "a.txt", "原始");
         mgr.capture("s1", "0").await.unwrap();
 
-        // 模拟泄漏：save_redo 写入后重做消费 tree，遗留孤儿 cache 文件
-        // （cache 是下次捕获的加速副产物，不随重做删除 → 由 GC 兜底）
-        mgr.save_redo("s1", "msg_0").await.unwrap();
-        mgr.restore_redo_tree("s1", "msg_0").await.unwrap();
+        // 模拟存量泄漏：`redo/` 下留有 tree 的缓存副产物、而 tree 本体已不在
+        // （旧版本重做消费 tree 后遗留的常态）。重做子系统已移除，但这类残留
+        // 仍需由 GC 兜底清理。
+        let redo_dir = mgr.root().join("s1/redo");
+        std::fs::create_dir_all(&redo_dir).unwrap();
+        std::fs::write(redo_dir.join("tree-msg_0.cache.json"), "{}").unwrap();
         assert!(
             mgr.root().join("s1/redo/tree-msg_0.cache.json").exists(),
             "孤儿重做缓存必须存在"

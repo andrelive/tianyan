@@ -748,21 +748,6 @@ impl SnapshotManager {
         session_id: &str,
         anchor_message_id: &str,
     ) -> Result<RestoreReport> {
-        self.restore_with_current(session_id, anchor_message_id, None)
-            .await
-    }
-
-    /// 同上，但可**复用**调用方刚算出的「当前工作区树」（回退路径的性能优化）。
-    ///
-    /// `current` 来自 `save_redo` 的捕获结果——它和本函数内部 `walk_current` 得到的
-    /// 映射完全等价（同工作区、同排除规则、同 mtime 缓存），省掉一次全树扫描
-    /// （实测 949 文件的工作区省 417 ms，约占回退服务端耗时的一半）。
-    pub(crate) async fn restore_with_current(
-        &self,
-        session_id: &str,
-        anchor_message_id: &str,
-        current: Option<SnapshotTree>,
-    ) -> Result<RestoreReport> {
         self.validate_session_id(session_id)?;
 
         let tree = self.load_tree(session_id, anchor_message_id).await?;
@@ -772,14 +757,8 @@ impl SnapshotManager {
             .await
             .unwrap_or(None);
         let snapshot_at_ns = self.snapshot_at_for(session_id).await;
-        self.restore_tree_with_current(
-            &tree,
-            &self.workdir,
-            prev_cache.as_ref(),
-            current,
-            snapshot_at_ns,
-        )
-        .await
+        self.restore_tree(&tree, &self.workdir, prev_cache.as_ref(), snapshot_at_ns)
+            .await
     }
 
     /// 对比当前工作区与 `(session_id, key)` 快照，返回结构化差异（前端展示 / 模型理解用）。
@@ -1493,12 +1472,16 @@ impl SnapshotManager {
         }
     }
 
-    /// 将工作区恢复到目标树（核心逻辑,供 restore / load_redo 复用）。
+    /// 将工作区恢复到目标树（核心逻辑）。
     ///
     /// 增量恢复：对比当前工作区与目标树，恢复内容差异的文件、删除目标树中不存在的文件。
     /// 删除受护栏约束（[`Self::deletion_plan`]）：证据不足即抑制删除、恢复照做。
     /// `prev_cache` 提供时增量收集当前工作区（mtime/size 短路——大工作区
     /// 恢复路径的加速点；判据见 [`Self::walk_current`]）。
+    ///
+    /// 不再接受「预先算好的当前工作区树」参数：那套复用随重做（redo）子系统一起
+    /// 退役了 —— 它唯一的用途是让回退把 `save_redo` 的捕获结果喂进来。现在每次
+    /// 恢复都自己扫一遍当前工作区（扫描次数与回退前一致，只是不再多写一棵树）。
     pub(crate) async fn restore_tree(
         &self,
         tree: &LoadedTree,
@@ -1506,47 +1489,26 @@ impl SnapshotManager {
         prev_cache: Option<&FileCache>,
         snapshot_at_ns: Option<u128>,
     ) -> Result<RestoreReport> {
-        self.restore_tree_with_current(tree, workdir, prev_cache, None, snapshot_at_ns)
-            .await
-    }
-
-    /// 同 [`Self::restore_tree`]，但可传入**已经算好的当前工作区树**（省一次全树扫描）。
-    ///
-    /// 调用方保证 `current` 与「此刻的 workdir 扫描结果」一致（回退路径由
-    /// `save_redo` 的捕获结果提供，两者同一套排除规则与缓存）。
-    pub(crate) async fn restore_tree_with_current(
-        &self,
-        tree: &LoadedTree,
-        workdir: &Path,
-        prev_cache: Option<&FileCache>,
-        current: Option<SnapshotTree>,
-        snapshot_at_ns: Option<u128>,
-    ) -> Result<RestoreReport> {
         if !workdir.exists() {
             return Ok(RestoreReport::default());
         }
 
         // 1. 收集当前工作区状态
-        let current: SnapshotTree = match current {
-            Some(precomputed) => precomputed,
-            None => {
-                let mut scanned = CurrentScan::default();
-                let ignored = self.git_ignored_paths(workdir).await;
-                self.walk_current(
-                    workdir,
-                    "",
-                    &mut scanned,
-                    &WalkContext {
-                        prev_cache,
-                        ignored: &ignored,
-                        snapshot_at_ns,
-                        verify_objects: true,
-                    },
-                )
-                .await?;
-                scanned.tree
-            }
-        };
+        let mut scanned = CurrentScan::default();
+        let ignored = self.git_ignored_paths(workdir).await;
+        self.walk_current(
+            workdir,
+            "",
+            &mut scanned,
+            &WalkContext {
+                prev_cache,
+                ignored: &ignored,
+                snapshot_at_ns,
+                verify_objects: true,
+            },
+        )
+        .await?;
+        let current: SnapshotTree = scanned.tree;
 
         // 1'. 预校验：需要写入的对象必须全部存在——先全量校验再动手，
         // 避免写到一半才发现对象缺失、留下半恢复的工作区（非原子恢复的
@@ -2903,9 +2865,6 @@ fn build_hunks(ops: &[similar::DiffOp]) -> Vec<Hunk> {
     hunks
 }
 
-/// 重做子系统（回退后恢复；与 capture/restore/diff/gc 正交，见 redo.rs）。
-mod redo;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3586,40 +3545,6 @@ mod tests {
         assert_eq!(objects_before, objects_after);
     }
 
-    #[tokio::test]
-    async fn test_redo_roundtrip() {
-        let (_dir, mgr) = setup().await;
-        write(&mgr.workdir, "a.txt", "原始");
-        mgr.capture("s1", "0").await.unwrap();
-
-        // 模拟消息0修改文件
-        write(&mgr.workdir, "a.txt", "v1");
-        mgr.capture("s1", "1").await.unwrap();
-
-        // 回退:保存 redo(当前=v1) + 恢复快照0(原始)
-        mgr.save_redo("s1", "msg_1").await.unwrap();
-        assert!(mgr.has_redo("s1", "msg_1").await);
-        mgr.restore("s1", "0").await.unwrap().touched();
-        assert_eq!(read(&mgr.workdir, "a.txt"), "原始");
-
-        // 重做:恢复 v1。**只验证文件那一半**——被回退的消息不再另存副本，
-        // 消息层由会话可见水位承担（ADR-056，见 session::store 的水位测试）
-        let report = mgr.restore_redo_tree("s1", "msg_1").await.unwrap();
-        assert_eq!(report.touched(), 1);
-        assert_eq!(read(&mgr.workdir, "a.txt"), "v1");
-
-        // 重做树一次性:消费即删；再次恢复是**空报告**而非错误
-        // （消息层可能仍可重做，缺树不该把整个重做判失败）
-        assert!(!mgr.has_redo("s1", "msg_1").await);
-        assert_eq!(
-            mgr.restore_redo_tree("s1", "msg_1")
-                .await
-                .unwrap()
-                .touched(),
-            0
-        );
-    }
-
     /// 读取对象库中指定哈希的原始字节（不做解压）。
     fn object_bytes(mgr: &SnapshotManager, hash: &str) -> Vec<u8> {
         std::fs::read(
@@ -3945,9 +3870,12 @@ mod tests {
         write(&mgr.workdir, "a.txt", "原始");
         mgr.capture("s1", "0").await.unwrap();
 
-        // 成对存在（对照组）：tree + cache 都有 → GC 不该删
-        mgr.save_redo("s1", "msg_1").await.unwrap();
-        let redo_dir = mgr.redo_dir("s1");
+        // 重做子系统已移除，但**存量 `redo/` 数据仍需 GC 清理**（它引用对象、
+        // 占磁盘）。这里直接造出那种残留形态，验证清理逻辑还在。
+        let redo_dir = mgr.root.join("s1").join("redo");
+        std::fs::create_dir_all(&redo_dir).unwrap();
+        std::fs::write(redo_dir.join("tree-msg_1.json"), "{}").unwrap();
+        std::fs::write(redo_dir.join("tree-msg_1.cache.json"), "{}").unwrap();
         assert!(redo_dir.join("tree-msg_1.json").exists());
         assert!(redo_dir.join("tree-msg_1.cache.json").exists());
         // 孤儿 cache：tree 已不在（重做消费后 / 旧版本残留 / 崩在清理中途）。
@@ -3990,7 +3918,6 @@ mod tests {
         mgr.capture("s1", "1").await.unwrap();
         write(&mgr.workdir, "a.txt", "v2-再长一点的内容");
         mgr.capture("s1", "2").await.unwrap();
-        mgr.save_redo("s1", "msg_0").await.unwrap();
 
         let stats = mgr.gc().await.unwrap();
         assert_eq!(stats.objects_removed, 0);
@@ -4677,16 +4604,17 @@ mod tests {
         assert_eq!(stats.objects_removed, 0, "明文树引用的对象同样不得被判孤儿");
     }
 
-    /// 过期重做数据由 GC 清理：回退后一直没点「撤销」的数据会永久占空间，且其
-    /// `redo/tree-*.json` 让引用对象无法回收（实测最老的残留已 3 个月）。
+    /// 过期 `redo/` 残留由 GC 清理：它们引用的对象无法回收、且永久占空间
+    /// （实测最老的残留已 3 个月）。重做子系统已移除，清理逻辑保留。
     #[tokio::test]
     async fn test_gc_purges_expired_redo_data() {
         let (_dir, mgr) = setup().await;
         write(&mgr.workdir, "a.txt", "v1");
         mgr.capture("s1", "0").await.unwrap();
-        mgr.save_redo("s1", "msg_1").await.unwrap();
-        assert!(mgr.has_redo("s1", "msg_1").await);
-        let redo_dir = mgr.redo_dir("s1");
+        let redo_dir = mgr.root.join("s1").join("redo");
+        std::fs::create_dir_all(&redo_dir).unwrap();
+        std::fs::write(redo_dir.join("tree-msg_1.json"), "{}").unwrap();
+        std::fs::write(redo_dir.join("tree-msg_1.cache.json"), "{}").unwrap();
         assert!(redo_dir.join("tree-msg_1.json").exists());
 
         // TTL = 0 → 刚写的也算过期
@@ -4699,24 +4627,25 @@ mod tests {
             "应删除 tree + messages（实际 {}）",
             stats.redo_files_removed
         );
-        assert!(!mgr.has_redo("s1", "msg_1").await, "重做数据应已清理");
         assert!(!redo_dir.join("tree-msg_1.json").exists(), "重做树应已清理");
     }
 
-    /// TTL 内的重做数据不得被清：回退后还能点「撤销」。
+    /// TTL 内的 `redo/` 残留不得被清（给用户留出「刚发现误回退」的时间窗）。
     #[tokio::test]
     async fn test_gc_keeps_fresh_redo_data() {
         let (_dir, mgr) = setup().await;
         write(&mgr.workdir, "a.txt", "v1");
         mgr.capture("s1", "0").await.unwrap();
-        mgr.save_redo("s1", "msg_1").await.unwrap();
+        let redo_dir = mgr.root.join("s1").join("redo");
+        std::fs::create_dir_all(&redo_dir).unwrap();
+        std::fs::write(redo_dir.join("tree-msg_1.json"), "{}").unwrap();
 
         let stats = mgr
             .gc_with_redo_ttl(std::time::Duration::from_secs(3600))
             .await
             .unwrap();
         assert_eq!(stats.redo_files_removed, 0, "1 小时内的数据不该动");
-        assert!(mgr.has_redo("s1", "msg_1").await, "撤销回退仍可用");
+        assert!(redo_dir.join("tree-msg_1.json").exists(), "TTL 内不得清理");
     }
 
     /// 恢复中途失败必须报出**已恢复进度**：恢复不是原子的，只说「失败」会让调用方
@@ -4848,10 +4777,10 @@ mod tests {
         assert!(!dir.join("m2.json").exists(), "中间老树应被清理");
     }
 
-    /// 回退复用 `save_redo` 的捕获树作为「当前状态」后，恢复结果仍与语义一致：
-    /// 省掉的那次全树扫描**不改变行为**（a 写回、b 恢复、c 删除）。
+    /// 回退的恢复语义（a 写回、b 恢复、c 删除）——不再有「预计算当前树」这条快捷
+    /// 路径（随 redo 移除），但行为必须与当年一致。
     #[tokio::test]
-    async fn test_restore_with_precomputed_current_restores_correctly() {
+    async fn test_restore_restores_and_deletes_as_before() {
         let (_dir, mgr) = setup().await;
         write(&mgr.workdir, "a.txt", "v0");
         write(&mgr.workdir, "b.txt", "v0");
@@ -4862,13 +4791,7 @@ mod tests {
         std::fs::remove_file(mgr.workdir.join("b.txt")).unwrap();
         write(&mgr.workdir, "c.txt", "new");
 
-        let captured = mgr.save_redo("s1", "m0").await.unwrap();
-        assert!(!captured.is_empty(), "save_redo 应返回当前工作区树");
-
-        let report = mgr
-            .restore_with_current("s1", "m0", Some(captured))
-            .await
-            .unwrap();
+        let report = mgr.restore("s1", "m0").await.unwrap();
         assert_eq!(read(&mgr.workdir, "a.txt"), "v0", "改过的文件应写回");
         assert_eq!(read(&mgr.workdir, "b.txt"), "v0", "删掉的文件应恢复");
         assert!(

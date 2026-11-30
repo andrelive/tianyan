@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::api::shared::types::ChatMessage;
-use tianyan::agent::{RedoOutcome, RollbackOutcome};
+use tianyan::agent::RollbackOutcome;
 
 /// 会话压缩响应。
 #[derive(Debug, Serialize)]
@@ -212,16 +212,6 @@ pub struct DeleteMessageRequest {
     pub operation_id: Option<String>,
 }
 
-/// 重做请求 —— 恢复被回退的消息与工作区文件。
-#[derive(Debug, Deserialize)]
-pub struct RedoRequest {
-    /// 回退时被删除的消息 ID（重做数据的定位键）。
-    pub message_id: String,
-    /// 客户端生成的幂等键（ADR-041）：语义同 `DeleteMessageRequest.operation_id`。
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub operation_id: Option<String>,
-}
-
 /// 回退（删除消息）响应：剩余消息 + 回退结果（ADR-040）。
 ///
 /// `#[serde(flatten)]` 保持与旧响应**线格式兼容**——`SessionMessagesResponse` 的
@@ -233,16 +223,6 @@ pub struct DeleteMessageResponse {
     pub messages: SessionMessagesResponse,
     /// 回退结果：被截断消息数 / 恢复文件数 / 工作目录（`None` = 文件未回退）
     pub rollback: RollbackOutcome,
-}
-
-/// 重做响应：恢复后的消息 + 重做结果。
-#[derive(Debug, Serialize)]
-pub struct RedoResponse {
-    /// 恢复后的消息
-    #[serde(flatten)]
-    pub messages: SessionMessagesResponse,
-    /// 重做结果：恢复消息数 / 恢复文件数
-    pub redo: RedoOutcome,
 }
 
 #[cfg(test)]

@@ -393,29 +393,6 @@ impl SessionWorkingSet {
         Ok(true)
     }
 
-    /// 重做：可见水位移回 `NULL`，段整体重建（行一直在库里，不需要「放回」）。
-    ///
-    /// 返回恢复的消息数（`0` = 没有可重做的状态）。
-    ///
-    /// # Errors
-    /// * 库写入失败、重建读库失败时透传。
-    pub async fn redo_visible(&self) -> Result<usize> {
-        let restored = self.store.clear_visible_from(&self.session_id).await?;
-        if restored > 0 {
-            // 段 = 完整链后缀：水位回来后段延伸到新可见尾，重建最省心也最不易错
-            self.rebuild().await?;
-        }
-        Ok(restored)
-    }
-
-    /// 是否有可重做数据（`Some(水位)` = 上次回退留下了待重做段）。
-    ///
-    /// # Errors
-    /// * 库查询失败时透传。
-    pub async fn visible_from(&self) -> Result<Option<i64>> {
-        self.store.visible_from_seq(&self.session_id).await
-    }
-
     /// 清空会话消息（**物理删除**，含待重做段）——不可撤销。
     ///
     /// 与 [`Self::rewind_to`] 的分工：那是「退回去但留着撤销」，这是「真删」。
@@ -904,7 +881,7 @@ mod tests {
     }
 
     /// ADR-056 写入收口 ②（新形态）：`rewind_to` 移水位后缓存与库**同时**只暴露
-    /// 可见区，且水位之后的行仍在库里（可重做）；`clear_messages` 才是真删。
+    /// 可见区，且水位之后的行仍在库里（只是不可见）；`clear_messages` 才是真删。
     #[tokio::test]
     async fn test_rewind_moves_watermark_and_keeps_rows() {
         let store = test_store().await;
@@ -924,23 +901,19 @@ mod tests {
         assert_eq!(ws.last_seq(), 1, "可见尾前移");
         assert_eq!(ws.message_count().await, 2, "缓存只剩可见区");
         assert_eq!(store.load("s1").await.unwrap().unwrap().1.len(), 2);
+        // 水位已前移：行仍在库里、只是对所有读不可见（重做子系统已移除，没有移回
+        // 的入口——这里只断言水位这一层，别再期待 `last_seq` 能自己涨回去）。
         assert_eq!(
-            ws.visible_from().await.unwrap(),
+            store.visible_from_seq("s1").await.unwrap(),
             Some(2),
-            "水位已前移（行仍在库里，可重做）"
+            "水位已前移"
         );
-
-        // 重做：段重建回可见尾，行一行都没搬
-        assert_eq!(ws.redo_visible().await.unwrap(), 3);
-        assert_eq!(ws.last_seq(), 4);
-        assert_eq!(ws.message_count().await, 5);
-        assert_eq!(ws.visible_from().await.unwrap(), None);
 
         // 清空 = 真删（不可撤销）
         ws.clear_messages().await.unwrap();
         assert_eq!(ws.last_seq(), -1);
         assert_eq!(ws.message_count().await, 0);
-        assert_eq!(ws.visible_from().await.unwrap(), None);
+        assert_eq!(store.visible_from_seq("s1").await.unwrap(), None);
         assert!(store.load("s1").await.unwrap().unwrap().1.is_empty());
     }
 

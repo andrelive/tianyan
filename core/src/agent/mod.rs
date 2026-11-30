@@ -45,7 +45,7 @@ pub use coordinator::AgentCoordinator;
 pub use r#loop::{AgentLoop, AgentLoopConfig, AgentLoopResult};
 pub use role_router::{RoleMatch, RoleRouter};
 pub use roles::{categorize_task_by_keyword, AgentRole, RoleRegistry, RoleSource, RoleStatus};
-pub use rollback::{RedoOutcome, RollbackOutcome};
+pub use rollback::RollbackOutcome;
 pub use session_state::SessionState;
 pub use stream_forward::{
     inject_stream_event_fields, spawn_null_forwarder, spawn_stream_forwarder, BroadcastJsonDeliver,

@@ -9,9 +9,8 @@ use tracing::{error, info};
 use crate::api::sessions::services::SessionService;
 use crate::api::sessions::types::{
     CompressSessionResponse, DeleteMessageRequest, DeleteMessageResponse, DeleteSessionResponse,
-    ListSessionsResponse, RedoRequest, RedoResponse, Session, SessionDetail, SessionMessagesQuery,
-    SessionMessagesResponse, SessionModelResponse, UpdateSessionModelRequest, UpdateTitleRequest,
-    UpdateWorkspaceRequest,
+    ListSessionsResponse, Session, SessionDetail, SessionMessagesQuery, SessionMessagesResponse,
+    SessionModelResponse, UpdateSessionModelRequest, UpdateTitleRequest, UpdateWorkspaceRequest,
 };
 use crate::api::shared::error::ApiError;
 use crate::state::AppState;
@@ -249,60 +248,6 @@ pub async fn delete_message(
     );
     let messages = service.get_messages_page(&session_id, None, None).await?;
     Ok(Json(DeleteMessageResponse { messages, rollback }))
-}
-
-/// 重做被回退的消息与工作区文件（与回退同一排他事务入口，ADR-040）。
-pub async fn redo_message(
-    State(state): State<Arc<AppState>>,
-    Path(session_id): Path<String>,
-    Json(request): Json<RedoRequest>,
-) -> Result<Json<RedoResponse>, ApiError> {
-    if session_id.trim().is_empty() {
-        return Err(ApiError::BadRequest("会话ID不能为空".to_string()));
-    }
-
-    info!(
-        "重做消息请求: 会话={}, 消息={}",
-        session_id, request.message_id
-    );
-
-    // 控制面门（ADR-041）：与回退/压缩互斥 + opId 幂等（重试不重复恢复文件）
-    let token = match gate_control_op(&state, &session_id, request.operation_id.as_deref()).await? {
-        OpGate::Replay(outcome) => {
-            let redo: tianyan::agent::RedoOutcome =
-                serde_json::from_value(outcome).unwrap_or_default();
-            let service = SessionService::new(
-                state.session_manager(),
-                state.snapshot_manager(),
-                Some(state.working_sets()),
-            );
-            let messages = service.get_messages_page(&session_id, None, None).await?;
-            return Ok(Json(RedoResponse { messages, redo }));
-        }
-        OpGate::Execute { token } => token,
-    };
-
-    let agent = state.agent().await;
-    let redo = match agent.redo_to(&session_id, &request.message_id).await {
-        Ok(outcome) => outcome,
-        Err(e) => {
-            state.session_leases().abort_op(&session_id, token);
-            return Err(e.into());
-        }
-    };
-    state.session_leases().finish_op(
-        &session_id,
-        token,
-        serde_json::to_value(&redo).unwrap_or(serde_json::Value::Null),
-    );
-
-    let service = SessionService::new(
-        state.session_manager(),
-        state.snapshot_manager(),
-        Some(state.working_sets()),
-    );
-    let messages = service.get_messages_page(&session_id, None, None).await?;
-    Ok(Json(RedoResponse { messages, redo }))
 }
 
 /// 手动压缩会话（与自动压缩共用处理逻辑）。

@@ -244,17 +244,6 @@ pub trait AgentCoordinator: Send + Sync {
         Ok(crate::agent::rollback::RollbackOutcome::default())
     }
 
-    /// 重做被回退的消息与工作区文件（与回退同一排他事务入口，ADR-040）。
-    ///
-    /// 默认实现返回空结果（无快照装配的适配器与测试替身直接继承）。
-    async fn redo_to(
-        &self,
-        _session_id: &str,
-        _message_id: &str,
-    ) -> Result<crate::agent::rollback::RedoOutcome> {
-        Ok(crate::agent::rollback::RedoOutcome::default())
-    }
-
     /// 唤醒指定会话的主 agent（T1 事件驱动：外部事件触发一轮系统消息处理）。
     ///
     /// 默认空实现（不唤醒）；Agent 实现转发到 `process_wake`（ADR-013）。
@@ -481,14 +470,6 @@ impl AgentCoordinator for Agent {
         message_id: &str,
     ) -> Result<crate::agent::rollback::RollbackOutcome> {
         Agent::rollback_to(self, session_id, message_id).await
-    }
-
-    async fn redo_to(
-        &self,
-        session_id: &str,
-        message_id: &str,
-    ) -> Result<crate::agent::rollback::RedoOutcome> {
-        Agent::redo_to(self, session_id, message_id).await
     }
 
     async fn wake_session(&self, session_id: &str) {

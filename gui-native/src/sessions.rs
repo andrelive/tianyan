@@ -1114,8 +1114,9 @@ impl ClientApp {
                     Ok(v) => {
                         // 回退结果**全量**展示（字段都在 `RollbackOutcome` 里，此前只写
                         // 「已回退」）：截断几条消息、恢复几个文件、有没有按护栏保留、
-                        // 能不能撤销——以及「未绑定工作区 → 文件根本没回退」这个必须
-                        // 明说的情形（否则用户以为文件也退回去了）。
+                        // 以及「未绑定工作区 → 文件根本没回退」这个必须明说的情形
+                        // （否则用户以为文件也退回去了）。回退不可撤销（重做已移除），
+                        // 确认框是唯一的告知点，这里不再提「可撤销」。
                         let num = |path: &str| {
                             v.pointer(path)
                                 .and_then(serde_json::Value::as_u64)
@@ -1128,10 +1129,6 @@ impl ClientApp {
                             .pointer("/rollback/suppression_reason")
                             .and_then(serde_json::Value::as_str)
                             .unwrap_or("归属不明");
-                        let redo = v
-                            .pointer("/rollback/redo_available")
-                            .and_then(serde_json::Value::as_bool)
-                            .unwrap_or(false);
                         let no_workdir = v
                             .pointer("/rollback/workdir")
                             .map(serde_json::Value::is_null)
@@ -1150,9 +1147,6 @@ impl ClientApp {
                             status.push_str("（该锚点无工作区快照，文件未回退）");
                         } else {
                             status.push_str(&format!("，恢复 {restored} 个文件"));
-                            if redo {
-                                status.push_str("，可撤销");
-                            }
                         }
                         if suppressed > 0 {
                             status.push_str(&format!("，{suppressed} 个按护栏保留"));
