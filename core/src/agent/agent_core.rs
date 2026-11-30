@@ -776,12 +776,20 @@ impl Agent {
                 match mgr.diff_trees(session_id, anchor, &after).await {
                     Ok(files) => files,
                     Err(e) if e.is_not_found() => {
-                        tracing::warn!(
+                        // 缺轮末树（老会话 / 进程在轮末崩溃）：**不猜、也不扫**。
+                        //
+                        // 拿轮前树去比「此刻的工作区」，算出来的并不是「AI 这一轮
+                        // 改了什么」，而是「那一轮结束之后到现在的一切变化」——用户
+                        // 自己手动改的文件也会被算成 AI 改的。而代价是每次打开会话都要
+                        // 重扫整棵工作区（实测 28k 文件 / 7.6 GB = 4.3 s）。
+                        //
+                        // 所以展示层留空：**没有轮末树就没有那张卡片**。宁缺勿错。
+                        tracing::debug!(
                             session = %session_id,
                             anchor = %anchor,
-                            "缺轮末树，产出物退化为全量扫描（每轮首次打开发生一次）"
+                            "缺轮末树，本轮不展示产出物（不猜测、不重扫工作区）"
                         );
-                        mgr.changed_paths(session_id, anchor).await?
+                        Vec::new()
                     }
                     Err(e) => return Err(e),
                 }
