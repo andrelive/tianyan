@@ -686,15 +686,27 @@ impl SessionStore {
         // NULL = 未知（老数据未回填 / 空会话），前端按「基线缺失」回退原行为。
         // 可见性（ADR-056）：水位之后的行是待重做数据，**不计入条数、不参与最后
         // 时间**——否则回退后会话列表的条数虚高，排序时间还会漂到被回退的消息上。
+        //
+        // 第 5 列（排序键）用 **`ORDER BY seq DESC LIMIT 1` 取最后一条可见消息的 ts**，
+        // 不是 `MAX(ts)`：
+        // - 性能：`MAX(ts)` 必须扫完该会话**全部可见行**才能确定最大值（实测 62 会话
+        //   / 18 万条消息 **993 ms**）；换成按 seq 倒序取第一条后，走同一个
+        //   `(session_id, seq)` 唯一索引**拿到第一条即停**（**0.2 ms**，5000×）。
+        // - 语义：这条查询要回答的是「最后一条消息是什么时候」，不是「最大的时间戳
+        //   是多少」。全库 18 万组相邻消息里有 5 组 ts 略倒序（时钟回拨/并发写），
+        //   此时「最后一条的 ts」才是用户看到的那个时间。
+        // - `ORDER BY` 引用别名 `last_ts`，避免把这个子查询再算一遍（此前两处各算
+        //   一次，各自 490 ms）。
         const VISIBLE: &str = "AND m.seq < COALESCE(sm.visible_from_seq, 9223372036854775807)";
         let sql = format!(
             "SELECT sm.session_id, sm.header_json, sm.created_at, \
              (SELECT COUNT(*) FROM session_messages m WHERE m.session_id = sm.session_id {VISIBLE}), \
-             (SELECT MAX(m.ts) FROM session_messages m WHERE m.session_id = sm.session_id {VISIBLE}), \
+             (SELECT m.ts FROM session_messages m WHERE m.session_id = sm.session_id {VISIBLE} \
+              ORDER BY m.seq DESC LIMIT 1) AS last_ts, \
              sm.first_request_tokens \
              FROM session_meta sm WHERE sm.parent_session_id IS NULL \
              AND sm.session_id NOT LIKE 'evolution-%' \
-             ORDER BY COALESCE((SELECT MAX(m.ts) FROM session_messages m WHERE m.session_id = sm.session_id {VISIBLE}), sm.created_at) DESC"
+             ORDER BY COALESCE(last_ts, sm.created_at) DESC"
         );
         let mut stmt = conn
             .prepare(&sql)
@@ -1867,6 +1879,43 @@ mod tests {
                 .iter()
                 .all(|m| m.seq < 3),
             "跨会话增量（演化材料）不得含已回退内容"
+        );
+    }
+
+    /// 列表排序键 = **最后一条可见消息的 ts**，不是「最大的 ts」。
+    ///
+    /// 两种口径在 ts 单调时结果相同，但：
+    /// - 性能：`MAX(ts)` 要扫完该会话全部可见行才能定值（实测 62 会话 / 18 万条
+    ///   **993 ms**）；`ORDER BY seq DESC LIMIT 1` 走同一个 `(session_id, seq)` 索引
+    ///   **拿到第一条即停**（**0.2 ms**）。
+    /// - 语义：这条查询回答的是「最后一条消息是什么时候」。全库 18 万组相邻消息里
+    ///   有 5 组 ts 略倒序（时钟回拨 / 并发写），此时「最后一条的 ts」才是用户在
+    ///   列表上看到的那个时间。
+    ///
+    /// 判别力：本测试把中间那条的 ts 设成最大，改回 `MAX(ts)` 会得到 9000 → 必红。
+    #[tokio::test]
+    async fn test_list_meta_last_time_is_last_visible_message_not_max_ts() {
+        let (store, _recall) = make_store_and_recall().await;
+        store.create("s1", &SessionHeader::default()).await.unwrap();
+        // 三条消息，人为让第 2 条（seq=1）的 ts 最大
+        for (id, created) in [("a", 1_000_i64), ("bb", 9_000), ("ccc", 5_000)] {
+            let mut m = msg(id, MessageRole::User, id);
+            m.time.created = created;
+            store.append_message("s1", &m).await.unwrap();
+        }
+        let meta = store.list_meta().await.unwrap();
+        assert_eq!(meta.len(), 1);
+        assert_eq!(
+            meta[0].last_message_at,
+            Some(5_000),
+            "应取最后一条（seq=2）的 ts，而不是最大 ts 9000"
+        );
+        // 回退到 seq=2 之前：只剩 a / bb 可见 → 排序键回到 bb 的 9000
+        store.set_visible_from("s1", 2).await.unwrap();
+        assert_eq!(
+            store.list_meta().await.unwrap()[0].last_message_at,
+            Some(9_000),
+            "回退后应取可见区最后一条（seq=1）的 ts"
         );
     }
 

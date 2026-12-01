@@ -39,6 +39,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `session_header`（`SELECT header_json`）；`delete_session` 的存在性检查同样从
   `get_session().is_some()` 改为 `session_exists`（`SELECT EXISTS`）。新增回归测试
   钉住「读单个头部字段不加载全链」（改回 `get_session` 必红）。
+- **会话列表查询 993 ms → 0.2 ms**（`GET /sessions` 实测 1007–1101 ms，每次切会话、
+  每轮对话、事件触发唤醒都刷）：排序键用 `MAX(m.ts)`，SQLite 必须**扫完每个会话的
+  全部可见消息**才能定值，且 `ORDER BY` 里把这个相关子查询**又算了一遍**。改为
+  `(SELECT m.ts ... ORDER BY m.seq DESC LIMIT 1)`——同一个 `(session_id, seq)` 唯一
+  索引，**拿到第一条即停**；`ORDER BY` 引用别名 `last_ts` 不再重算。**零 schema 迁移、
+  零缓存列**：不需要把「最后活动时间」冗余成字段，也就不存在「每条消息都要同步更新、
+  回退/rewrite/批量导入都要维护」的问题（能靠索引早期终止的，绝不加冗余列）。
+  语义同时更准：全库 182,000 组相邻消息里有 5 组 `ts` 略倒序（时钟回拨 / 并发写），
+  此时「最后一条消息的 ts」才是用户在列表上看到的那个时间（`MAX(ts)` 只是它的近似）。
+  新增回归测试构造 ts 倒序，钉住「取最后一条而不是最大 ts」（改回 `MAX(ts)` 必红）。
 
 ### Removed
 
