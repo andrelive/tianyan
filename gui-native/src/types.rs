@@ -349,31 +349,33 @@ pub(crate) struct SessionRow {
     pub(crate) first_request_tokens: Option<u64>,
 }
 
-/// 左栏的一行 —— **分组行 / 会话行 / 「查看更多」行混排**。
+/// 左栏的一行 —— **会话行 / 「查看更多」行**。
 ///
-/// 与 `SessionRow`（原始会话数据）分开：一行的「是什么」由折叠状态、选中态、
-/// 后台任务数共同决定，不能从会话数据直接推出来。
+/// 1.2.17 起左栏是**一条全局时间线**，不再有工作区分组行
+/// （分组把全局时间线打散：实测时间线第 2 名的会话在分组列表里排第 21 名）。
+/// 与 `SessionRow`（原始会话数据）分开：一行的「是什么」由选中态、
+/// 后台任务数、是否已绑定工作区共同决定，不能从会话数据直接推出来。
 #[derive(Clone, Debug)]
 pub(crate) enum SessionListRow {
-    /// 工作区分组行（目录名 + 会话数 + 折叠箭头）
-    Group {
-        key: String,
-        label: String,
-        count: usize,
-        collapsed: bool,
-    },
     /// 会话行
     Session {
         id: String,
         title: String,
-        /// 副标题：相对时间（右对齐信息，空串则不画）
+        /// 副行左侧的工作区标签（目录末段名）。
+        ///
+        /// `Some` = 会话**显式绑定**了该目录；`None` = 从未绑定，渲染侧给
+        /// 「未绑定工作区」虚线兜底。**不要**在这里填全局默认目录
+        /// （`[agent] working_directory`）：那是执行期的兜底，不是用户的选择，
+        /// 老会话当年的默认目录还可能与今天不同，填进去就是伪造归属。
+        ws: Option<String>,
+        /// 副行右侧：相对时间（`3 小时前`；空串则不画）
         meta: String,
         /// 该会话正在跑的后台任务数（>0 显示红色角标）
         tasks: usize,
         selected: bool,
     },
-    /// 组内折叠的「查看更多 (n)」行
-    More { key: String, hidden: usize },
+    /// 列表底部折叠的「查看更多 (n)」行
+    More { hidden: usize },
 }
 /// 目录选择器选中的目录用在哪里。
 #[derive(Clone, Copy, PartialEq)]

@@ -410,9 +410,15 @@ Invoke-RestMethod http://127.0.0.1:3010/act -Method Post -ContentType applicatio
 ```
 
 能断言的东西（以前只能看图的）：`messages.last.head`（消息正文渲染出来没有）、
-`sessions_rows`（分组折叠 / 查看更多剩几条）、`picker.current`（目录选择器在第几层）、
+`sessions_rows`（时间线可见条数 / 每条的 `ws` 工作区标签 / 查看更多剩几条）、
+`picker.current`（目录选择器在第几层）、
 `workspace.diff.files` 与单文件 `+N −M`、`tasks.items[].activity`（子代理活动流拉到几条）。
 完整动作清单见 `src/automation.rs` 的 `apply_action`。
+
+左栏相关状态与动作（1.2.17 起是一条全局时间线）：状态 `sessions_shown`（「查看更多」
+累计展开条数）、`session_query`（过滤词）；动作 `expand_sessions`、
+`session_query_set`（写过滤词并重算派生行。**只写查询状态，不回填输入框**——
+`InputState` 没有 `set_value`，视觉值需真实键入才变）。
 
 > 端口**默认不开**：没设 `TIANYAN_GUI_AUTOMATION_PORT` 就不监听（生产 MSI 不带该变量）。
 > 只绑 `127.0.0.1`，且 `state` 不含 `api_key`。

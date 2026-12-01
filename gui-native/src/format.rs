@@ -138,7 +138,10 @@ pub(crate) fn format_relative(ts: &str) -> String {
     }
 }
 
-/// 工作目录 → 分组展示名（末级目录名；默认组显示「默认」）。
+/// 工作目录 → 展示名（末级目录名；空串返回「默认」）。
+///
+/// 1.2.17 起左栏不再按工作区分组，它现在是**会话行副行的工作区标签**：
+/// 只在会话显式绑定了目录时调用（未绑定走另一条分支显示「未绑定工作区」）。
 pub(crate) fn group_label(workdir: &str) -> String {
     if workdir.is_empty() {
         return "默认".to_string();

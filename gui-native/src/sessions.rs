@@ -1,7 +1,11 @@
-//! 左栏会话列表：分组、折叠、增删改、多会话 Tab。
+//! 左栏会话列表：一条全局时间线（搜索 / 查看更多）、增删改、多会话 Tab。
 //!
-//! 派生关系：`sessions_data`（服务端原样）+ 折叠态 + 选中态 → `session_rows`
-//! （渲染用的行）。任何一项变化都要 `rebuild_session_rows` 重算，不就地改行。
+//! 派生关系：`sessions_data`（服务端原样）+ 搜索词 + 展开计数 + 选中态 →
+//! `session_rows`（渲染用的行）。任何一项变化都要 `rebuild_session_rows` 重算，
+//! 不就地改行。
+//!
+//! 1.2.17 起**不再按工作区分组**：分组把全局时间线打散了（实测 62 条会话里，
+//! 时间线第 2 名的会话在分组列表里排第 21 名）。工作区身份改为会话行副行的标签。
 
 use crate::*;
 // 显式导入：gpui 也导出 `View`（trait）与 `AppRef`，glob 会与我们的同名枚举/别名歧义
@@ -125,75 +129,38 @@ impl ClientApp {
         .detach();
     }
 
-    /// 重建左栏行（分组 / 会话 / 查看更多）。
+    /// 重建左栏行（会话 / 查看更多）。
     ///
-    /// 排序对齐 `src/components/session/SessionList.tsx` 的 `sortGroups`：
-    /// 1.「最近活跃」段：24h 内有活动的工作区，按组内最近时间倒序，最多 3 个；
-    /// 2.「其余」段：按路径字母序（稳定段，位置不随使用漂移）；
-    /// 3. 默认组（`""`）始终垫底（即使没有未绑定会话，也要能在这儿新建）。
+    /// 1.2.17 起左栏是**一条全局时间线**：不按工作区分组、不折叠分组。
     ///
-    /// 组内折叠：初始 3 条 + 「查看更多」累加；**当前会话始终可见**（从别处切进
-    /// 深处会话时不会被折叠藏住，同 Tauri 版）。
+    /// 三个约束：
+    /// 1. 顺序按 `updated_at` 倒序（= 最后一条消息时间）。服务端 `list_meta` 已按
+    ///    它排序，这里再排一次是为了不依赖上游顺序；**排序键只有一处口径**，
+    ///    这次改造不动它（换成「最后一条 user 消息」实测只影响 2/62 条换位）；
+    /// 2. 初始 `SESSIONS_INITIAL_VISIBLE` 条 +「查看更多」每次 `SESSIONS_LOAD_STEP`；
+    ///    **搜索态不折叠**（搜了还要翻页就不是搜索）；
+    /// 3. 当前会话始终可见（从深处切进来时不被上限藏住）。
+    ///
+    /// 工作区标签只表示「用户给这个会话选过哪个目录」：未绑定给 `None`（渲染侧虚线
+    /// 兜底「未绑定工作区」）。**不要**在这里填 `[agent] working_directory`——那是
+    /// 执行期兜底，不是历史事实（老会话当年的默认目录可能和今天不同）。
     pub(crate) fn rebuild_session_rows(&mut self, cx: &mut Context<Self>) {
-        use std::collections::{BTreeMap, HashSet};
-        let mut groups: BTreeMap<String, Vec<&SessionRow>> = BTreeMap::new();
-        groups.entry(String::new()).or_default();
-        for s in &self.sessions_data {
-            groups
-                .entry(s.working_directory.clone())
-                .or_default()
-                .push(s);
-        }
-        for list in groups.values_mut() {
-            list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
-        }
-        let now = now_unix_secs();
-        let last_activity = |list: &[&SessionRow]| -> i64 {
-            list.iter()
-                .filter_map(|s| parse_rfc3339_secs(&s.updated_at))
-                .max()
-                .unwrap_or(0)
-        };
-        let mut active: Vec<(String, Vec<&SessionRow>)> = groups
+        let q = self.session_query.trim().to_lowercase();
+        let mut list: Vec<SessionRow> = self
+            .sessions_data
             .iter()
-            .filter(|(k, l)| !k.is_empty() && last_activity(l) >= now - ACTIVE_GROUP_WINDOW_SECS)
-            .map(|(k, l)| (k.clone(), l.clone()))
+            .filter(|s| {
+                q.is_empty()
+                    || s.title.to_lowercase().contains(&q)
+                    || s.working_directory.to_lowercase().contains(&q)
+            })
+            .cloned()
             .collect();
-        // sort_by_key + Reverse：比较键只算一次（sort_by 的闭包会被反复调用）
-        active.sort_by_key(|a| std::cmp::Reverse(last_activity(&a.1)));
-        active.truncate(ACTIVE_GROUP_LIMIT);
-        let active_keys: HashSet<&str> = active.iter().map(|(k, _)| k.as_str()).collect();
-        let mut rest: Vec<(String, Vec<&SessionRow>)> = groups
-            .iter()
-            .filter(|(k, _)| !k.is_empty() && !active_keys.contains(k.as_str()))
-            .map(|(k, l)| (k.clone(), l.clone()))
-            .collect();
-        rest.sort_by(|a, b| a.0.cmp(&b.0));
-        let mut ordered = active;
-        ordered.extend(rest);
-        ordered.extend(
-            groups
-                .iter()
-                .filter(|(k, _)| k.is_empty())
-                .map(|(k, l)| (k.clone(), l.clone())),
-        );
+        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
 
-        let mut rows: Vec<SessionListRow> = Vec::new();
-        for (key, list) in ordered {
-            let collapsed = self.collapsed_groups.contains(&key);
-            let count = list.len();
-            rows.push(SessionListRow::Group {
-                label: group_label(&key),
-                key: key.clone(),
-                count,
-                collapsed,
-            });
-            if collapsed {
-                continue;
-            }
-            let base =
-                SESSIONS_INITIAL_VISIBLE + self.expanded_groups.get(&key).copied().unwrap_or(0);
-            let visible = match self
+        let visible = if q.is_empty() {
+            let base = SESSIONS_INITIAL_VISIBLE + self.sessions_shown;
+            match self
                 .current_session
                 .as_deref()
                 .and_then(|id| list.iter().position(|s| s.id == id))
@@ -201,20 +168,29 @@ impl ClientApp {
                 Some(pos) if pos >= base => pos + 1,
                 _ => base,
             }
-            .min(count);
-            for s in list.iter().take(visible) {
-                rows.push(SessionListRow::Session {
-                    id: s.id.clone(),
-                    title: s.title.clone(),
-                    meta: format_relative(&s.updated_at),
-                    tasks: self.running_tasks_of(&s.id),
-                    selected: self.current_session.as_deref() == Some(s.id.as_str()),
-                });
-            }
-            let hidden = count.saturating_sub(visible);
-            if hidden > 0 {
-                rows.push(SessionListRow::More { key, hidden });
-            }
+            .min(list.len())
+        } else {
+            list.len()
+        };
+
+        let mut rows: Vec<SessionListRow> = Vec::with_capacity(visible + 1);
+        for s in list.iter().take(visible) {
+            rows.push(SessionListRow::Session {
+                id: s.id.clone(),
+                title: s.title.clone(),
+                ws: if s.working_directory.trim().is_empty() {
+                    None
+                } else {
+                    Some(group_label(&s.working_directory))
+                },
+                meta: format_relative(&s.updated_at),
+                tasks: self.running_tasks_of(&s.id),
+                selected: self.current_session.as_deref() == Some(s.id.as_str()),
+            });
+        }
+        let hidden = list.len().saturating_sub(visible);
+        if hidden > 0 {
+            rows.push(SessionListRow::More { hidden });
         }
         self.session_rows = rows;
         cx.notify();
@@ -268,17 +244,11 @@ impl ClientApp {
         }
     }
 
-    /// 折叠 / 展开一个工作区分组。
-    pub(crate) fn toggle_group(&mut self, key: String, cx: &mut Context<Self>) {
-        if !self.collapsed_groups.remove(&key) {
-            self.collapsed_groups.insert(key);
-        }
-        self.rebuild_session_rows(cx);
-    }
-
-    /// 组内「查看更多」：再展开 `SESSIONS_LOAD_STEP` 条。
-    pub(crate) fn expand_group(&mut self, key: String, cx: &mut Context<Self>) {
-        *self.expanded_groups.entry(key).or_insert(0) += SESSIONS_LOAD_STEP;
+    /// 「查看更多」：再展开 `SESSIONS_LOAD_STEP` 条。
+    ///
+    /// 全局一条时间线，展开量是**一个全局计数**（不再按工作区组各记一份）。
+    pub(crate) fn expand_sessions(&mut self, cx: &mut Context<Self>) {
+        self.sessions_shown += SESSIONS_LOAD_STEP;
         self.rebuild_session_rows(cx);
     }
 
@@ -1183,74 +1153,19 @@ impl ClientApp {
         .detach();
     }
 
-    /// 左栏的一行（分组 / 会话 / 查看更多）。
+    /// 左栏的一行（会话 / 查看更多）。
     ///
-    /// 行高由内容决定，不再用等高虚拟列表：三类行的高度本来就不一样，而
-    /// `List` 的测量缓存会把「查看更多」压到上一行标题上（实测重叠）。
+    /// 行高由内容决定，不用等高虚拟列表：两类行的高度不一样，而 `List` 的测量
+    /// 缓存会把「查看更多」压到上一行标题上（实测重叠）。
     pub(crate) fn render_session_row(&self, ix: usize, cx: &mut Context<Self>) -> AnyElement {
         let Some(row) = self.session_rows.get(ix).cloned() else {
             return div().into_any_element();
         };
         match row {
-            SessionListRow::Group {
-                key,
-                label,
-                count,
-                collapsed,
-            } => {
-                let chevron = if collapsed {
-                    IconName::ChevronRight
-                } else {
-                    IconName::ChevronDown
-                };
-                div()
-                    .id(("ws-group", ix))
-                    .w_full()
-                    .px_1()
-                    .py_1()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .child(
-                        svg()
-                            .path(chevron.path())
-                            .size(px(11.))
-                            .text_color(rgb(colors::TEXT_TERTIARY())),
-                    )
-                    .child(
-                        svg()
-                            .path(IconName::FolderOpen.path())
-                            .size(px(12.))
-                            .text_color(rgb(colors::TEXT_TERTIARY())),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .overflow_hidden()
-                            .text_size(px(11.))
-                            .text_color(rgb(colors::TEXT_SECONDARY()))
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.))
-                            .text_color(rgb(colors::TEXT_TERTIARY()))
-                            .child(format!("{count}")),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.toggle_group(key.clone(), cx);
-                    }))
-                    .into_any_element()
-            }
             SessionListRow::Session {
                 id,
                 title,
+                ws,
                 meta,
                 tasks,
                 selected,
@@ -1392,14 +1307,67 @@ impl ClientApp {
                     .flex_col()
                     .gap_1()
                     .child(head)
+                    // 副行：工作区标签（绑定 → 末段名；未绑定 → 虚线兜底）+「·」+ 相对时间。
+                    // 标签宽度上限 112px：末段名过长时截断（现网最长
+                    // `gnss_bundle_20261022-20261026`），别让它把时间挤掉。
                     .child(
                         div()
-                            .text_size(px(11.))
-                            .text_color(rgb(colors::TEXT_SECONDARY()))
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .overflow_hidden()
-                            .child(meta),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(match ws.clone() {
+                                Some(name) => div()
+                                    .flex_shrink_0()
+                                    .max_w(px(112.))
+                                    .px_1()
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(rgb(0x4a4a55))
+                                    .bg(rgb(colors::BG_TERTIARY()))
+                                    .text_size(px(10.))
+                                    .text_color(rgb(colors::TEXT_SECONDARY()))
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .overflow_hidden()
+                                    .child(name)
+                                    .into_any_element(),
+                                // 从没绑定过：如实说「未绑定」，不拿默认目录冒充归属
+                                None => div()
+                                    .flex_shrink_0()
+                                    .px_1()
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_dashed()
+                                    .border_color(rgb(0x45454d))
+                                    .text_size(px(10.))
+                                    .text_color(rgb(colors::TEXT_TERTIARY()))
+                                    .whitespace_nowrap()
+                                    .child("未绑定工作区")
+                                    .into_any_element(),
+                            })
+                            .children(if meta.is_empty() {
+                                None
+                            } else {
+                                Some(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(10.))
+                                        .text_color(rgb(colors::TEXT_TERTIARY()))
+                                        .child("·"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(colors::TEXT_SECONDARY()))
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .overflow_hidden()
+                                    .child(meta),
+                            ),
                     )
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_session(id.clone(), Some(window), cx);
@@ -1418,7 +1386,7 @@ impl ClientApp {
                     }))
                     .into_any_element()
             }
-            SessionListRow::More { key, hidden } => div()
+            SessionListRow::More { hidden } => div()
                 .id(("ws-more", ix))
                 .w_full()
                 .pl_4()
@@ -1438,8 +1406,8 @@ impl ClientApp {
                         .text_color(rgb(colors::TEXT_TERTIARY()))
                         .child(format!("({hidden})")),
                 )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.expand_group(key.clone(), cx);
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.expand_sessions(cx);
                 }))
                 .into_any_element(),
         }

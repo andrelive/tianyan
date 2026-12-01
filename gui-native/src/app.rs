@@ -86,6 +86,19 @@ impl ClientApp {
             },
         )
         .detach();
+        // 左栏会话搜索框：改动即重算派生行（`rebuild_session_rows` 里过滤 + 不折叠）
+        let session_search = cx.new(|cx| InputState::new(window, cx).placeholder("搜索会话..."));
+        cx.subscribe_in(
+            &session_search,
+            window,
+            |this, _input, event: &InputEvent, _window, cx| {
+                if let InputEvent::Change = event {
+                    this.session_query = this.session_search.read(cx).value().to_string();
+                    this.rebuild_session_rows(cx);
+                }
+            },
+        )
+        .detach();
         // 文件选择弹窗的过滤框：改动即过滤（同 roles/tools 搜索框的口径）
         let kb_pick_search = cx.new(|cx| InputState::new(window, cx).placeholder("按名字过滤…"));
         cx.subscribe_in(
@@ -129,8 +142,9 @@ impl ClientApp {
             sessions_data: Vec::new(),
             last_viewport_h: px(0.),
             scroll_probe: std::cell::Cell::new(None),
-            collapsed_groups: std::collections::HashSet::new(),
-            expanded_groups: std::collections::HashMap::new(),
+            sessions_shown: 0,
+            session_query: String::new(),
+            session_search,
             hovered_session: None,
             all_tasks: Vec::new(),
             expanded_task: None,

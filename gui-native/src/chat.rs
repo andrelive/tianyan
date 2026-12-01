@@ -12,6 +12,7 @@ use crate::theme::colors;
 use crate::types::View;
 use crate::types::*;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::Input;
 use gpui_kit::component::progress::ProgressCircle;
 use gpui_kit::list as gpui_list;
 
@@ -421,7 +422,7 @@ impl ClientApp {
             .into_any_element()
     }
 
-    /// 左栏：头部（状态行 + 新建会话 / 新建目录）+ 分组列表 + 底部文件视图入口。
+    /// 左栏：头部（状态行 + 新建会话）+ 搜索框 + 时间线列表 + 底部文件视图入口。
     pub(crate) fn render_chat_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .w(px(colors::LIST_WIDTH))
@@ -483,7 +484,22 @@ impl ClientApp {
                             })),
                     ),
             )
-            // 分组列表（gpui-component `List`：自带虚拟化与滚动）
+            // 搜索框：本地过滤标题与工作目录（62 条全在内存，零往返）。
+            // 搜索态**不折叠**（见 `rebuild_session_rows`）——搜了还要翻页就不是搜索。
+            .child(
+                div().px_2().pt_2().child(
+                    div()
+                        .w_full()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(colors::BORDER()))
+                        .bg(rgb(colors::BG_PRIMARY()))
+                        .px_2()
+                        .py_1()
+                        .child(Input::new(&self.session_search).appearance(false)),
+                ),
+            )
+            // 会话列表：一条全局时间线（1.2.17 起不再按工作区分组）
             .child(
                 div()
                     .flex_1()
@@ -493,11 +509,13 @@ impl ClientApp {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .children(
+                    .children(if self.session_rows.is_empty() {
+                        vec![self.render_session_list_empty()]
+                    } else {
                         (0..self.session_rows.len())
                             .map(|ix| self.render_session_row(ix, cx))
-                            .collect::<Vec<_>>(),
-                    )
+                            .collect::<Vec<_>>()
+                    })
                     .overflow_y_scrollbar(),
             )
             // 底部：文件视图入口（占位页；与 Tauri 版同位置）
@@ -535,6 +553,53 @@ impl ClientApp {
                     ),
             )
             .into_any_element()
+    }
+
+    /// 左栏空态：没有会话，或搜索没有命中。
+    ///
+    /// 两种空态必须分开说：前者要指路（点 `+` 选目录），后者要说明「是过滤没命中，
+    /// 不是会话没了」——否则用户会以为数据丢了（左栏空白本来就是最吓人的形态，
+    /// 1.2.7 那次「侧边栏全空白」就是这么被用户察觉的）。
+    fn render_session_list_empty(&self) -> AnyElement {
+        let q = self.session_query.trim();
+        let (title, hint) = if q.is_empty() {
+            ("还没有会话", "点右上角 ＋，选一个目录开始")
+        } else {
+            ("没有匹配的会话", "换个关键词，或清空搜索框")
+        };
+        let mut col = div()
+            .w_full()
+            .px_2()
+            .py(px(28.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_1()
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(colors::TEXT_SECONDARY()))
+                    .child(title),
+            )
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(colors::TEXT_TERTIARY()))
+                    .child(hint),
+            );
+        if !q.is_empty() {
+            col = col.child(
+                div()
+                    .mt_1()
+                    .px_1()
+                    .rounded_md()
+                    .bg(rgb(colors::BG_TERTIARY()))
+                    .text_size(px(10.))
+                    .text_color(rgb(colors::TEXT_SECONDARY()))
+                    .child(ellipsis(q, 16)),
+            );
+        }
+        col.into_any_element()
     }
 
     /// 右栏：会话 Tab 条 + 消息列 + 三条横幅 + 输入卡片 + 统计行。

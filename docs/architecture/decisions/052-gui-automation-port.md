@@ -141,9 +141,9 @@ HTTP handler ──send(Envelope{cmd, oneshot})──▶ mpsc ──▶ UI 主�
 | `session` | `current` / `title` / `count` |
 | `messages` | `loaded` / `total` / `last{role, chars, head(160字), segs, tool_calls, compression}` |
 | `input` | 输入框当前文本 |
-| `sessions_rows` | 左栏混排行（`kind: group/session/more`，含 `collapsed` / `hidden` / `selected`） |
+| `sessions_rows` | 左栏行（`kind: session/more`，含 `ws` 工作区标签 / `hidden` / `selected`；1.2.17 起无 `group`） |
 | `sessions_data` | 会话原始数据（含 `working_directory` / `updated_at`） |
-| `collapsed_groups` / `expanded_groups` | 分组折叠态 / 组内额外展开条数 |
+| `sessions_shown` / `session_query` | 「查看更多」累计展开条数 / 左栏过滤词（1.2.17 取代 `collapsed_groups` / `expanded_groups`） |
 | `dialog` | `{kind[, target]}` 或 null |
 | `picker` | `open` / `current` / `parent` / `names` / `entries` / `status` |
 | `workspace` | `root` / `path` / `status` / `entries[]` / `file{path,lines,chars}` / `diff{open,status,files[],current{path,lines,added,removed}}` |

@@ -17,6 +17,12 @@
 
 ## 决策
 
+> **后续变更（1.2.17）**：第 1、4 条里「前端侧边栏按工作区分组」已改为**一条全局时间线**
+> （分组会打断全局时间线：实测时间线第 2 名的会话在分组列表里排第 21 名）；
+> 工作区身份降为会话行副行的标签（绑定目录末段名；未绑定显示「未绑定工作区」）。
+> 本 ADR 的**契约部分不变**：`SessionHeader.working_directory`、`working_directory(fallback)`
+> 解析规则、`PUT /sessions/{id}/workspace`、快照根随会话解析，全部照旧。
+
 ### 1. 会话级工作区字段（绑定关系显式化）
 
 `SessionHeader.working_directory: Option<String>`（JSONL 首行持久化，serde 缺省 None，旧会话双向兼容）。`Session::working_directory(fallback)` 解析生效目录：**会话级绑定优先（目录必须存在），缺省回退全局配置**。

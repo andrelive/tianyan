@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.17] - 2026-12-01
+
+### Changed
+
+- **左侧会话列表改成一条全局时间线**（不再按工作区分组）：分组把全局时间线打散了
+  ——实测 62 条会话里，时间线第 2 名的会话在分组列表里排到第 21 名（组内只出 3 条 +
+  「查看更多」，组间按「最近活跃 3 组 / 其余路径字母序 / 默认组垫底」）。现在按最后
+  一条消息时间倒序平铺，首屏 12 条 +「查看更多」每次 10 条，当前会话始终可见。
+  排序键与副行时间文案都保持原口径（换成「最后一条用户消息」实测只影响 2/62 条换位）。
+- **会话行副行加工作区标签**：显示会话**绑定**目录的末段名（如 `tianyan`、`xuannv-os`）；
+  从未绑定的会话显示「未绑定工作区」（虚线框）。标签只表示「你给这个会话选过哪个目录」，
+  不用执行期兜底目录（`[agent] working_directory`）冒充归属——现网 16 条未绑定会话里
+  12 条当年在别的目录干过活（工具痕迹落在用户目录、各项目目录等处，没有一条落在
+  今天默认的工作目录）。
+- **左栏加会话搜索框**：本地过滤标题与工作目录（会话列表全在内存，零往返）；
+  搜索态不折叠，直接列出全部命中。
+
+### Removed
+
+- 工作区分组折叠（`collapsed_groups` / `expanded_groups`）与自动化动作 `toggle_group`；
+  `expand_group` 改名 `expand_sessions`（全局一个展开计数，不再按组各记一份）。
+
 ## [1.2.16] - 2026-11-23
 
 ### Changed

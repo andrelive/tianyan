@@ -89,13 +89,10 @@ pub(crate) const MESSAGE_BASE: usize = 50;
 /// 不是性能闸门（列表是虚拟化的，只布局可见项），而是防「一路滚到 5000 条」
 /// 那种极端内存占用。
 pub(crate) const MAX_LOADED_MESSAGES: usize = 600;
-/// 左栏组内初始可见会话数（对齐 Tauri 版 `SESSIONS_INITIAL_VISIBLE`）
-pub(crate) const SESSIONS_INITIAL_VISIBLE: usize = 3;
+/// 左栏初始可见会话数（1.2.17 起是全局时间线：不是「每组 3 条」而是「首屏 12 条」）
+pub(crate) const SESSIONS_INITIAL_VISIBLE: usize = 12;
 /// 「查看更多」单次要展开的条数（`SESSIONS_LOAD_STEP`）
 pub(crate) const SESSIONS_LOAD_STEP: usize = 10;
-/// 「最近活跃」段的时间窗口（24h）与组数上限
-pub(crate) const ACTIVE_GROUP_WINDOW_SECS: i64 = 24 * 3_600;
-pub(crate) const ACTIVE_GROUP_LIMIT: usize = 3;
 /// 顶部会话 Tab 上限（超出丢弃最早打开的；当前会话永不被丢）
 pub(crate) const MAX_SESSION_TABS: usize = 8;
 
@@ -109,15 +106,17 @@ pub(crate) const MAX_SESSION_TABS: usize = 8;
 pub(crate) type ScrollProbeKey = (usize, i32, usize, usize, i32, bool);
 
 struct ClientApp {
-    /// 左栏派生行（分组 / 会话 / 查看更多）：由 `rebuild_session_rows` 从
-    /// `sessions_data` + 折叠态 + 选中态 + 任务角标重新算出
+    /// 左栏派生行（会话 / 查看更多）：由 `rebuild_session_rows` 从
+    /// `sessions_data` + 搜索词 + 展开计数 + 选中态 + 任务角标重新算出
     pub(crate) session_rows: Vec<SessionListRow>,
-    /// 会话原始数据（左栏分组的真相源；`sessions` 那份是按折叠/选中态**派生**的行）
+    /// 会话原始数据（左栏的真相源；`session_rows` 是按搜索/展开/选中态**派生**的行）
     pub(crate) sessions_data: Vec<SessionRow>,
-    /// 折叠的工作区分组（key = `working_directory`）
-    pub(crate) collapsed_groups: std::collections::HashSet<String>,
-    /// 组内额外展开条数（key = `working_directory`；点「查看更多」累加）
-    pub(crate) expanded_groups: std::collections::HashMap<String, usize>,
+    /// 「查看更多」累计额外展开的条数（全局一条时间线，不再按组记）
+    pub(crate) sessions_shown: usize,
+    /// 左栏搜索词（匹配标题与工作目录；空 = 不过滤，且**搜索时不折叠**）
+    pub(crate) session_query: String,
+    /// 左栏搜索输入框实体（`InputState` 的当前值即 `session_query` 的来源）
+    pub(crate) session_search: Entity<InputState>,
     /// 左栏当前鼠标悬停的会话 id —— 行内的「重命名 / 删除」只在悬停时出现
     /// （对齐 Web 版 `hoveredSession === session.id` 的口径）
     pub(crate) hovered_session: Option<String>,

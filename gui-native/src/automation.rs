@@ -233,27 +233,19 @@ impl ClientApp {
             .session_rows
             .iter()
             .map(|row| match row {
-                SessionListRow::Group {
-                    key,
-                    label,
-                    count,
-                    collapsed,
-                } => serde_json::json!({
-                    "kind": "group", "key": key, "label": label,
-                    "count": count, "collapsed": collapsed,
-                }),
                 SessionListRow::Session {
                     id,
                     title,
+                    ws,
                     meta,
                     tasks,
                     selected,
                 } => serde_json::json!({
                     "kind": "session", "id": id, "title": title,
-                    "meta": meta, "tasks": tasks, "selected": selected,
+                    "ws": ws, "meta": meta, "tasks": tasks, "selected": selected,
                 }),
-                SessionListRow::More { key, hidden } => serde_json::json!({
-                    "kind": "more", "key": key, "hidden": hidden,
+                SessionListRow::More { hidden } => serde_json::json!({
+                    "kind": "more", "hidden": hidden,
                 }),
             })
             .collect();
@@ -489,10 +481,10 @@ impl ClientApp {
                 "working_directory": &s.working_directory,
                 "updated_at": &s.updated_at,
             })).collect::<Vec<_>>(),
-            "collapsed_groups": self.collapsed_groups.iter().collect::<Vec<_>>(),
-            "expanded_groups": self.expanded_groups.iter().map(|(k, v)| serde_json::json!({
-                "key": k, "extra": v,
-            })).collect::<Vec<_>>(),
+            // 1.2.17：左栏是一条全局时间线，不再有分组折叠；可见量由一个全局计数控制。
+            // `session_query` 是过滤条件（自动化可直接写它，见 `session_query_set`）。
+            "sessions_shown": self.sessions_shown,
+            "session_query": &self.session_query,
             "dialog": self.dialog.as_ref().map(|d| {
                 let mut v = serde_json::json!({ "kind": d.key() });
                 if let Dialog::WorkspacePicker { target } = d {
@@ -1114,8 +1106,19 @@ impl ClientApp {
             // 上滚加载更早一页（与顶部「↑ 加载更早的消息」按钮同一个方法）
             "load_older" => self.load_older_messages(cx),
             // ---- 左栏 ----
-            "toggle_group" => self.toggle_group(arg_str(cmd, "key")?, cx),
-            "expand_group" => self.expand_group(arg_str(cmd, "key")?, cx),
+            // 一条全局时间线：只剩「查看更多」（展开上限 +N）。
+            "expand_sessions" | "expand_group" => self.expand_sessions(cx),
+            // 写入左栏过滤条件并重算派生行（验证「搜索 → 列表」这条链路）。
+            //
+            // 只写 `session_query`（单一事实源）+ `rebuild_session_rows`，**不动输入框
+            // 内容**：`InputState`（gpui-component 0.6.6）只有 `value()` 没有 `set_value`，
+            // 无法回填视觉值。真实用户路径是「输入框 Change → 写 query → 重算」，
+            // 两条路径共用的正是这一步重算。
+            "session_query_set" => {
+                self.session_query = arg_opt(cmd, "q").unwrap_or_default();
+                self.sessions_shown = 0;
+                self.rebuild_session_rows(cx);
+            }
             // ---- 目录选择器 ----
             "open_picker" => {
                 let target = match arg_str(cmd, "target")?.as_str() {
