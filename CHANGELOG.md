@@ -21,6 +21,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   今天默认的工作目录）。
 - **左栏加会话搜索框**：本地过滤标题与工作目录（会话列表全在内存，零往返）；
   搜索态不折叠，直接列出全部命中。
+- **左栏观感收尾**：搜索框用组件的小号尺寸（整框约 26px，原 36px 在 280px 栏里比
+  会话行还高压住列表）；工作区标签改胶囊形（`rounded_full`）。
+
+### Fixed
+
+- **思考强度在打开会话的瞬间显示成 default**：`thinking = None` 有两种含义——真的选了
+  default，和 `GET /sessions/{id}/model` 还在路上。此前两者都渲染成「default」，冷启动
+  打开一个设了 `max` 的会话会先显示 default 再跳成 max（用户反馈「偶尔会变化，不知道是
+  丢了还是没变」）。现在加 `thinking_loaded`：未确认时显示「…」，拿到值（或请求失败）
+  才收敛；新会话直接视为已确认（它的 default 是事实）。服务端存储本身没问题
+  （实测该会话 `thinking = max` 一直在）。
 
 ### Removed
 

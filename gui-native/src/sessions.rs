@@ -338,6 +338,7 @@ impl ClientApp {
             composer_images: std::mem::take(&mut self.composer_images),
             session_model: self.session_model.take(),
             thinking: self.thinking.take(),
+            thinking_loaded: self.thinking_loaded,
             ctx_live: self.ctx_live.take(),
             ctx_window_live: std::mem::take(&mut self.ctx_window_live),
             ctx_panel_open: std::mem::take(&mut self.ctx_panel_open),
@@ -392,6 +393,9 @@ impl ClientApp {
         self.composer_images.clear();
         self.session_model = None;
         self.thinking = None;
+        // 没有快照 = 没有可信值：先按「未知」渲染（显示「…」），
+        // 由 `open_session` 里的 `load_session_model` 回来后再落到 default 或具体档位
+        self.thinking_loaded = false;
         self.ctx_live = None;
         self.ctx_window_live = 0;
         self.ctx_panel_open = false;
@@ -643,6 +647,7 @@ impl ClientApp {
         self.composer_images = snap.composer_images;
         self.session_model = snap.session_model;
         self.thinking = snap.thinking;
+        self.thinking_loaded = snap.thinking_loaded;
         self.ctx_live = snap.ctx_live;
         self.ctx_window_live = snap.ctx_window_live;
         self.ctx_panel_open = snap.ctx_panel_open;
@@ -779,6 +784,13 @@ impl ClientApp {
         }
         self.streaming = false;
         self.turn_running = false;
+        // 新会话没有服务端选择（模型 / 思考强度在首条消息时才随 `ChatRequest`
+        // 固化到会话头）：`thinking = None` 就是真实的 default，不是「未加载」。
+        // 不置 true 的话选择器会一直卡在「…」（`start_new_session` 不走
+        // `open_session`，没有 `load_session_model` 来收敛它）。
+        if self.current_session.is_none() {
+            self.thinking_loaded = true;
+        }
         // 弹层是 UI 瞬态，不随会话恢复
         self.model_menu_open = false;
         self.thinking_menu_open = false;
@@ -1320,8 +1332,8 @@ impl ClientApp {
                                 Some(name) => div()
                                     .flex_shrink_0()
                                     .max_w(px(112.))
-                                    .px_1()
-                                    .rounded(px(4.))
+                                    .px(px(6.))
+                                    .rounded_full()
                                     .border_1()
                                     .border_color(rgb(0x4a4a55))
                                     .bg(rgb(colors::BG_TERTIARY()))
@@ -1335,8 +1347,8 @@ impl ClientApp {
                                 // 从没绑定过：如实说「未绑定」，不拿默认目录冒充归属
                                 None => div()
                                     .flex_shrink_0()
-                                    .px_1()
-                                    .rounded(px(4.))
+                                    .px(px(6.))
+                                    .rounded_full()
                                     .border_1()
                                     .border_dashed()
                                     .border_color(rgb(0x45454d))

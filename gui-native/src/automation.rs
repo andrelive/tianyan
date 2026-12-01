@@ -976,6 +976,9 @@ impl ClientApp {
                 })),
                 // 思考强度：档位集来自当前模型声明；`options` 为 None = 该模型不支持思考
                 "thinking": self.thinking.clone(),
+                // false = 还没从服务端确认（选择器显示「…」）。断言「未知态会收敛」
+                // 靠它：`select_session` 之后立刻读是 false，settle 之后应变 true。
+                "thinking_loaded": self.thinking_loaded,
                 "thinking_label": self.thinking_label(),
                 "thinking_options": self.thinking_options(),
                 "thinking_menu_open": self.thinking_menu_open,

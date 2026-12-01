@@ -495,6 +495,14 @@ struct ClientApp {
     /// 档位值来自当前模型声明的 `reasoning_efforts`，**原样展示不翻译**
     /// （厂商可能给 low / high / max 等任意值）
     pub(crate) thinking: Option<String>,
+    /// 思考强度是否**已从服务端确认过**——`None` 的两种含义必须分开。
+    ///
+    /// `thinking = None` 有两种来源：① 真的选了 default（不附加思考参数）；
+    /// ② 会话刚打开、`GET /sessions/{id}/model` 还在路上。此前两者都渲染成
+    /// 「default」，冷启动打开一个设了 `max` 的会话会先显示 default 再跳成 max
+    /// （实测反馈：「偶尔会变化，不知道是丢了还是没变」）。未知就显示未知，
+    /// 不替用户断言「你选的是 default」。
+    pub(crate) thinking_loaded: bool,
     /// 思考强度下拉是否展开
     pub(crate) thinking_menu_open: bool,
     /// 最近一轮请求的**实时**用量（流式 `usage` 上报写入，切会话即清）。
@@ -764,6 +772,14 @@ pub(crate) struct SessionSnapshot {
     /// 会话级模型 / 思考强度（服务端权威，restore 后仍会被 `load_session_model` 刷新）
     pub(crate) session_model: Option<(String, String)>,
     pub(crate) thinking: Option<String>,
+    /// 思考强度是否**已从服务端确认过**（`None` 的两种含义必须分开）。
+    ///
+    /// `thinking = None` 有两种来源：① 真的选了 default（不附加思考参数）；
+    /// ② 会话刚打开、`GET /sessions/{id}/model` 还在路上。此前两者都渲染成
+    /// 「default」，用户冷启动打开一个设了 `max` 的会话时会先看到 default 再跳成
+    /// max（实测反馈：「偶尔会变化，不知道是丢了还是没变」）。未知就必须显示未知，
+    /// 不能替用户断言「你选的是 default」。
+    pub(crate) thinking_loaded: bool,
     // ── 上下文环 ──
     pub(crate) ctx_live: Option<MsgUsage>,
     pub(crate) ctx_window_live: u64,

@@ -288,6 +288,7 @@ impl ClientApp {
             session_model: None,
             model_menu_open: false,
             thinking: None,
+            thinking_loaded: true,
             thinking_menu_open: false,
             ctx_live: None,
             ctx_window_live: 0,

@@ -15,6 +15,9 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::progress::ProgressCircle;
 use gpui_kit::list as gpui_list;
+// `Sizable`（`.small()` / `.with_size()`）是 gpui-component 的尺寸 trait，
+// 只在 `styled::*` 里 re-export —— 不进作用域就报「no method named `small`」
+use gpui_kit::component::Sizable as _;
 
 /// 输入卡片下方统计行的高度（恒定，含无数据时的占位）。
 ///
@@ -264,7 +267,15 @@ impl ClientApp {
 
     /// 思考强度展示名：`off` 如实显示为「default」
     /// （不附加思考参数，是否思考由模型决定——思考模型缺省仍会输出推理）。
+    ///
+    /// **还没从服务端拿到值时显示「…」**，不显示 default：`None` 既可能是
+    /// 「用户选了 default」，也可能是「`GET /sessions/{id}/model` 还在路上」，
+    /// 把后者显示成 default 等于替用户断言了一个他不一定选过的事实
+    /// （实测反馈：冷启动打开设了 `max` 的会话，先显示 default 再跳成 max）。
     pub(crate) fn thinking_label(&self) -> String {
+        if !self.thinking_loaded {
+            return "…".to_string();
+        }
         self.thinking
             .clone()
             .unwrap_or_else(|| "default".to_string())
@@ -316,10 +327,8 @@ impl ClientApp {
         let port = self.port;
         cx.spawn(async move |this, cx| {
             let url = format!("http://{SERVER_HOST}:{port}/api/v1/sessions/{session_id}/model");
-            let Ok(body) = fetch_json(url).await else {
-                return;
-            };
-            let sel = body.get("selection");
+            let body = fetch_json(url).await.ok();
+            let sel = body.as_ref().and_then(|b| b.get("selection"));
             let provider = sel
                 .and_then(|s| s.get("provider"))
                 .and_then(|v| v.as_str())
@@ -337,6 +346,9 @@ impl ClientApp {
                 if this.current_session.as_deref() != Some(session_id.as_str()) {
                     return;
                 }
+                // 无论成败都收敛「已确认」：拉失败时显示 default 比一直显示「…」好
+                // （失败已经有状态行错误，不再让选择器卡在未知态）
+                this.thinking_loaded = true;
                 if let (Some(p), Some(m)) = (provider, model) {
                     this.session_model = Some((p, m));
                 }
@@ -486,17 +498,20 @@ impl ClientApp {
             )
             // 搜索框：本地过滤标题与工作目录（62 条全在内存，零往返）。
             // 搜索态**不折叠**（见 `rebuild_session_rows`）——搜了还要翻页就不是搜索。
+            //
+            // 高度：`Input` 默认 Size::Medium（上下各 8px padding，整框约 36px），
+            // 在 280px 左栏里比会话行还高、压住列表；`.small()` 收到 2px（整框约 26px）。
             .child(
-                div().px_2().pt_2().child(
+                div().px_2().pt_1().child(
                     div()
                         .w_full()
                         .rounded_md()
                         .border_1()
                         .border_color(rgb(colors::BORDER()))
                         .bg(rgb(colors::BG_PRIMARY()))
-                        .px_2()
-                        .py_1()
-                        .child(Input::new(&self.session_search).appearance(false)),
+                        .px(px(6.))
+                        .py(px(1.))
+                        .child(Input::new(&self.session_search).appearance(false).small()),
                 ),
             )
             // 会话列表：一条全局时间线（1.2.17 起不再按工作区分组）
