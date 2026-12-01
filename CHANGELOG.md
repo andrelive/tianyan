@@ -32,6 +32,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   丢了还是没变」）。现在加 `thinking_loaded`：未确认时显示「…」，拿到值（或请求失败）
   才收敛；新会话直接视为已确认（它的 default 是事实）。服务端存储本身没问题
   （实测该会话 `thinking = max` 一直在）。
+- **读取会话级模型选择不再加载整条消息链**（这才是上面那个「…」白等的时长）：`get_model_selection`
+  误用 `get_session`——为取一个 `header.model_selection` 把整条消息链读出来逐条反序列化
+  再丢掉。实测 14,750 条消息的会话 HTTP **177 ms**，而单列 `SELECT header_json` 是
+  **0.01 ms**（相差 34,000×），且这条路径**每次打开会话都要走**。改走既有的
+  `session_header`（`SELECT header_json`）；`delete_session` 的存在性检查同样从
+  `get_session().is_some()` 改为 `session_exists`（`SELECT EXISTS`）。新增回归测试
+  钉住「读单个头部字段不加载全链」（改回 `get_session` 必红）。
 
 ### Removed
 

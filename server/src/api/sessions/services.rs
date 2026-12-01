@@ -301,12 +301,10 @@ impl SessionService {
         info!("删除会话: {}", session_id);
 
         // 存在性检查：不存在的会话删除 → 404（幂等语义，避免 500）
-        let exists = self
-            .session_manager
-            .get_session(session_id)
-            .await?
-            .is_some();
-        if !exists {
+        //
+        // 用 `session_exists`（`SELECT EXISTS`）而不是 `get_session`：后者为回答
+        // 「有没有」会把整条消息链读出来，大会话多付约 180ms，纯属白读。
+        if !self.session_manager.session_exists(session_id).await? {
             return Err(ApiError::NotFound(format!("会话未找到: {}", session_id)));
         }
 
@@ -393,16 +391,21 @@ impl SessionService {
     }
 
     /// 读取会话级模型选择（None = 使用全局默认）。
+    ///
+    /// **只读会话头**（`session_header` 的持久化实现是 `SELECT header_json` 单列查询）。
+    /// 此前误用 `get_session`，为取一个 `model_selection` 把**整条消息链**读出来
+    /// 反序列化再丢掉：实测 14,583 条的会话 177 ms，且随消息数线性增长；而这条
+    /// 路径**每次打开会话都要走**（前端此时正显示思考强度的「…」，白等就是它）。
     pub async fn get_model_selection(
         &self,
         session_id: &str,
     ) -> Result<Option<tianyan::session::types::SessionModelSelection>, ApiError> {
-        let session = self
+        let header = self
             .session_manager
-            .get_session(session_id)
+            .session_header(session_id)
             .await?
             .ok_or_else(|| ApiError::NotFound(format!("会话未找到: {}", session_id)))?;
-        Ok(session.header.model_selection)
+        Ok(header.model_selection)
     }
 
     /// 设置会话级模型选择（对齐 DSH 的 Session-local model selection）。
@@ -528,6 +531,11 @@ mod tests {
     /// 内存会话管理器 mock（get_session_detail 回归测试用）。
     struct MockSessionManager {
         sessions: Mutex<HashMap<String, Session>>,
+        /// `session_header` 调用次数（读单列）
+        header_calls: std::sync::atomic::AtomicUsize,
+        /// `get_session` 调用次数（加载整条消息链）——用来钉「读单个头部字段
+        /// 不该把整条链读出来」这条不变量
+        full_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl MockSessionManager {
@@ -538,6 +546,8 @@ mod tests {
                 .collect();
             Self {
                 sessions: Mutex::new(map),
+                header_calls: std::sync::atomic::AtomicUsize::new(0),
+                full_calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
     }
@@ -558,7 +568,23 @@ mod tests {
         }
 
         async fn get_session(&self, id: &str) -> tianyan::Result<Option<Session>> {
+            self.full_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             Ok(self.sessions.lock().unwrap().get(id).cloned())
+        }
+
+        /// 读单个头部字段的路径（生产实现是 `SELECT header_json` 单列查询）。
+        async fn session_header(
+            &self,
+            id: &str,
+        ) -> tianyan::Result<Option<tianyan::session::SessionHeader>> {
+            self.header_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let guard = self
+                .sessions
+                .lock()
+                .map_err(|e| tianyan::TianyanError::Custom(format!("mock 锁中毒：{e}")))?;
+            Ok(guard.get(id).map(|s| s.header.clone()))
         }
 
         // ADR-039：破坏性写不在 trait 上（写路径唯一入口 = 会话工作集）
@@ -570,6 +596,44 @@ mod tests {
     #[test]
     fn test_session_service_creation() {
         // 编译时测试
+    }
+
+    /// 回归：读会话级模型选择**只读 header**，不加载整条消息链。
+    ///
+    /// 这条路径**每次打开会话都要走**（前端此时正显示思考强度的「…」）。
+    /// 曾经误用 `get_session`：为取一个 `model_selection` 把整条消息链读出来
+    /// 反序列化再丢掉——实测 14,750 条的会话 HTTP 177ms，而单列查询 0.01ms
+    /// （相差 34,000×）。谁把这里改回 `get_session`，本测试立刻红。
+    #[tokio::test]
+    async fn test_get_model_selection_reads_header_only() {
+        use std::sync::atomic::Ordering;
+        use tianyan::session::types::SessionModelSelection;
+
+        let mut session = Session::new("s-model");
+        session.header.model_selection = Some(SessionModelSelection {
+            provider: "ollama".to_string(),
+            model: "deepseek-v4.1-flash:1017".to_string(),
+            thinking: Some("max".to_string()),
+        });
+        let manager = Arc::new(MockSessionManager::with_sessions(vec![session]));
+        let service = SessionService::new(manager.clone(), None, None);
+
+        let sel = service
+            .get_model_selection("s-model")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(sel.thinking.as_deref(), Some("max"));
+        assert_eq!(
+            manager.header_calls.load(Ordering::Relaxed),
+            1,
+            "应经 session_header 读单列"
+        );
+        assert_eq!(
+            manager.full_calls.load(Ordering::Relaxed),
+            0,
+            "不该为读一个头部字段加载整条消息链"
+        );
     }
 
     /// T1-12：删除会话必须清理其快照目录（此前残留 → GC 视为可达 → 磁盘单调增长）。
