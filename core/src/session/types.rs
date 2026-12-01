@@ -505,8 +505,6 @@ pub struct SessionMeta {
     pub created_at: i64,
     /// 最后一条消息时间（epoch 毫秒；None = 无消息）。
     pub last_message_at: Option<i64>,
-    /// 消息数（走 (session_id, seq) 索引计数，O(1)）。
-    pub message_count: usize,
     /// 会话首条请求的输入 token（`tokens.input`；≈ 系统前缀基线——前端「压缩后
     /// 上下文」估算的取数点，与分页加载窗口无关）。None = 无带用量消息。
     pub first_request_tokens: Option<u64>,

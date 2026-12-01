@@ -697,10 +697,14 @@ impl SessionStore {
         //   此时「最后一条的 ts」才是用户看到的那个时间。
         // - `ORDER BY` 引用别名 `last_ts`，避免把这个子查询再算一遍（此前两处各算
         //   一次，各自 490 ms）。
+        //
+        // ⚠️ 这里**不统计 `message_count`**：旧 Web 端曾在列表上显示「N 条消息」，
+        // 该端 2026-11 退役后全仓已无消费者（gui-native 左栏只读 id/title/
+        // working_directory/updated_at，server 内部只取 session_id）。要条数请看
+        // 详情接口（它本来就加载了整条链，`messages.len()` 是白给的）。
         const VISIBLE: &str = "AND m.seq < COALESCE(sm.visible_from_seq, 9223372036854775807)";
         let sql = format!(
             "SELECT sm.session_id, sm.header_json, sm.created_at, \
-             (SELECT COUNT(*) FROM session_messages m WHERE m.session_id = sm.session_id {VISIBLE}), \
              (SELECT m.ts FROM session_messages m WHERE m.session_id = sm.session_id {VISIBLE} \
               ORDER BY m.seq DESC LIMIT 1) AS last_ts, \
              sm.first_request_tokens \
@@ -719,29 +723,21 @@ impl SessionStore {
                     // created_at 可空（append 隐式创建的会话缺省 NULL）：
                     // 读取为 Option，NULL 归 0（排序靠后），避免整列表 500
                     r.get::<_, Option<i64>>(2)?.unwrap_or(0),
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, Option<i64>>(4)?,
+                    r.get::<_, Option<i64>>(3)?,
                     // first_request_tokens：NULL = 无带用量消息（旧数据 / 空会话）
-                    r.get::<_, Option<i64>>(5)?,
+                    r.get::<_, Option<i64>>(4)?,
                 ))
             })
             .map_err(|e| sqlite_error("会话列表查询执行失败", e))?;
         let mut out = Vec::new();
         for row in rows {
-            let (
-                session_id,
-                header_json,
-                created_at,
-                message_count,
-                last_message_at,
-                first_request_tokens,
-            ) = row.map_err(|e| sqlite_error("会话列表行读取失败", e))?;
+            let (session_id, header_json, created_at, last_message_at, first_request_tokens) =
+                row.map_err(|e| sqlite_error("会话列表行读取失败", e))?;
             out.push(SessionMeta {
                 session_id,
                 header: serde_json::from_str(&header_json).unwrap_or_default(),
                 created_at,
                 last_message_at,
-                message_count: message_count as usize,
                 first_request_tokens: first_request_tokens.map(|v| v.max(0) as u64),
             });
         }
@@ -1852,7 +1848,15 @@ mod tests {
         );
         let meta = store.list_meta().await.unwrap();
         assert_eq!(meta.len(), 1);
-        assert_eq!(meta[0].message_count, 3, "列表条数按可见区计");
+        // 列表不再统计条数（无消费者，见 `list_meta` 的说明）；可见性对**时间**的
+        // 约束改由这条断言兜住：列表时间必须等于可见区最后一条的 ts，
+        // 不得漂到水位之后的 m3/m4（时间口径的倒序/回退判别在新测试
+        // `test_list_meta_last_time_is_last_visible_message_not_max_ts` 里）。
+        let visible_last_ts = chain.last().map(|m| m.time.created);
+        assert_eq!(
+            meta[0].last_message_at, visible_last_ts,
+            "列表时间 = 可见区最后一条消息的 ts"
+        );
 
         // ── 检索读面（SessionRecall）──
         assert!(

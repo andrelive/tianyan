@@ -147,7 +147,10 @@ pub trait SessionManager: Send + Sync {
             .map(|i| i as i64))
     }
 
-    /// 列出所有会话（轻量元数据，不加载消息；message_count 预填）。
+    /// 列出所有会话（轻量元数据，不加载消息）。
+    ///
+    /// **不含消息条数**：那份统计只服务过已退役的 Web 端，留着要为此扫一遍消息表。
+    /// 要条数请走 `get_session`（详情路径，那里本来就加载整条链）。
     async fn list_sessions(&self) -> Result<Vec<Session>>;
 }
 
@@ -279,7 +282,6 @@ impl SessionManager for PersistentSessionManager {
             session.title = meta.header.title.clone();
             session.ended_at = meta.header.ended_at;
             session.header = meta.header;
-            session.message_count = Some(meta.message_count);
             session.first_request_tokens = meta.first_request_tokens;
             session.last_message_at = meta.last_message_at.map(|ts| {
                 chrono::DateTime::from_timestamp_millis(ts).unwrap_or(session.created_at)
@@ -551,7 +553,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        // s-b 追加一条，验证 message_count
+        // s-b 追加一条：验证「列表不加载消息、也不统计条数」
         mgr.test_append(
             "s-b",
             make_msg("m2", "s-b", MessageRole::Assistant, "reply", false),
@@ -562,7 +564,12 @@ mod tests {
         let sessions = mgr.list_sessions().await.unwrap();
         assert_eq!(sessions.len(), 2);
         let b = sessions.iter().find(|s| s.session_id == "s-b").unwrap();
-        assert_eq!(b.message_count, Some(2), "轻量列表应预填消息数");
+        // 列表**不再统计条数**（无消费者，见 `list_meta` 的说明）：None = 未统计，
+        // 与「0 条的会话」区分得开。要条数请看详情接口。
+        assert_eq!(
+            b.message_count, None,
+            "轻量列表不再预填消息数（详情接口才有）"
+        );
         assert!(b.messages.is_empty(), "轻量列表不加载消息");
     }
 

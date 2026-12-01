@@ -24,8 +24,9 @@ pub struct Session {
     pub created_at: String,
     /// 更新时间
     pub updated_at: String,
-    /// 消息数量
-    pub message_count: u32,
+    // 注：曾有 `message_count: u32`（列表上显示「N 条消息」）。旧 Web 端 2026-11
+    // 退役后全仓无消费者，列表统计它要为此扫一遍消息表，故删除。需要条数请看
+    // 详情接口（它本来加载整条链，`messages.len()` 是白给的）。
     #[serde(skip_serializing_if = "Option::is_none")]
     /// 会话首条请求的输入 token（≈ 系统前缀基线；前端「压缩后上下文」估算的取数点）
     pub first_request_tokens: Option<u64>,
@@ -52,7 +53,6 @@ impl Session {
                 .or(s.ended_at)
                 .unwrap_or(s.created_at)
                 .to_rfc3339(),
-            message_count: s.message_count.unwrap_or(s.messages.len()) as u32,
             first_request_tokens: s.first_request_tokens,
             working_directory: s.header.working_directory.clone(),
             metadata: Some(SessionMetadata {
@@ -236,7 +236,6 @@ mod tests {
             title: "测试会话".to_string(),
             created_at: "2026-02-20T10:00:00Z".to_string(),
             updated_at: "2026-02-20T10:30:00Z".to_string(),
-            message_count: 5,
             first_request_tokens: Some(15091),
             working_directory: None,
             metadata: None,
