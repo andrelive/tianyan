@@ -5,6 +5,37 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-01
+
+### Changed
+
+- **GPUI 栈整代升级**：`gpui-kit` 0.6.6 → **0.12.0**、`gpui-component` 0.6.6 → **0.12.0**、
+  内嵌的 `gpui-pre` 0.3.6 → **0.3.15**（Zed 上游快照）。
+- **vendor patch 从 21 处降到 3 处**：上游在 0.3.6 → 0.3.15 之间重写了测量与滚动锚点
+  （`ScrollAnchor` / `PendingScroll` / `FollowMode` / `pause_following_tail`），把我们当年
+  打的多数补丁**用另一套机制吸收**了，且自带回归测试（`test_unready_measurements_preserve_pending_fraction`、
+  `test_child_autoscroll_overrides_pending_and_release_fills_viewport`、
+  `test_follow_tail_stays_at_bottom_as_items_grow` 等 10+ 条）。随之删掉七个自造 API
+  （`seed_viewport_height` / `suppress_autoscroll_once` / `measure_all_requested` /
+  `remeasure_all` / `set_uniform_item_height` / `average_item_height` / `suppress_autoscroll`）。
+  清单与升级流程见 `gui-native/vendor/gpui-pre/PATCHES.md`。
+- API 适配（0.6 → 0.12 实际只撞了 4 处）：删掉 `ComposerBody` / `RichTextBody` 自实现的
+  `impl IntoElement`（上游改成 blanket 实现）；`on_scroll_wheel` → `on_scroll`、
+  `ScrollWheelEvent` → `ScrollEvent`；`[profile.dev.package]` 去掉已不在依赖树里的 `rustybuzz`。
+- **crates.io 解析源改清华 TUNA**（`gui-native/.cargo/config.toml`）：升级当天阿里云 index
+  仍停在 gpui-kit 0.11.0（crates.io 已发 0.12.0），解析期直接 `failed to select a version`。
+  切回阿里云前需确认它已同步。
+
+### Fixed
+
+- **上滚 1px 不再被拽回底部**（上游 0.3.15 仍未修，保留 3 处 patch）：
+  ① `scroll()` 先钳到 `scroll_max` 再减 delta（原式先减后钳 ⇒ 跟随态下 `scroll_top()` 是
+  「末尾之后」的绝对像素、比 `scroll_max` 大 ⇒ 任何上滚都被钳回贴底）；② 跟随只由用户滚动
+  驱动，**向下滚到内容末尾才重新跟随**；③ 删掉 `layout_items` 里「位置回到末尾 ⇒ 重新跟随」
+  的判据（它用会随测量变化的总高推算，上滚 1px 后恰好落在 `total − 1` 内 ⇒ 整表贴底）。
+  判别回路：`gui-native/scroll-probe` 的 `one_pixel_scroll_up_does_not_re_engage_follow`
+  （7 条用例全绿；删掉第 ③ 处必红）。
+
 ## [1.2.17] - 2026-12-01
 
 ### Changed

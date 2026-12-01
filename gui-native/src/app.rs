@@ -2834,9 +2834,11 @@ impl ClientApp {
 /// `Top` 的位置始终是明确的 `(item_ix, offset_in_item)`，前插只需把 `item_ix` 后移
 /// （渲染也只依赖 `item_ix`，不依赖前面各项的累计高度）。
 ///
-/// `seed_viewport_height` 是唯一保留的「非官方」动作：首帧没有 `last_layout_bounds`
-/// 时引擎会拿 `overdraw` 当视口高，「贴底」被算成 `总高 − overdraw`，用户看到首屏
-/// 闪一下。预置真实视口高即可，不改任何测量语义。
+/// 0.3.15 起**不再预置视口高**（原来靠 vendor patch 的 `seed_viewport_height`）：
+/// 上游重写了 overdraw / backfill 与 pending anchor（`test_unready_overdraw_and_backfill_
+/// preserve_scroll_anchor` 等一整套用例），首帧视口高的计算不再依赖「拿 overdraw 当视口高」。
+/// 先按官方口径跑；若「首次打开会话闪一下」复现，再评估重打该 patch。
+/// 参数 `seed_viewport_h` 保留：调用方（restore 路径）仍算真实视口高，语义不清可以随时接回。
 pub(crate) const MSG_LIST_OVERDRAW: f32 = 400.;
 
 pub(crate) fn new_msg_list_state(
@@ -2846,7 +2848,7 @@ pub(crate) fn new_msg_list_state(
 ) -> GpuiListState {
     let state = GpuiListState::new(item_count, ListAlignment::Top, px(MSG_LIST_OVERDRAW));
     state.set_follow_mode(gpui_kit::FollowMode::Tail);
-    state.seed_viewport_height(seed_viewport_h);
+    let _ = seed_viewport_h;
     // 新构造 / 重置后一律贴底（`scrolled_up = false`）
     scrolled_up.set(false);
     state.set_scroll_handler(move |event, _window, _cx| {

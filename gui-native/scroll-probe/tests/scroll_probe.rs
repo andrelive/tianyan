@@ -15,7 +15,7 @@ use std::rc::Rc;
 
 use gpui::{
     div, list, point, px, size, AppContext, Context, Element, Entity, FollowMode, IntoElement,
-    ListState, Render, ScrollDelta, ScrollWheelEvent, Styled, TestAppContext, VisualTestContext,
+    ListState, Render, ScrollDelta, ScrollEvent, Styled, TestAppContext, VisualTestContext,
     Window,
 };
 
@@ -28,7 +28,8 @@ const OVERDRAW: f32 = 400.;
 fn build(cx: &mut VisualTestContext, tail_h: Rc<Cell<usize>>) -> (ListState, Entity<TestView>) {
     let state = ListState::new(12, gpui::ListAlignment::Top, px(OVERDRAW));
     state.set_follow_mode(FollowMode::Tail);
-    state.seed_viewport_height(px(VIEW_H));
+    // 0.3.15 起不再预置视口高（原 vendor patch 的 `seed_viewport_height` 已退役）：
+    // 上游改为 pending anchor + overdraw/backfill，首帧视口高由布局本身给出。
     let s = state.clone();
     let view = cx.update(|_, cx| cx.new(|_| TestView { state: s, tail_h }));
     (state, view)
@@ -152,7 +153,8 @@ fn follow_tail_long_last_item_is_stable(cx: &mut TestAppContext) {
     let cx = cx.add_empty_window();
     let state = ListState::new(12, gpui::ListAlignment::Top, px(OVERDRAW));
     state.set_follow_mode(FollowMode::Tail);
-    state.seed_viewport_height(px(VIEW_H));
+    // 0.3.15 起不再预置视口高（原 vendor patch 的 `seed_viewport_height` 已退役）：
+    // 上游改为 pending anchor + overdraw/backfill，首帧视口高由布局本身给出。
     let s = state.clone();
     let view = cx.update(|_, cx| {
         cx.new(|_| LongTailView {
@@ -188,7 +190,7 @@ fn one_pixel_scroll_up_does_not_re_engage_follow(cx: &mut TestAppContext) {
     // 先 `stop_following()`，紧接着「已在末尾附近」（`new >= scroll_max - 1`）
     // 那条判断又 `start_following()` 把它盖回去 —— 上滚的第一小步被吞掉，
     // 下一帧整表贴底，用户感觉「一想往上看就弹回底部」。
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: point(px(150.), px(200.)),
         delta: ScrollDelta::Pixels(point(px(0.), px(1.))),
         ..Default::default()
@@ -219,7 +221,7 @@ fn streaming_growth_does_not_yank_user_back_to_tail(cx: &mut TestAppContext) {
     draw(cx, &view);
     assert!(state.is_following_tail(), "首帧应当贴底跟随");
 
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: point(px(150.), px(200.)),
         delta: ScrollDelta::Pixels(point(px(0.), px(300.))),
         ..Default::default()
@@ -281,7 +283,7 @@ fn no_measurement_noise_when_items_already_measured(cx: &mut TestAppContext) {
 
     // 先上滚到中间，离开「贴底」这条特殊路径。
     draw(cx, &view);
-    cx.simulate_event(ScrollWheelEvent {
+    cx.simulate_event(ScrollEvent {
         position: point(px(150.), px(200.)),
         delta: ScrollDelta::Pixels(point(px(0.), px(500.))),
         ..Default::default()

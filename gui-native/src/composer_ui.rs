@@ -552,13 +552,6 @@ pub(crate) struct ComposerBody {
     pub(crate) state: Entity<ComposerState>,
 }
 
-impl IntoElement for ComposerBody {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl Render for ComposerState {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // 光标闪烁：第一次渲染时起一个 530ms 的相位任务
@@ -575,7 +568,7 @@ impl Render for ComposerState {
             )
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_mouse_up(gpui_kit::MouseButton::Left, cx.listener(Self::on_mouse_up))
-            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_scroll(cx.listener(Self::on_scroll))
             .child(ComposerBody { state: cx.entity() })
     }
 }
@@ -584,7 +577,7 @@ impl ComposerState {
     /// 滚轮：内容超出一屏时滚动（滚到边界就不动）。
     fn on_scroll(
         &mut self,
-        ev: &gpui_kit::ScrollWheelEvent,
+        ev: &gpui_kit::ScrollEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1509,13 +1502,6 @@ pub(crate) const BUBBLE_BODY_WIDTH: f32 = 608.0;
 /// （同一个 layout_rows），保证「chip 与文字同处一行、放不下才断字」。
 pub(crate) struct RichTextBody {
     pub(crate) text: String,
-}
-
-impl IntoElement for RichTextBody {
-    type Element = Self;
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 impl Element for RichTextBody {

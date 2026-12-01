@@ -4,7 +4,7 @@
 name = "tianyan-gui-native"
 # 版本与服务端对齐（打包成 MSI 后 ARP 里显示的就是这个号，
 # 与 workspace 版本不一致会让产品版本看起来分叉）
-version = "1.2.17"
+version = "1.3.0"
 edition = "2021"
 description = "天演原生桌面客户端（GPUI）"
 publish = false
@@ -23,7 +23,7 @@ tianyan-desktop = { path = "../desktop" }
 # tree-sitter* 必须显式开启，否则 Editor 静默无高亮。
 # 与天演共用同一个 tree-sitter 0.26（带 `links` 属性，同一二进制只能一个版本）；
 # 天演侧已从 0.25 升到 0.26（代码零改动，32 个 tools-code 测试全过）。
-gpui-kit = { version = "0.6", features = ["tree-sitter", "tree-sitter-rust"] }
+gpui-kit = { version = "0.12", features = ["tree-sitter", "tree-sitter-rust"] }
 
 # 与后端同进程通信（HTTP/SSE）
 tokio = { version = "1.35", features = ["full"] }
@@ -94,7 +94,6 @@ gpui-kit = { opt-level = 3 }
 gpui-kit-assets = { opt-level = 3 }
 gpui-pre-macros = { opt-level = 3 }
 gpui-pre-platform = { opt-level = 3 }
-rustybuzz = { opt-level = 3 }
 taffy = { opt-level = 3 }
 ttf-parser = { opt-level = 3 }
 

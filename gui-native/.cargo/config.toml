@@ -1,0 +1,14 @@
+# 本 workspace 固定走清华 TUNA 的 crates.io 稀疏索引
+#
+# 为什么不是全局那个阿里云镜像：2026-12-01 升级 gpui-kit 0.6 → 0.12 时实测
+# 阿里云 index 仍停在 gpui-kit 0.11.0，而 crates.io 上 0.12.0 已于 11-30 发布
+# ——解析期直接报 `failed to select a version for the requirement gpui-kit = "^0.12"`。
+# TUNA 同步及时（同日已有 0.12.0）。
+#
+# 这是**解析源**，不是下载源：Cargo.lock 里仍写 crates-io 的 canonical source，
+# 切回阿里云不会污染 lock；但切回前请确认它已同步到目标版本，否则解析会失败。
+[source.crates-io]
+replace-with = "tuna"
+
+[source.tuna]
+registry = "sparse+https://mirrors.tuna.tsinghua.edu.cn/crates.io-index/"

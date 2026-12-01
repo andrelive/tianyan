@@ -713,8 +713,8 @@ impl ClientApp {
             // （含 overdraw 区内已测量的项，每项都是 markdown 文本），滚动因此发涩；
             // 而它唯一的目的只是让那颗浮层按钮按位置出现/消失，判据本身极便宜。
             // 不 stop_propagation：列表自己还要滚。
-            .on_scroll_wheel(
-                cx.listener(|this, _ev: &gpui_kit::ScrollWheelEvent, _window, cx| {
+            .on_scroll(
+                cx.listener(|this, _ev: &gpui_kit::ScrollEvent, _window, cx| {
                     // 与渲染同口径（单点见 [`ClientApp::older_entry_visible`]）。
                     let want = this.older_entry_visible();
                     if want != this.older_btn_shown.get() {
