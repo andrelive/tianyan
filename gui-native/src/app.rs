@@ -913,8 +913,19 @@ impl ClientApp {
                 // 世代号 +1：让**在飞的** `load_messages` 结果作废（见 `messages_epoch`）
                 self.messages_epoch = self.messages_epoch.wrapping_add(1);
             }
-            self.oldest_seq = next_before;
-            self.has_more_history = has_more;
+            // 分页元信息**只跟着「窗口真被替换」走**（判据见 `paging_after_snapshot`）。
+            //
+            // 流式中窗口被保护、消息没换，而这两个字段描述的是本地那个**已上滚扩展
+            // 过**的窗口；用快照窗口（恒为最近 `SNAPSHOT_PAGE` 条）的值覆盖它，会出现
+            // 「已经翻到会话第一条，一帧快照就把『还有更早』打回来」——用户实测：
+            // 到底之后「加载更早」按钮反复闪。
+            let (oldest, more) = paging_after_snapshot(
+                !protect_inflight,
+                (self.oldest_seq, self.has_more_history),
+                (next_before, has_more),
+            );
+            self.oldest_seq = oldest;
+            self.has_more_history = more;
             // 服务端权威进 `turn_running`；本地 `streaming` 只在**内容被替换**时
             // 跟着落（替换说明服务端认为这轮已结束、且拿到了权威内容）。
             self.turn_running = running;
@@ -2398,7 +2409,14 @@ impl ClientApp {
         // 到链首（游标 ≤ 0）不再请求（vite `loadOlder` 的
         // `hasMore && oldestSeq > 0` 同口径）——否则会拿着 0 当 before_seq
         // 反复拉同一页。
+        // 游标缺失 / 为 0 = 已经到链首（服务端在 `seq == 0` 时把 `next_before_seq`
+        // 过滤成 `null`）。这里必须把「还有更早」一并落定：否则按钮会常亮而点击
+        // 无效——用户实测「到了最早一条，按钮还在」。
         let Some(cursor) = self.oldest_seq.filter(|s| *s > 0) else {
+            if self.has_more_history {
+                self.has_more_history = false;
+                cx.notify();
+            }
             return;
         };
         if self.messages.len() >= MAX_LOADED_MESSAGES {
@@ -2841,6 +2859,30 @@ impl ClientApp {
 /// 参数 `seed_viewport_h` 保留：调用方（restore 路径）仍算真实视口高，语义不清可以随时接回。
 pub(crate) const MSG_LIST_OVERDRAW: f32 = 400.;
 
+/// 快照帧落地时，分页元信息（`oldest_seq` + `has_more_history`）取哪一份。
+///
+/// 规则：**只有窗口真被替换**才取服务端的；否则保持本地那份。
+///
+/// 为什么：这两个字段描述的是**本地已加载窗口**的头部边界，而上滚加载会把窗口往前
+/// 扩展（游标跟着移到新的首条）。快照帧的窗口恒为「最近 `SNAPSHOT_PAGE` 条」，它的
+/// `has_more` 是**那个窗口**的属性。窗口没被替换（流式中保护 / 消息为空）却拿它覆盖，
+/// 结果就是「已经翻到会话第一条，一帧快照把『还有更早』打回来」——表现为到底之后
+/// 「加载更早」按钮反复出现（用户实测）。
+///
+/// 参数成对传入、成对返回：这两个值**必须一起更新**。只改其中一个会留下
+/// 「`has_more == true` 而游标为 `None`」的不一致态——那时按钮常亮、点了却什么都不做。
+fn paging_after_snapshot(
+    window_replaced: bool,
+    local: (Option<i64>, bool),
+    snapshot: (Option<i64>, bool),
+) -> (Option<i64>, bool) {
+    if window_replaced {
+        snapshot
+    } else {
+        local
+    }
+}
+
 pub(crate) fn new_msg_list_state(
     item_count: usize,
     scrolled_up: Rc<std::cell::Cell<bool>>,
@@ -3243,5 +3285,79 @@ mod step_boundary_tests {
             ClientApp::step_closed(&m),
             "工具出结果 → 下一步是新的 LLM 响应"
         );
+    }
+}
+
+#[cfg(test)]
+mod older_entry_tests {
+    //! 「加载更早」入口与分页元信息的回归（1.3.0 用户实测：翻到会话第一条之后，
+    //! 那颗按钮仍在反复闪）。
+    //!
+    //! 两个根因各有一组断言钉住：
+    //! ① 快照帧在**窗口没被替换**时覆盖了 `has_more`（快照窗口恒有更早）→ 到底之后
+    //!    「还有更早」被打回来，按钮复活；
+    //! ② 到顶判据只认 `item_ix == 0`，顶部亚像素漂移让它在 0/1 之间抖 → 出现/消失。
+    //!
+    //! ⚠️ 不写 `use super::*`：bin crate 根是 `main.rs`，glob 会把整棵模块树拉进来，
+    //! `#[test]` 宏展开时撞 `recursion_limit`（与 `step_boundary_tests` 同一个坑）。
+    use crate::app::paging_after_snapshot;
+    use crate::chat::older_entry_visible_for;
+    use gpui_kit::px;
+    use gpui_kit::ListOffset;
+
+    fn top(item_ix: usize, offset: f32) -> ListOffset {
+        ListOffset {
+            item_ix,
+            offset_in_item: px(offset),
+        }
+    }
+
+    #[test]
+    fn snapshot_keeps_local_paging_when_window_protected() {
+        // 本地已翻到会话第一条（无游标 + 没有更早）；快照窗口恒为「最近 N 条」。
+        // 注入旧行为（无条件取 snapshot）→ 这条断言必红。
+        assert_eq!(
+            paging_after_snapshot(false, (None, false), (Some(3806), true)),
+            (None, false),
+            "窗口没被替换 → 分页元信息必须保持本地的（否则到底之后按钮又回来）"
+        );
+    }
+
+    #[test]
+    fn snapshot_takes_server_paging_when_window_replaced() {
+        assert_eq!(
+            paging_after_snapshot(true, (None, false), (Some(3806), true)),
+            (Some(3806), true),
+            "窗口被替换 → 元信息跟着服务端窗口走"
+        );
+    }
+
+    #[test]
+    fn no_more_history_hides_entry_even_at_top() {
+        // `has_more` 的取反就是「到第一条」：不需要第二个「到底」标志
+        assert!(!older_entry_visible_for(false, false, false, top(0, 0.)));
+    }
+
+    #[test]
+    fn at_top_with_history_shows_entry() {
+        assert!(older_entry_visible_for(true, false, false, top(0, 0.)));
+    }
+
+    #[test]
+    fn sub_pixel_jitter_at_top_stays_visible() {
+        // 顶部 4px 内的漂移不该让按钮消失（消失再出现就是用户看到的「闪」）
+        assert!(older_entry_visible_for(true, false, false, top(0, 3.)));
+    }
+
+    #[test]
+    fn scrolled_past_tolerance_hides_entry() {
+        assert!(!older_entry_visible_for(true, false, false, top(0, 8.)));
+        assert!(!older_entry_visible_for(true, false, false, top(1, 0.)));
+    }
+
+    #[test]
+    fn empty_list_or_dialog_hides_entry() {
+        assert!(!older_entry_visible_for(true, true, false, top(0, 0.)));
+        assert!(!older_entry_visible_for(true, false, true, top(0, 0.)));
     }
 }

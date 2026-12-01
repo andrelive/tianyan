@@ -31,6 +31,27 @@ const USAGE_LINE_H: f32 = 24.0;
 /// 3 个是用户在多方案原型里定的：三行以内块不撑长会话，剩下的点一下就能看全。
 pub(crate) const ARTIFACTS_PREVIEW: usize = 3;
 
+/// 「↑ 加载更早的消息」入口此刻是否可见（判据单点：渲染 / 滚轮监听 / `/state` 三处共用）。
+///
+/// **到顶判据带 4px 容差**。只认 `item_ix == 0` 不够：视口顶部可能刚陷进第一条
+/// 内部一点点——滚轮一格、快照帧 `splice`、未测量项按 `size_hint` 重估，都会让
+/// `logical_scroll_top()` 的 `item_ix` 在 0/1 之间漂移；而滚轮监听里的
+/// `want != older_btn_shown` 会据此 `notify()`，于是同一个「到顶」状态反复判真判假，
+/// 按钮就在到底之后闪。给 4px 容差把亚像素漂移挡在判据外；真要离开顶部，用户至少
+/// 得滚过 4px。
+///
+/// **已到第一条时必须为 false**：`has_more` 的取反就是「这条链前面没有了」（服务端
+/// `has_more = 本页最早那条 seq > 0`），所以不需要第二个「到底」标志——真正要保证的
+/// 是这个值**不被错误来源覆盖**（见 `app::paging_after_snapshot`）。
+pub(crate) fn older_entry_visible_for(
+    has_more: bool,
+    messages_empty: bool,
+    dialog_open: bool,
+    top: gpui_kit::ListOffset,
+) -> bool {
+    has_more && !messages_empty && !dialog_open && top.item_ix == 0 && top.offset_in_item <= px(4.)
+}
+
 /// chip 状态点的颜色。**刻意不复用主题的 `SUCCESS` / `WARNING` / `ERROR`**：那三个是给
 /// 大面积色块调的（羊皮纸主题下偏灰），落在 9px 小圆点上辨识度不够（用户实测提出）。
 /// 只在 chip 里用，改主题不影响它们。
@@ -661,10 +682,12 @@ impl ClientApp {
     ///   `logical_scroll_top()` 在两次读取之间抖动 → 按钮反复出现/消失；而且模态
     ///   期间用户本来就点不到主区。
     pub(crate) fn older_entry_visible(&self) -> bool {
-        self.has_more_history
-            && self.msg_list_state.logical_scroll_top().item_ix == 0
-            && !self.messages.is_empty()
-            && self.dialog.is_none()
+        older_entry_visible_for(
+            self.has_more_history,
+            self.messages.is_empty(),
+            self.dialog.is_some(),
+            self.msg_list_state.logical_scroll_top(),
+        )
     }
 
     /// 消息列：限宽 896 居中（与输入卡片同宽、同左边界）。

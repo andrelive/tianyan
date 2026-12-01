@@ -35,6 +35,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   的判据（它用会随测量变化的总高推算，上滚 1px 后恰好落在 `total − 1` 内 ⇒ 整表贴底）。
   判别回路：`gui-native/scroll-probe` 的 `one_pixel_scroll_up_does_not_re_engage_follow`
   （7 条用例全绿；删掉第 ③ 处必红）。
+- **「加载更早」按钮在到底之后反复闪**：快照帧在**窗口没被替换**（流式中保护）时仍覆盖
+  `oldest_seq` / `has_more_history`，而快照窗口恒为「最近 `SNAPSHOT_PAGE` 条」、`has_more`
+  必为 true——已经翻到会话第一条的会话，一帧快照就把「还有更早」打回来。改为**窗口真被替换
+  才取服务端的分页元信息**（`app::paging_after_snapshot`，两个字段成对更新）；到顶判据从裸
+  `item_ix == 0` 改成带 4px 容差（顶部亚像素漂移会让它在 0/1 之间抖）；游标缺失/为 0 时
+  同时落定 `has_more = false`，消掉「按钮常亮、点了没反应」。回归：`app::older_entry_tests`
+  7 条（注入旧行为必有 2 条红）。
 
 ## [1.2.17] - 2026-12-01
 
