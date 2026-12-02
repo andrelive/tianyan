@@ -94,6 +94,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   历史上为此踩过「两个会话各拿到对方的游标」），现在它只是
   `apply_stream_event(ev, sid)` + 关掉视图副作用；写消息的 10 个辅助函数也显式带 `sid`。
   `messages_epoch` 从全局改为按会话：切 A→B→A 之后 A 的世代没变，在飞的旧页不会白丢。
+  收尾三项：`expand`（思考 / 工具 / 子代理活动流的折叠态）也归位 `SessionData`，
+  `SessionSnapshot` 只剩「滚动位置 + 测量缓存 + 上滚意图 + 待发图片」；`offline` 改名
+  `applying_background`（它只表示「跳过视图副作用」，与断网无关）；数据槽与视图快照
+  **成对淘汰**（上界 = `MAX_PARKED_SESSIONS` + 当前 + 空串，避免「有滚动锚点没消息」）。
 
 ### Fixed
 
