@@ -549,6 +549,11 @@ impl ClientApp {
                     });
                     let n = entries.len();
                     let _ = this.update(cx, |this, cx| {
+                        // 请求期间切了会话 → 丢弃：这份树是**那个会话**工作区的，
+                        // 落到当前视图就是串台（与消息列表同一口径）
+                        if this.current_session != session {
+                            return;
+                        }
                         this.ws_root = root;
                         this.ws_path = path;
                         this.ws_entries = entries;
@@ -609,6 +614,10 @@ impl ClientApp {
                         )
                     };
                     let _ = this.update(cx, |this, cx| {
+                        // 同上：文件正文属于发起请求时的那个会话
+                        if this.current_session != session {
+                            return;
+                        }
                         this.ws_file = Some((path, text));
                         this.ws_status = status;
                         cx.notify();

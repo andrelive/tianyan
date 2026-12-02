@@ -912,7 +912,11 @@ mod skill_files_tests {
     fn markdown_attachment_is_returned_raw() {
         let md = "# 标题\n\n正文段落。\n";
         assert_eq!(render_attachment_body("references/a.md", md), md);
-        assert_eq!(render_attachment_body("NOTES.MD", md), md, "扩展名大小写不敏感");
+        assert_eq!(
+            render_attachment_body("NOTES.MD", md),
+            md,
+            "扩展名大小写不敏感"
+        );
     }
 
     /// 内容自带三反引号时围栏加长，避免提前闭合（markdown 文档里很常见）。

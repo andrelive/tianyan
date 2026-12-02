@@ -1085,13 +1085,22 @@ impl ClientApp {
                                 {
                                     s.working_directory = path.clone();
                                 }
-                                // 目录变了：文件页缓存作废并重新拉树
+                                this.rebuild_session_rows(cx);
+                                // 目录变了：文件页缓存作废并重新拉树。
+                                // ⚠️ 只对**当前会话**动视图 —— 请求期间切走了，那份缓存
+                                // 属于那个会话（在它的快照里）：只作废它，别把当前会话的
+                                // 文件页清空重拉（那是同类串台：用户在新会话里看到文件页
+                                // 莫名清空，然后填上另一个会话的目录树）。
+                                if this.current_session.as_deref() != Some(sid.as_str()) {
+                                    this.invalidate_parked_workspace(&sid);
+                                    cx.notify();
+                                    return;
+                                }
                                 this.ws_root.clear();
                                 this.ws_entries.clear();
                                 this.ws_file = None;
                                 this.ws_path.clear();
                                 this.load_workspace_tree(String::new(), cx);
-                                this.rebuild_session_rows(cx);
                                 cx.notify();
                             });
                         }

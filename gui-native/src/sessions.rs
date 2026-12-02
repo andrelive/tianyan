@@ -50,6 +50,28 @@ pub(crate) fn projection_usable(
 ) -> bool {
     connected && snap_epoch == stream_epoch && message_count > 0
 }
+/// 在 **parked 快照**上删掉锚点消息及其后（服务端回退已生效，但前端当时已切走）。
+///
+/// 为什么必须动快照：切回时 [`projection_usable`] 判据只看「代际 + 在线 + 条数 > 0」，
+/// 而回退**不会**换代（事件流没断）—— 跳过快照修正就等于让那份「含已删消息」的投影
+/// 继续当权威内容，切回后既不重拉、也点不动（再点回退 = 服务端 404，用户实测）。
+///
+/// 返回 `false` = 快照里没有这条锚点（快照比锚点更旧）：什么都不做，切回时按条数
+/// 判据重拉一页。
+pub(crate) fn truncate_snapshot_at(snap: &mut SessionSnapshot, anchor_id: &str) -> bool {
+    let Some(ix) = snap.messages.iter().position(|m| m.id == anchor_id) else {
+        return false;
+    };
+    Rc::make_mut(&mut snap.messages).truncate(ix);
+    let n = snap.messages.len();
+    snap.message_total = n;
+    snap.current_title = if snap.has_more_history {
+        format!("会话消息（已加载 {n} 条 · 还有更早）")
+    } else {
+        format!("会话消息（{n} 条）")
+    };
+    true
+}
 
 /// 把 `Option<&mut Window>` 重新借出来一次（`&mut` 不能复制）。
 ///
@@ -690,6 +712,29 @@ impl ClientApp {
         outcome
     }
 
+    /// 作废某个**已切走**会话快照里的工作区页（工作目录变了 / 目录树已失效）。
+    ///
+    /// 只清 `ws_*` 那几格：`messages` 等其它内容仍可当投影用（切回判据只看消息条数），
+    /// 文件页留空、由页面重新拉 —— 与「目录变了就重拉树」同一结果，区别是不碰当前视图。
+    pub(crate) fn invalidate_parked_workspace(&mut self, session_id: &str) {
+        let Some((_, snap)) = self
+            .parked
+            .iter_mut()
+            .find(|(k, _)| k.as_deref() == Some(session_id))
+        else {
+            return;
+        };
+        snap.ws_root.clear();
+        snap.ws_path.clear();
+        snap.ws_entries.clear();
+        snap.ws_file = None;
+        snap.ws_status.clear();
+        snap.ws_diff_open = false;
+        snap.ws_diff_files.clear();
+        snap.ws_diff = None;
+        snap.ws_diff_status.clear();
+    }
+
     /// 把当前输入框实体存进 `inputs`（`Entity` 是句柄，拷贝不复制状态）。
     ///
     /// 必须在**切走之前**调用。键 = `current_session`（`None` = 未落库的新会话，
@@ -1061,6 +1106,42 @@ impl ClientApp {
         .detach();
     }
 
+    /// 回退响应的**离线落地**：会话已切走时，把「删掉锚点及其后」写回它自己的
+    /// 快照与输入框，而不是当前视图。
+    ///
+    /// 返回 `false` = 那个会话没有可用快照（没 park 过 / 被 LRU 挤掉 / 快照比锚点旧），
+    /// 什么都没改 —— 切回时按 [`projection_usable`] 的条数判据重新拉一页。
+    pub(crate) fn apply_rollback_offline(
+        &mut self,
+        session_id: &str,
+        anchor_id: &str,
+        text: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        // 被回退的输入回到**那个会话**的输入框：输入框是每会话一个实体（`inputs`），
+        // 回填到 `self.input` 就是这次的 bug —— 文本会出现在用户正看着的另一个会话里。
+        if !text.trim().is_empty() {
+            if let Some((_, entity)) = self
+                .inputs
+                .iter()
+                .find(|(k, _)| k.as_deref() == Some(session_id))
+            {
+                let text = text.to_string();
+                entity.update(cx, |state, cx| state.set_value(text, cx));
+            }
+            // 实体不在（被 LRU 挤掉）→ 丢弃这段文本：切回时会新建空框。
+            // 绝不 fallback 到 `self.input`，那是当前会话的框。
+        }
+        let Some(pos) = self
+            .parked
+            .iter()
+            .position(|(k, _)| k.as_deref() == Some(session_id))
+        else {
+            return false;
+        };
+        truncate_snapshot_at(&mut self.parked[pos].1, anchor_id)
+    }
+
     /// 请求回退到某条用户消息之前：先弹确认框（删除不可恢复）。
     pub(crate) fn request_rollback(
         &mut self,
@@ -1140,6 +1221,23 @@ impl ClientApp {
                                 format!("回退完成，但 {suppressed} 个文件未删除：{reason}"),
                                 true,
                             );
+                        }
+                        // 结果属于**发起回退的那个会话**。请求期间切走了，就落到它自己的
+                        // 快照与输入框里——绝不能写当前视图（用户实测：切走后回退，被回退
+                        // 的文本出现在新会话的输入框里，而切回原会话仍看得见已删消息，
+                        // 再点一次回退直接 404（服务端早就删了））。
+                        if this.is_stale_for(&session_id) {
+                            let synced =
+                                this.apply_rollback_offline(&session_id, &anchor_id, &text, cx);
+                            status.push_str(if synced {
+                                "（已同步到那个会话）"
+                            } else {
+                                "（那个会话切回时会重新拉取）"
+                            });
+                            this.set_status(status);
+                            // 会话列表要跟着变（消息数 / 标题 / 最后更新时间）
+                            this.load_sessions(cx);
+                            return;
                         }
                         this.set_status(status);
                         // 把被回退的那条用户输入**放回输入框**（用户实测指出
@@ -1552,5 +1650,69 @@ mod projection_tests {
         assert_ne!(RestoreOutcome::Miss, RestoreOutcome::Stale);
         assert_ne!(RestoreOutcome::Miss, RestoreOutcome::Fresh);
         assert_ne!(RestoreOutcome::Stale, RestoreOutcome::Fresh);
+    }
+
+    // ── 回退在「已切走」时的快照修正（用户实测：切回仍看得见已删消息）──
+
+    use crate::sessions::truncate_snapshot_at;
+    use crate::types::MsgRow;
+    use crate::SessionSnapshot;
+    use std::rc::Rc;
+
+    fn msg(id: &str) -> MsgRow {
+        MsgRow {
+            id: id.to_string(),
+            seq: 0,
+            role: "user".to_string(),
+            text: gpui_kit::SharedString::from(id.to_string()),
+            segs: Vec::new(),
+            tool_calls: Vec::new(),
+            compression: false,
+            usage: None,
+            images: Vec::new(),
+            ts: None,
+        }
+    }
+
+    fn snap_with(ids: &[&str]) -> SessionSnapshot {
+        SessionSnapshot {
+            messages: Rc::new(ids.iter().map(|i| msg(i)).collect()),
+            message_total: ids.len(),
+            has_more_history: false,
+            current_title: format!("会话消息（{} 条）", ids.len()),
+            ..Default::default()
+        }
+    }
+
+    /// 回退锚点后的快照只留锚点之前那些 —— 切回时才不会「已删消息还在」。
+    ///
+    /// 判别力：把函数体改成「只返回 true 不截断」，条数断言红；改成截到 `ix + 1`，
+    /// 「锚点自己也删掉」那条断言红。
+    #[test]
+    fn snapshot_truncates_at_anchor_exclusive() {
+        let mut snap = snap_with(&["m1", "m2", "m3"]);
+        assert!(truncate_snapshot_at(&mut snap, "m2"));
+        let ids: Vec<&str> = snap.messages.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["m1"], "锚点及其后全删（含锚点自己）");
+        assert_eq!(snap.message_total, 1, "条数要同步，否则切回的标题说 3 条");
+        assert!(snap.current_title.contains('1'), "{}", snap.current_title);
+    }
+
+    /// 锚点是第一条 → 截成空表（回退到会话开头）。
+    #[test]
+    fn snapshot_truncates_to_empty_when_anchor_is_first() {
+        let mut snap = snap_with(&["m1", "m2"]);
+        assert!(truncate_snapshot_at(&mut snap, "m1"));
+        assert!(snap.messages.is_empty());
+        assert_eq!(snap.message_total, 0);
+    }
+
+    /// 锚点不在快照里（快照比锚点更旧 / 已被清）→ 不动、返回 false，切回时重拉。
+    #[test]
+    fn snapshot_untouched_when_anchor_missing() {
+        let mut snap = snap_with(&["m1", "m2"]);
+        assert!(!truncate_snapshot_at(&mut snap, "nope"));
+        assert_eq!(snap.messages.len(), 2, "找不到锚点不能顺手清空");
+        assert_eq!(snap.message_total, 2);
     }
 }

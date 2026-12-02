@@ -110,6 +110,11 @@ impl ClientApp {
                     .cloned()
                     .collect();
                 let _ = this.update(cx, |this, cx| {
+                    // 请求期间切了会话 → 丢弃：`rows` 是按**那个会话**过滤出来的任务，
+                    // 落到当前视图就是把别人的任务挂到这边
+                    if this.current_session != session {
+                        return;
+                    }
                     this.tasks = rows;
                     this.all_tasks = all;
                     // 子代理活动流缓存按 task_id 存：任务从列表消失（3 天 TTL / 会话
@@ -561,6 +566,10 @@ impl ClientApp {
             let _ = this.update(cx, |this, cx| {
                 match res {
                     Ok(_) => {
+                        // 请求期间切走 → 丢弃：追问卡是会话内的，清当前视图就是串台
+                        if this.current_session.as_deref() != Some(sid.as_str()) {
+                            return;
+                        }
                         this.set_status("回答已提交".to_string());
                         this.clarification = None;
                         this.clarify_answers.clear();
