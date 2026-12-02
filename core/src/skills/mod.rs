@@ -56,6 +56,17 @@ pub use manager::{SkillManager, SkillSummary};
 /// 继续被 [`SkillManager::read_skill`] 兼容——现网 81 个技能全是那种形状，不做一次性切换。
 pub const SKILL_ENTRY_FILE: &str = "SKILL.md";
 
+/// 技能元数据文件名（`skill/{id}/skill.json`，可选）。
+///
+/// 真包才带这个文件，形状是 `{ name?, domain?, version?, source? }`：
+/// - `domain` 供**前缀领域索引**分组（`gamedev` / `rust` / `gnn` …，缺省归 `general`）；
+/// - `name` / `version` / `source` 供技能页展示（此前这三处是硬编码占位值：
+///   `name` 取 id、`category` 恒 `"custom"`、`version` 恒 `"1.0.0"`）。
+///
+/// 读侧在 [`SkillManager::list_available_skills`] 里解析一次：`list` 已经把
+/// `detail_content` 带回来，**零额外往返**。缺该文件 = 旧形态技能，字段全取默认。
+pub const SKILL_META_FILE: &str = "skill.json";
+
 /// 技能 abstract 的字符上限（契约值，用于写入侧告警；**不做读取侧截断**）。
 ///
 /// 技能清单**全量**进 system 前缀，每条 abstract 的前缀成本是**每轮都付**的。

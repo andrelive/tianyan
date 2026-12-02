@@ -351,6 +351,22 @@ async fn import_pack(
     vfs.write(&entry_uri, ContentLevel::Detail, &source.content)
         .await?;
 
+    // 元数据：`domain`（前缀领域索引分组用）+ `source`（上游路径，展示用）。
+    // 领域从正文的来源行解析，天演自有技能（没有来源行）归 `general`。
+    // `name` / `version` 不写：技能页在缺省时回退 id、且不显示假版本号。
+    let (domain, source_path) =
+        parse_provenance(&entry_text).unwrap_or_else(|| ("general".to_string(), String::new()));
+    let meta_uri = TianyanUri::new(
+        ContextNamespace::Skill,
+        vec![
+            source.id.clone(),
+            tianyan::skills::SKILL_META_FILE.to_string(),
+        ],
+    );
+    let meta = serde_json::json!({ "domain": domain, "source": source_path });
+    vfs.write(&meta_uri, ContentLevel::Detail, &meta.to_string())
+        .await?;
+
     let mut files = 0usize;
     let mut skipped = Vec::new();
     let skill_refs = refs_root.join(&source.id);
@@ -415,6 +431,32 @@ fn first_heading(text: &str) -> Option<String> {
         .find(|line| line.starts_with('#'))
         .map(|line| line.trim_start_matches('#').trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+/// 从入口正文的来源行解析**上游分类**与原始路径。
+///
+/// 形如：`原始文件 \`skills/unity/unity-csharp-scripting/SKILL.md\``
+/// → `("unity", "skills/unity/unity-csharp-scripting/SKILL.md")`。
+///
+/// 领域取自上游目录的第二段，而不是人工标注：那是技能作者自己的分类，比事后
+/// 按名字猜准得多（现网 92 个源文件里 79 个带这行，实测分布 godot 16 /
+/// disciplines 15 / other-engines 12 / genres 9 / unity 9 / unreal 6 /
+/// web-engines 6 / workflows 5 / ebitengine 1）。天演自有技能（没有来源行）
+/// 归 `general`。
+fn parse_provenance(text: &str) -> Option<(String, String)> {
+    // 只认**反引号里的** `skills/...` 路径：来源行里先出现的 `gamedev-skills/...`
+    // 也含 "skills/"，按裸字符串找会把仓库名当分类（实测 domain 解析成
+    // `awesome-gamedev-agent-skills（Apache-2.0…`，含空格被判非法后回落 general）。
+    let marker = "`skills/";
+    let idx = text.find(marker)?;
+    let rest = &text[idx + 1..]; // 跳过起始反引号
+    let end = rest.find('`')?;
+    let path = rest[..end].trim();
+    let domain = path.strip_prefix("skills/")?.split('/').next()?;
+    if domain.is_empty() || domain.contains(' ') {
+        return None;
+    }
+    Some((domain.to_string(), path.to_string()))
 }
 
 /// 加载源目录下全部 `*.md`（按文件名排序，稳定顺序）。

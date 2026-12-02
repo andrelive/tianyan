@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
     Json,
 };
@@ -10,7 +10,8 @@ use tracing::info;
 use crate::api::shared::error::ApiError;
 use crate::api::skills::services::SkillService;
 use crate::api::skills::types::{
-    ExecuteSkillRequest, ExecuteSkillResponse, ListSkillsResponse, SkillDetail,
+    ExecuteSkillRequest, ExecuteSkillResponse, ListSkillsResponse, SkillDetail, SkillFileContent,
+    SkillFileQuery,
 };
 use crate::state::AppState;
 
@@ -73,6 +74,31 @@ pub async fn get_skill_detail(
         .get_skill_detail(&skill_id)
         .await
         .inspect_err(|e| tracing::error!("获取技能详情失败: {}", e))
+        .map(Json)
+}
+
+/// 读取技能包内单个附件正文：`GET /api/v1/skills/{id}/file?path=references/x.md`。
+///
+/// 只读、无副作用。路径来自查询参数，`SkillManager::read_attachment` 会拒绝
+/// 绝对路径与 `..`（映射成 400）；文件不存在返回 404。
+pub async fn get_skill_file(
+    State(state): State<Arc<AppState>>,
+    Path(skill_id): Path<String>,
+    Query(query): Query<SkillFileQuery>,
+) -> Result<Json<SkillFileContent>, ApiError> {
+    if skill_id.trim().is_empty() {
+        return Err(ApiError::BadRequest("技能ID不能为空".to_string()));
+    }
+    if query.path.trim().is_empty() {
+        return Err(ApiError::BadRequest("path 不能为空".to_string()));
+    }
+
+    let service = SkillService::new(state.skill_manager(), state.vfs());
+
+    service
+        .get_skill_file(&skill_id, &query.path)
+        .await
+        .inspect_err(|e| tracing::error!("读取技能附件失败: {} / {}: {}", skill_id, query.path, e))
         .map(Json)
 }
 

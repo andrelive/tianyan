@@ -625,7 +625,17 @@ impl ClientApp {
                 "items": self.skills.iter().map(|s| serde_json::json!({
                     "id": &s.id, "name": &s.name, "description": &s.description,
                     "version": &s.version, "updated_at": &s.updated_at,
+                    // 领域（旧字段 category 现在承载领域）与附件数：技能页列表的
+                    // 两个胶囊就是它们
+                    "category": &s.category, "files_count": s.files_count,
                 })).collect::<Vec<_>>(),
+                // 选中技能的附件清单（真包才有）：技能页三栏的中间栏就是它
+                "files": self.skill_files.iter().map(|f| serde_json::json!({
+                    "path": &f.path, "hint": &f.hint, "size_bytes": f.size_bytes,
+                })).collect::<Vec<_>>(),
+                // 当前打开查看的附件（None = 看入口正文）与它的正文长度
+                "open_file": &self.skill_open_file,
+                "open_file_chars": self.skill_file_body.as_ref().map(|c| c.chars().count()),
                 "stats": self.skill_stats.iter().map(|st| serde_json::json!({
                     "skill_id": &st.skill_id, "total_calls": st.total_calls,
                     "success_calls": st.success_calls, "avg_time_ms": st.avg_time_ms,
@@ -1491,6 +1501,16 @@ impl ClientApp {
             // 选中技能 / 记忆（与列表点击同一个方法）：详情到底能不能看到，
             // 只有走完整链路才验得出来
             "skill_select" => self.select_skill(arg_str(cmd, "id")?, cx),
+            // 打开技能包里的一个附件（与文件树里点击同一条路径）
+            "skill_open_file" => {
+                self.open_skill_file(arg_str(cmd, "path")?, cx);
+            }
+            // 回到入口正文（清掉当前打开的附件）
+            "skill_close_file" => {
+                self.skill_open_file = None;
+                self.skill_file_body = None;
+                cx.notify();
+            }
             "memory_select" => self.select_memory(arg_str(cmd, "uri")?, cx),
             // ---- 定时任务 ----
             "sched_form" => {

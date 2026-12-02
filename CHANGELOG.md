@@ -33,6 +33,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`--verify` 增加真包检索自检**：查询「Bevy 查询冲突与系统调度顺序」必须命中
   `bevy-ecs/references/queries-and-scheduling.md`（守卫「导了 references 但模型
   永远搜不到」）。
+- **技能页三栏：列表 ｜ 文件树 ｜ 正文·文件**：选中的技能是技能包时，中间出现文件树
+  （按 `references/` / `scripts/` / `assets/` 分组，每行显示大小），点一行在右栏读它的
+  正文，顶部横条给出「面包屑 + 返回入口正文」。旧形态技能（无附件）中间栏不渲染，
+  **退化为两栏**——是同一个组件按附件数分支，不是两套页面。
+- **技能元数据 `skill.json`**（`skill/{id}/skill.json`，可选）：`{ name, domain,
+  version, source }`。技能页此前三处是硬编码占位（`name` = id、`category` 恒
+  `custom`、`version` 恒 `1.0.0`），现在读真值、缺字段才回退；`version` 缺省显示为空
+  （不再挂假的 `v1.0.0`）。`domain` 同时是**前缀领域索引**的分组键。
+- **前缀技能段改为「领域索引 + 未分类摘要」**：有 `domain` 的技能按领域折叠成一行
+  （`- godot（17）：godot-2d-movement / … … 共 17`，每领域最多列 8 个名字），无
+  `domain` 的技能仍逐条列 L0 摘要。存量技能的能力一点不退化，而技能包不再按条数
+  线性吃前缀（`ebitengine-game` 这类大包的 30 个附件一个都不进前缀，只有领域行）。
+- **API**：`GET /skills/{id}` 新增 `files: [{path, hint, size_bytes}]`（正文不随详情
+  返回）、列表项新增 `files_count`、新端点 `GET /skills/{id}/file?path=…` 读附件正文
+  （绝对路径 / 反斜杠 / `..` 段 → 400，不存在 → 404，目录 → 404）。
+- **自动化端口**：`skills_page.files` / `open_file` / `open_file_chars`，列表项新增
+  `category`（= 领域）与 `files_count`；动作 `skill_file_open` / `skill_file_close`。
 
 ### Changed
 
@@ -51,9 +68,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `SkillManager` 新增两个读侧入口：`entry_uri`（真包优先 `SKILL.md`，旧形态读
   节点自身——两种形态并存的**唯一**判据处）与 `list_attachments`（排除入口文件、
-  下探一层分组目录、`hint` 取子条目的 L0 摘要）。
+  排除 `skill.json` 元数据、**递归**列出叶子文件（目录本身不进清单）、`hint` 取子条目的
+  L0 摘要）。
 - `call_skill` 的访问计数记为**技能根**（`skill/{id}`）而不是入口文件：技能面板与
   演化任务读的都是根条目的 `access_count`，记在入口会让真包技能永远显示「零调用」。
+- `skill_import` 为每个真包写 `skill.json`：`domain` 从正文「来源行」的反引号路径
+  （`skills/<domain>/…`）提取，`source` 记上游路径，`name` / `version` 不写（缺省
+  回退 id、不显示假版本号）。`--pack-all` 一次搬运 80 个包（80 成功 / 0 失败）。
+- `SkillManager` 新增 `read_attachment`（读单个附件正文；路径来自 HTTP 查询参数，
+  绝对路径 / 反斜杠 / `..` 一律拒绝，目录按「没有这个附件」处理）。
 
 ### Fixed
 
@@ -68,6 +91,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   解析 / 生效值解析跳过不完整条目）、`model::spec` 2 条（`SpecOverrides` 序列化与部分
   反序列化）、`config::services` 3 条（`build_model_entry` 写入规格 / 空规格保持 None /
   能力标签映射）。
+- **技能包的深层附件在界面上根本看不到**：`list_attachments` 原先只下探一层分组目录，
+  而上游包的 `assets/` 下面还有两层（`assets/starter/world/world.go`、
+  `assets/starter/licenses/Go-Fonts.txt`）。实测 `ebitengine-game`：清单 21 行里 2 行是
+  空目录（`assets/ci` / `assets/starter` 被当成 0 字节文件）、真实文件少了 11 个。
+  改为递归到底（深度上限 8 层仅作防御）后同一技能列出 30 个文件、0 个 0 字节项。
+- **点开目录行返回 500**：「读目录」在 VFS 层是错误，冒到 HTTP 就是 500。现在
+  `read_attachment` 按 `is_directory` 短路成「没有这个附件」（404），目录本身也不再
+  出现在清单里。
 
 ### Known issues
 
@@ -77,12 +108,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### 验证
 
-- 单测：`skills::manager` 4 条（入口优先 / 旧形态回退 / 附件清单 / 空表）+
-  `call_skill` 3 条（附件清单 / 旧形态无 files 字段 / 记账口径）。**注入旧行为后
-  恰好对应测试变红**，其余保持绿。
+- 单测：`skills::manager` 6 条（入口优先 / 旧形态回退 / 附件清单 / **三层嵌套递归** /
+  **目录不是附件** / 空表）+ `call_skill` 3 条（附件清单 / 旧形态无 files 字段 /
+  记账口径）+ `context::assembler` 2 条（领域折叠 / 每领域上限与检索指路）。
+  **注入旧行为后恰好对应测试变红**：把附件深度上限调回 2 层、去掉 `is_directory`
+  短路 → 2 条红、其余 14 条绿；恢复后 16 条全绿。
 - 真机（隔离数据目录）：`bevy-ecs` 真包导入 —— 入口 10,281 字符 + 附件 12,545 字符，
   落库 4 条（根 / SKILL.md / references 目录 / 附件），语义检索命中附件（score 0.771，
-  技能根 0.660）。
+  技能根 0.660）。`--pack-all` 批量导入 80 个游戏技能包：**80 成功 / 0 失败**。
+- API 端到端（19 项断言 0 失败）：领域真值 `other-engines`、`files_count` 与 `files`
+  数量一致、附件正文按需取、非法路径 400 ×2、不存在 404、目录 404；
+  `ebitengine-game` 列出 30 个文件（含 4 层深的 `assets/starter/licenses/`）。
+- 前缀体积（81 个带领域的技能）：`## 可用技能` 段 **5,033 字符 / 2,900 tokens →
+  1,391 字符 / 757 tokens（省 74%）**。未带 `domain` 的技能不进折叠、仍逐条列摘要。
+- GUI（自动化端口）：技能页 81 项；`ebitengine-game` 入口 14,867 字符 + 文件树 30 项，
+  点 `assets/starter/world/world.go` 读到 4,919 字符，`skill_close_file` 回到入口；
+  `planning`（无附件）`files` 为空 → 退化为两栏。
 
 ## [1.3.0] - 2026-12-01
 

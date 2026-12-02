@@ -35,17 +35,30 @@ impl SkillService {
         let mut skills = Vec::with_capacity(summaries.len());
         for summary in summaries {
             let (created_at, updated_at) = self.skill_timestamps(&summary.id).await;
+            // 附件数：技能页列表要显示「附件 N」。只在列表接口里算（上下文组装走
+            // `list_available_skills` 时不付这份代价——那里用不到计数）。
+            let files_count = self
+                .manager
+                .list_attachments(&summary.id)
+                .await
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let meta = &summary.meta;
             skills.push(Skill {
                 id: summary.id.clone(),
-                name: summary.id.clone(),
+                name: meta.name.clone().unwrap_or_else(|| summary.id.clone()),
                 description: summary.description,
-                category: "custom".to_string(),
-                version: "1.0.0".to_string(),
+                // category 从「恒 custom 的技能类别」改为**领域**（gamedev/rust/…）；
+                // 前端不再用它过滤（`/skills` 本来就只返回 VFS 技能），只用来显示胶囊。
+                category: meta.domain.clone().unwrap_or_else(|| "general".to_string()),
+                // 空串 = 无版本信息（前端不显示 `v` 前缀），不再伪造 1.0.0
+                version: meta.version.clone().unwrap_or_default(),
                 enabled: true,
                 parameters: None,
                 icon: Some("tool".to_string()),
                 created_at,
                 updated_at,
+                files_count,
             });
         }
         let total = skills.len();
@@ -70,17 +83,66 @@ impl SkillService {
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))?;
         let (created_at, updated_at) = self.skill_timestamps(skill_id).await;
+        // 附件清单：技能包才有（旧形态返回空）。只给 path/hint/size，正文按需取。
+        let files = self
+            .manager
+            .list_attachments(skill_id)
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?
+            .into_iter()
+            .map(|f| crate::api::skills::types::SkillFileInfo {
+                path: f.path,
+                hint: f.hint,
+                size_bytes: f.size_bytes,
+            })
+            .collect();
+        // 元数据真值：此前 name=id、category="custom"、version="1.0.0" 三处都是
+        // 硬编码占位——真包带 `skill.json` 后换成真值，缺字段才回退。
+        let meta = &summary.meta;
 
         Ok(SkillDetail {
             id: summary.id.clone(),
-            name: summary.id.clone(),
+            name: meta.name.clone().unwrap_or_else(|| summary.id.clone()),
             description: summary.description.clone(),
-            category: "custom".to_string(),
-            version: "1.0.0".to_string(),
+            category: meta.domain.clone().unwrap_or_else(|| "general".to_string()),
+            // 空串 = 没有版本信息（前端不显示 `v` 前缀），不再伪造 1.0.0
+            version: meta.version.clone().unwrap_or_default(),
             enabled: true,
             content,
+            files,
             created_at,
             updated_at,
+        })
+    }
+
+    /// 读取技能包内单个附件正文（技能页点开 `references/x.md` 时按需取）。
+    ///
+    /// 路径校验在 [`tianyan::skills::SkillManager::read_attachment`] 里（拒绝绝对
+    /// 路径与 `..`）——这条路径来自 HTTP 查询参数，`invalid_input` 必须映射成 400
+    /// 而不是 500，否则前端只会看到"服务端错误"。
+    pub async fn get_skill_file(
+        &self,
+        skill_id: &str,
+        path: &str,
+    ) -> Result<crate::api::skills::types::SkillFileContent, ApiError> {
+        let content = self
+            .manager
+            .read_attachment(skill_id, path)
+            .await
+            .map_err(|e| {
+                if e.is_invalid_input() {
+                    ApiError::BadRequest(e.to_string())
+                } else {
+                    ApiError::Internal(e.to_string())
+                }
+            })?;
+        let Some(content) = content else {
+            return Err(ApiError::NotFound(format!("附件未找到: {skill_id}/{path}")));
+        };
+        Ok(crate::api::skills::types::SkillFileContent {
+            path: path.to_string(),
+            size_bytes: content.len(),
+            content,
         })
     }
 

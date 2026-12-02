@@ -148,6 +148,29 @@ impl MockVfs {
             .push(entry);
     }
 
+    /// 在指定目录下添加条目，并同时带 L0 摘要与正文。
+    ///
+    /// 真包读侧依赖 `list` 返回的 `ContextEntry` 里就有 `detail_content`
+    /// （`skill.json` 元数据、附件大小都从这里取）——`set_content` 只写 content 表，
+    /// 不会更新 `entries` 里的条目，所以需要这个能一次构造完整条目的辅助。
+    pub fn add_entry_with_content(
+        &self,
+        dir_uri: &TianyanUri,
+        entry_uri: &TianyanUri,
+        abstract_text: &str,
+        detail_text: &str,
+    ) {
+        let mut entry = ContextEntry::new_file(entry_uri.clone());
+        entry.abstract_content = Some(abstract_text.to_string());
+        entry.detail_content = Some(detail_text.to_string());
+        self.entries
+            .write()
+            .unwrap()
+            .entry(dir_uri.to_string())
+            .or_default()
+            .push(entry);
+    }
+
     /// 设置指定 URI 的 exists() 返回值。
     pub fn set_exists(&self, uri: &TianyanUri, val: bool) {
         self.exists.write().unwrap().insert(uri.to_string(), val);
@@ -229,7 +252,30 @@ impl VfsCore for MockVfs {
     }
 
     async fn get_entry(&self, uri: &TianyanUri) -> Result<ContextEntry> {
-        Ok(ContextEntry::new_file(uri.clone()))
+        // 忠实于真实后端：**不存在**报 `not_found`、**目录**带 `is_directory`。
+        // 早先这里一律 `Ok(new_file)`，于是「读不存在的附件要 404」「读目录不是
+        // 可读文件」这类判定在替身上永远走不到（测试绿着、生产 500）。
+        let entries = self.entries.read().unwrap();
+        for list in entries.values() {
+            if let Some(found) = list.iter().find(|e| e.uri() == uri) {
+                return Ok(found.clone());
+            }
+        }
+        // 目录：作为父容器出现过（`create_directory` / `add_directory` 的 dir 侧）
+        if entries.contains_key(&uri.to_string()) {
+            return Ok(ContextEntry::new_directory(uri.clone()));
+        }
+        // `set_content` 只写 content 表、不进 entries —— 有内容记录也算存在
+        if self
+            .content
+            .read()
+            .unwrap()
+            .keys()
+            .any(|(k, _)| k == &uri.to_string())
+        {
+            return Ok(ContextEntry::new_file(uri.clone()));
+        }
+        Err(TianyanError::not_found(uri))
     }
 
     async fn create_directory(&self, uri: &TianyanUri) -> Result<ContextEntry> {

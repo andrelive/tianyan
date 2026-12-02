@@ -19,6 +19,8 @@ tianyan-provider-llm = { path = "../plugins/provider-llm" }
 tianyan-service-config = { path = "../service/config" }
 tokio.workspace = true
 chrono.workspace = true
+# `skill_import --pack` 要写 `skill/{id}/skill.json`（domain/source 元数据）
+serde_json.workspace = true
 
 [lints]
 workspace = true

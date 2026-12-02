@@ -600,8 +600,28 @@ pub(crate) struct SkillRow {
     pub(crate) id: String,
     pub(crate) name: String,
     pub(crate) description: String,
+    /// 领域（`gamedev` / `rust` / `general` …）：列表行的胶囊，不再当过滤条件用
+    /// （`/skills` 本来就只返回 VFS 技能，旧代码按 `category == "custom"` 过滤是
+    /// 历史遗留——那个字段现在承载的是领域）。
+    pub(crate) category: String,
+    /// 版本（空串 = 无版本信息，不显示 `v` 前缀）。
     pub(crate) version: String,
+    /// 附件数（`references/` + `scripts/` + `assets/` 的文件数；旧形态为 0）。
+    pub(crate) files_count: usize,
     pub(crate) updated_at: Option<String>,
+}
+
+/// 技能包里的一个附件（`GET /skills/{id}` 的 `files[]`）。
+///
+/// 只有路径、一句说明与大小——正文按需点开再拉（单个 references 就 12KB）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SkillFileRow {
+    /// 相对技能根的路径（如 `references/queries-and-scheduling.md`）。
+    pub(crate) path: String,
+    /// 一句话说明（空则按文件名兜底）。
+    pub(crate) hint: String,
+    /// 正文大小（字节）。
+    pub(crate) size_bytes: usize,
 }
 
 /// 技能使用统计的一行（`GET /api/v1/skills/stats` 的 `skills[]`）。

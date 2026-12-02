@@ -163,6 +163,12 @@ struct ClientApp {
     pub(crate) skills_selected: Option<String>,
     /// 技能页：选中技能的完整 markdown 内容（详情接口按需拉）
     pub(crate) skill_content: Option<String>,
+    /// 技能页：选中技能的附件清单（真包才有；旧形态为空 → 页面退化为两栏）
+    pub(crate) skill_files: Vec<SkillFileRow>,
+    /// 技能页：当前打开查看的附件路径（`None` = 看入口正文）
+    pub(crate) skill_open_file: Option<String>,
+    /// 技能页：当前打开附件的正文（`None` = 加载中/失败）
+    pub(crate) skill_file_body: Option<String>,
     /// 技能页状态行（加载/失败提示）
     pub(crate) skills_status: String,
     /// 定时任务页：任务列表（`GET /scheduled-tasks`，ADR-024 间隔制）

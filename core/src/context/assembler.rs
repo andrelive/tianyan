@@ -126,20 +126,7 @@ impl ContextAssembler {
         // 遵守的偏好」分层；也让这段将来能单独开关而不动其它注入段。
         // L2 正文（平均 2.5 KB/个）不进前缀，由 `call_skill` 按需取。
         if !injectable.skills.is_empty() {
-            let mut parts: Vec<String> = Vec::with_capacity(injectable.skills.len() + 2);
-            parts.push("## 可用技能\n".to_string());
-            parts.push(
-                "方法论文档。判断这件事有方法论可循时，用 `call_skill` 按 id 取完整内容——\n\
-                 它只返回文档，不执行任何操作；具体执行仍由你按文档用基础工具完成。\n"
-                    .to_string(),
-            );
-            // 全量列 abstract 原文，不截断、不分层：体积由 abstract 写法控制
-            // （见 `crate::skills` 文档「abstract 写法」）。读取侧裁剪会把一句话
-            // 切成半句带半个引号，比不列更难判断该用哪个。
-            for skill in &injectable.skills {
-                push_skill_line(&mut parts, skill);
-            }
-            messages.push(Message::system(parts.concat()));
+            messages.push(Message::system(render_skills_section(&injectable.skills)));
         }
 
         // 历史对话（含当前用户输入）：从最后一个压缩点（compression_marker）
@@ -404,6 +391,97 @@ impl ContextAssembler {
     }
 }
 
+/// 每个领域在索引里最多列几个技能名。
+///
+/// 8 个名字（约 80 字符/领域）足够让模型判断「这个领域有没有我要的东西」；
+/// 再多就靠 `search_vfs` —— 名字的区分度在 8 个之后下降很快
+/// （`godot-2d-movement` / `godot-3d-essentials` / `godot-animation` …）。
+const SKILL_NAMES_PER_DOMAIN: usize = 8;
+
+/// 渲染「可用技能」段：**有领域走索引，无领域逐条列摘要**。
+///
+/// 为什么要分两类：现网 81 个存量技能没有 `domain`（`skill.json` 是后加的），
+/// 一刀切成领域索引会把它们压成 `general（81）` 一行、只露 8 个名字——模型直接
+/// 看不见另外 73 个。分两类之后，导入的 92 个游戏技能（都有领域）省下约 1.6K
+/// tokens，存量技能的能力一点不退化。
+fn render_skills_section(skills: &[InjectableSkill]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    parts.push("## 可用技能\n".to_string());
+    parts.push(
+        "方法论文档。判断这件事有方法论可循时，用 `call_skill` 按 id 取完整内容——\n\
+         它只返回文档，不执行任何操作；具体执行仍由你按文档用基础工具完成。\n"
+            .to_string(),
+    );
+
+    let (indexed, plain): (Vec<&InjectableSkill>, Vec<&InjectableSkill>) = skills
+        .iter()
+        .partition(|s| s.domain.as_deref().is_some_and(|d| !d.trim().is_empty()));
+
+    if !indexed.is_empty() {
+        parts.push(render_skill_domain_index(&indexed));
+    }
+    for skill in plain {
+        push_skill_line(&mut parts, skill);
+    }
+    parts.concat()
+}
+
+/// 领域索引：每个领域一行（领域名 / 数量 / 前几个技能名）。
+///
+/// **排序必须稳定**：领域按技能数降序、同数按名字，组内按 id 升序。绝不能按
+/// `access_count`——那会把「模型最近读过哪些技能」编进前缀，每轮都可能变，
+/// 前缀缓存当场失效。
+fn render_skill_domain_index(skills: &[&InjectableSkill]) -> String {
+    let mut groups: Vec<(String, Vec<&InjectableSkill>)> = Vec::new();
+    for s in skills {
+        let key = s
+            .domain
+            .as_deref()
+            .map(str::trim)
+            .filter(|d| !d.is_empty())
+            .unwrap_or("general")
+            .to_string();
+        match groups.iter_mut().find(|(name, _)| *name == key) {
+            Some((_, list)) => list.push(*s),
+            None => groups.push((key, vec![*s])),
+        }
+    }
+    groups.sort_by(|a, b| b.1.len().cmp(&a.1.len()).then_with(|| a.0.cmp(&b.0)));
+    for (_, list) in groups.iter_mut() {
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!(
+        "\n技能包 {} 个、{} 个领域。下面每行只列该领域前 {} 个名字：名字够判断就直接\n\
+         `call_skill`；判断不了、或这里没列到，用 `search_vfs` 按内容检索技能命名空间\n\
+         ——这是索引不是全集，没列出来不代表没有。\n",
+        skills.len(),
+        groups.len(),
+        SKILL_NAMES_PER_DOMAIN
+    ));
+    for (domain, list) in &groups {
+        let shown: Vec<&str> = list
+            .iter()
+            .take(SKILL_NAMES_PER_DOMAIN)
+            .map(|s| s.id.as_str())
+            .collect();
+        let tail = if list.len() > shown.len() {
+            format!(" … 共 {}", list.len())
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "- {}（{}）：{}{}\n",
+            domain,
+            list.len(),
+            shown.join(" / "),
+            tail
+        ));
+    }
+    out
+}
+
 /// 渲染一行技能清单条目：有描述用「id：描述」，无描述只列 id（不留「id：」空值）。
 fn push_skill_line(parts: &mut Vec<String>, skill: &InjectableSkill) {
     let desc = skill.description.trim();
@@ -559,6 +637,81 @@ mod tests {
         assert_eq!(messages[1].content, "Hello again");
     }
 
+    /// 领域索引：有 `domain` 的技能折叠成一行（领域 / 数量 / 名字），无 domain 的仍逐条列摘要。
+    ///
+    /// 判别力：把 `render_skills_section` 改回「只逐条列摘要」，本用例的
+    /// 「索引行存在」「有领域的技能不再逐条出现」两条断言同时红。
+    #[test]
+    fn test_assemble_skill_domain_index_folds_packs() {
+        let injectable = InjectableContext {
+            skills: vec![
+                InjectableSkill {
+                    id: "godot-physics".to_string(),
+                    description: "上帝物理".to_string(),
+                    domain: Some("godot".to_string()),
+                },
+                InjectableSkill {
+                    id: "godot-tilemap".to_string(),
+                    description: "瓦片地图".to_string(),
+                    domain: Some("godot".to_string()),
+                },
+                InjectableSkill {
+                    id: "unity-physics".to_string(),
+                    description: "Unity 物理".to_string(),
+                    domain: Some("unity".to_string()),
+                },
+                InjectableSkill {
+                    id: "planning".to_string(),
+                    description: "拆步骤".to_string(),
+                    domain: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let messages = ContextAssembler::assemble(&[], &injectable);
+        let body = &messages[0].content;
+        assert!(
+            body.contains("- godot（2）：godot-physics / godot-tilemap"),
+            "同领域应折叠成一行: {body}"
+        );
+        assert!(
+            body.contains("- unity（1）：unity-physics"),
+            "另一个领域单独一行: {body}"
+        );
+        // 无 domain 的存量技能仍逐条列摘要（能力不退化）
+        assert!(
+            body.contains("- planning：拆步骤"),
+            "存量技能仍逐条: {body}"
+        );
+        // 有 domain 的**不再**逐条出现，否则索引白做
+        assert!(
+            !body.contains("- godot-physics：上帝物理"),
+            "有领域的技能不该再逐条列: {body}"
+        );
+    }
+
+    /// 超过每领域上限时给「… 共 N」，并明确提示「这是索引不是全集」。
+    #[test]
+    fn test_assemble_skill_index_truncates_and_hints() {
+        let mut skills = Vec::new();
+        for i in 0..12 {
+            skills.push(InjectableSkill {
+                id: format!("g{i:02}"),
+                description: String::new(),
+                domain: Some("godot".to_string()),
+            });
+        }
+        let injectable = InjectableContext {
+            skills,
+            ..Default::default()
+        };
+        let messages = ContextAssembler::assemble(&[], &injectable);
+        let body = &messages[0].content;
+        assert!(body.contains("… 共 12"), "超出上限要给总数: {body}");
+        assert!(body.contains("search_vfs"), "要给检索指路: {body}");
+        assert!(!body.contains("g11"), "只列前 8 个，g11 不该出现: {body}");
+    }
+
     /// 技能段：列出 `id：摘要`；摘要为空时只列 id（不留「id：」空值）。
     ///
     /// 判别力：删掉 assembler 里的技能段后本用例变红——而技能清单是「渐进式
@@ -570,10 +723,12 @@ mod tests {
                 InjectableSkill {
                     id: "planning".to_string(),
                     description: "把需求拆成可执行步骤".to_string(),
+                    domain: None,
                 },
                 InjectableSkill {
                     id: "no-desc".to_string(),
                     description: "   ".to_string(),
+                    domain: None,
                 },
             ],
             ..Default::default()

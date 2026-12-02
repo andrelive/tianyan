@@ -225,7 +225,7 @@ Harness 工程（外部资料整理，非天演机制）→ [`docs/reference/har
 | `agent` | `core/src/agent/` | Agent 循环 / 工具注册表 / 可插拔工具管线 / 后台委托（ADR-026 异步 + 双信号量、ADR-030 同构、ADR-040 排他写）；监听器在 `plugins/tool-pipeline` | 所有工具操作通过 VFS |
 | `context` | `core/src/context/` | 上下文契约 + 组装机制（`ContextAssembler` / `ContextPort`）；策略实现在 `plugins/policy-context` | 检索仅通过 `DualLayerRetriever`（在 `tianyan_policy_context`） |
 | `knowledge` | `core/src/knowledge/` | 知识库导入管道 | ❌ **不建独立检索管道**，导入→VFS→SummaryEngine |
-| `skills` | `core/src/skills/` | 技能 = VFS 方法论文档（发现 / 读取，**无执行语义**） | ❌ **不全量加载**，L0 发现→L2 按需 |
+| `skills` | `core/src/skills/` | 技能 = VFS 方法论文档（发现 / 读取，**无执行语义**）；技能包 = `SKILL.md` 入口 + `references/`/`scripts/`/`assets/` 附件 + `skill.json`（`domain` 是前缀**领域索引**的分组键） | ❌ **不全量加载**，L0 发现→L2 按需；附件正文只按需读（不进前缀、不随详情返回） |
 | `session` | `core/src/session/` | 会话存储与回忆（`SessionStore` + FTS）；SQL 收敛本模块 | ⚠️ 例外：会话内容不经 VFS（ADR-018）；`tianyan://session/{id}` 仅作逻辑标识 |
 | `model` | `core/src/model/` | 模型服务契约 + 载荷 + 装配原语；实现全在 provider 三 crate | |
 | `scheduler` | `core/src/scheduler/` | 定时任务机制 + 装配原语；具体任务全在 task 插件 | 定时任务产物写入 VFS |

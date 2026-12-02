@@ -28,6 +28,41 @@ pub struct Skill {
     #[serde(skip_serializing_if = "Option::is_none")]
     /// 更新时间（RFC3339；来自 VFS 存储，内置技能为 None）
     pub updated_at: Option<String>,
+    /// 附件数量（技能包里的 `references/`+`scripts/`+`assets/` 文件数；旧形态为 0）。
+    ///
+    /// 列表页据此显示「附件 N」胶囊——用户在点开之前就知道这个技能是光杆文档
+    /// 还是带资料的包。
+    #[serde(default)]
+    pub files_count: usize,
+}
+
+/// 技能包里的一个附件（清单项，不含正文）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillFileInfo {
+    /// 相对技能根的路径（如 `references/queries-and-scheduling.md`）。
+    pub path: String,
+    /// 一句话说明（该文件自己的 L0 摘要；空则前端按文件名兜底）。
+    pub hint: String,
+    /// 正文大小（字节），供列表显示 `12.5KB`。
+    pub size_bytes: usize,
+}
+
+/// 附件正文（`GET /skills/{id}/file?path=…` 的响应）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SkillFileContent {
+    /// 相对技能根的路径（回显，前端据此对齐当前打开的文件）。
+    pub path: String,
+    /// 正文（markdown / 纯文本）。
+    pub content: String,
+    /// 正文大小（字节）。
+    pub size_bytes: usize,
+}
+
+/// 附件正文查询参数。
+#[derive(Debug, Deserialize)]
+pub struct SkillFileQuery {
+    /// 相对技能根的路径（不得为绝对路径或含 `..`）。
+    pub path: String,
 }
 
 /// 技能详情（含完整内容与时间元数据）。
@@ -48,6 +83,13 @@ pub struct SkillDetail {
     #[serde(skip_serializing_if = "Option::is_none")]
     /// 完整内容（markdown；仅 VFS 存储的技能有）
     pub content: Option<String>,
+    /// 附件清单（技能包里的 `references/`、`scripts/`、`assets/` 等）。
+    ///
+    /// 只给路径 + 一句说明 + 大小，**正文不随详情返回**（单个 references 就 12KB，
+    /// 30 个文件全带上会把详情响应撑到几百 KB）；点开某个文件走
+    /// [`SkillFileContent`] 那条端点按需取。旧形态技能没有附件 → 空数组。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<SkillFileInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     /// 创建时间（RFC3339）
     pub created_at: Option<String>,
@@ -152,6 +194,7 @@ mod tests {
             icon: None,
             created_at: None,
             updated_at: None,
+            files_count: 0,
         };
         let json = serde_json::to_string(&skill).unwrap();
         assert!(json.contains("test-skill"));

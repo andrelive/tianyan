@@ -24,6 +24,17 @@ pub struct InjectableSkill {
     pub id: String,
     /// L0 摘要（一句话说清「这技能解决什么问题」）。
     pub description: String,
+    /// 领域（`gamedev` / `rust` / `general` …；`None` = 未分类）。
+    ///
+    /// 渲染侧据此决定走「领域索引」还是「逐条摘要」：
+    /// - 有 domain 的技能 → 按领域折叠成一行（名字用 `/` 分隔，只列前几个）；
+    /// - 无 domain 的技能（现网 81 个存量） → **仍逐条列摘要**，能力零退化。
+    ///
+    /// 与 `description` 同属准静态内容（domain 由导入/运维脚本写入，运行期不变），
+    /// 因此进前缀不会造成 prompt 缓存抖动。**不要**在这里带 `access_count`
+    /// 之类的动态量：读一次技能就会变，整段前缀缓存当场失效。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
 }
 
 /// 可注入的上下文内容，由 ContextPipeline 填充，由 ContextAssembler 组装使用。
@@ -149,6 +160,7 @@ mod tests {
             skills: vec![InjectableSkill {
                 id: "planning".to_string(),
                 description: "把需求拆成可执行步骤".to_string(),
+                domain: None,
             }],
             ..Default::default()
         };

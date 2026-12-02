@@ -504,6 +504,7 @@ impl ContextPipeline {
             Ok(list) => list
                 .into_iter()
                 .map(|s| InjectableSkill {
+                    domain: s.meta.domain.clone(),
                     id: s.id,
                     description: s.description,
                 })
