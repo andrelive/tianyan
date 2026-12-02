@@ -42,6 +42,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `item_ix == 0` 改成带 4px 容差（顶部亚像素漂移会让它在 0/1 之间抖）；游标缺失/为 0 时
   同时落定 `has_more = false`，消掉「按钮常亮、点了没反应」。回归：`app::older_entry_tests`
   7 条（注入旧行为必有 2 条红）。
+- **后台会话的流式增量把两个会话的分页元信息串台**（用户实测：当前会话已经到第一条，
+  「加载更早」仍出现在顶部，点一下才消失）：`apply_event_offline`（把非当前会话的增量写回
+  它自己那份 parked 快照）里，`oldest_seq` / `has_more_history` 只被**读**进 `saved`、
+  没有换出——于是「后台会话有没有更早」被写成**当前会话**的值，反过来当前会话又被写成
+  后台会话的值（实测串进来的是另一个会话的游标 `1466`）。改成**成对换出再换回**
+  （两次 `replace` = swap），与消息、追问态同一口径。对照验证：同一操作序列（打开大会话 →
+  切到短会话 → 让大会话在后台推增量），旧 exe 得 `has_more=true / oldest=1466 / 按钮出现`，
+  新 exe 得 `has_more=false / 无游标 / 按钮不出现`。
 
 ## [1.2.17] - 2026-12-01
 

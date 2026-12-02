@@ -1206,11 +1206,21 @@ impl ClientApp {
             return;
         };
         let (key, mut snap) = self.parked.remove(pos);
+        // ⚠️ 这里每一对字段都必须**成对换出再换回**（`replace` 两次 = swap）。
+        //
+        // 曾经 `oldest_seq` / `has_more_history` 只是被**读**进 `saved`、没有换出：
+        // 于是 `self` 上那两份仍然是**当前会话**的值，事件处理完之后
+        // `snap.has_more_history = self.has_more_history` 把「当前会话有没有更早」
+        // 写进了**后台会话**那份快照，而 `self.has_more_history = saved.3` 又把
+        // 「后台会话的值」写回当前会话 —— 两个会话各拿到对方的元信息。
+        //
+        // 用户实测（1.3.0）：当前会话明明已经到第一条，「加载更早」按钮却出现在顶部；
+        // 点下去用的还是**另一个会话**的游标（那个会话恰好在后台跑着、推了增量）。
         let saved = (
             std::mem::replace(&mut self.messages, snap.messages),
             snap.message_total,
-            snap.oldest_seq,
-            snap.has_more_history,
+            std::mem::replace(&mut self.oldest_seq, snap.oldest_seq),
+            std::mem::replace(&mut self.has_more_history, snap.has_more_history),
             std::mem::replace(&mut self.clarification, snap.clarification),
             std::mem::take(&mut self.clarify_answers),
             // 追问 tab 也属于**被换过去的那份会话态**：漏了它，后台会话收到的
@@ -1222,14 +1232,14 @@ impl ClientApp {
         self.offline = false;
         snap.messages = std::mem::replace(&mut self.messages, saved.0);
         snap.message_total = self.message_total.max(saved.1);
-        snap.oldest_seq = self.oldest_seq.or(saved.2);
-        snap.has_more_history = self.has_more_history;
+        // 换回：snap 拿回自己那份（事件不改分页元信息，等于原值送回），
+        // `self` 同时还原成当前会话的值。
+        snap.oldest_seq = std::mem::replace(&mut self.oldest_seq, saved.2);
+        snap.has_more_history = std::mem::replace(&mut self.has_more_history, saved.3);
         snap.clarification = std::mem::replace(&mut self.clarification, saved.4);
         snap.clarify_answers = std::mem::replace(&mut self.clarify_answers, saved.5);
         snap.clarify_tab = std::mem::replace(&mut self.clarify_tab, saved.6);
         self.message_total = saved.1;
-        self.oldest_seq = saved.2;
-        self.has_more_history = saved.3;
         // `snap.msg_list_state` **故意保留**：它现在唯一的用途是给
         // `restore_view_state` 提供「阅读位置锚点」（取其中 `logical_scroll_top()
         // .item_ix` 对应消息的 seq）。元素计数**不再**信任它 —— 离线期间 push 会
