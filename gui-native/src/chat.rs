@@ -99,7 +99,7 @@ impl ClientApp {
         if let Some(u) = self.data().ctx_live {
             return Some(u);
         }
-        for m in self.messages.iter().rev() {
+        for m in self.data().messages.iter().rev() {
             let Some(u) = m.usage else { continue };
             if !m.compression {
                 return Some(u);
@@ -112,7 +112,8 @@ impl ClientApp {
                 .or_else(|| {
                     // 后端没给基线（旧接口）时退回「窗口内第一条 assistant 的
                     // prompt_tokens」——仅当窗口包含会话开头才近似成立
-                    self.messages
+                    self.data()
+                        .messages
                         .iter()
                         .find(|x| x.role == "assistant" && x.usage.is_some())
                         .and_then(|x| x.usage)
@@ -781,8 +782,8 @@ impl ClientApp {
     ///   期间用户本来就点不到主区。
     pub(crate) fn older_entry_visible(&self) -> bool {
         older_entry_visible_for(
-            self.has_more_history,
-            self.messages.is_empty(),
+            self.data().has_more_history,
+            self.data().messages.is_empty(),
             self.dialog.is_some(),
             self.msg_list_state.logical_scroll_top(),
         )
@@ -844,7 +845,7 @@ impl ClientApp {
                 }),
             )
             .child({
-                let items = self.messages.clone();
+                let items = self.data().messages.clone();
                 let expand = self.expand.clone();
                 let app = self.app_ref.clone();
                 // 回退需要会话 id（消息操作按钮用）
@@ -853,7 +854,7 @@ impl ClientApp {
                 // 判定本身在 `msg::stream_pending` 一处（气泡内与输入卡片控件行
                 // 共用），这里只负责把「是不是末尾」喂进去。
                 let streaming = self.busy();
-                let tail_ix = self.messages.len().saturating_sub(1);
+                let tail_ix = self.data().messages.len().saturating_sub(1);
                 // 时间戳落点预计算：本轮最后一条**有正文**的 assistant；整轮没有正文
                 // （纯工具调用就结束）则兜底到最后一条 assistant。语义判据见
                 // `msg::ts_anchor_flags` —— 不再用「下一条是不是 assistant」这句几何
@@ -940,7 +941,7 @@ impl ClientApp {
                                     .size(px(11.))
                                     .text_color(rgb(colors::TEXT_SECONDARY())),
                             )
-                            .child(if self.loading_older {
+                            .child(if self.data().loading_older {
                                 "正在加载更早的消息…".to_string()
                             } else {
                                 "加载更早的消息".to_string()
@@ -1045,7 +1046,8 @@ impl ClientApp {
         // **两态都归这里**（首 token 前 `Below`、思考已开始 `Bubble`）：思考内容一出现
         // 就把它挪到气泡内，会让提示从控件行「跳」到消息流末尾（左对齐 = 用户看到的
         // 「左下角」）。落点恒定的唯一办法是只留一处 —— 判据仍由 `stream_pending` 单点给。
-        self.messages
+        self.data()
+            .messages
             .last()
             .map(|m| {
                 matches!(
@@ -1063,6 +1065,7 @@ impl ClientApp {
         }
         // 有思考内容就把字数带上（原来这条信息在气泡里，现在并到控件行）
         let label = self
+            .data()
             .messages
             .last()
             .map(thinking_chars)
@@ -1549,6 +1552,7 @@ impl ClientApp {
         // 不可见——用户实测「上下文占比从 58% 掉到 2%，一个压缩点都没找到」
         // （native 是被 60 条窗口截掉，Web 是被 50 条分页挡在第 3 页）。
         let marker_positions: Vec<usize> = self
+            .data()
             .messages
             .iter()
             .enumerate()

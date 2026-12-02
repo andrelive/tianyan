@@ -377,13 +377,8 @@ struct ClientApp {
     /// [`Self::data`] 在槽位缺失时的只读兜底 —— 渲染路径不能因为一个缺失的槽位
     /// 整体空白，也不该在渲染里 unwrap。
     pub(crate) empty_data: SessionData,
-    /// 上滚游标（`GET /sessions/{id}/messages` 的 `next_before_seq`）：
-    /// 指向当前窗口**最早一条**的 seq；`None` = 已到链首，没有更早的了。
-    pub(crate) oldest_seq: Option<i64>,
-    /// 服务端 `has_more`：还有更早的历史可加载（顶部入口据此显示）
-    pub(crate) has_more_history: bool,
-    /// 正在拉上一页（防连点重复请求）
-    pub(crate) loading_older: bool,
+    // 消息（列表 / 条数 / 上滚游标 / has_more / 加载中 / 标题 / 加载世代）已迁入
+    // `SessionData`：它们是**服务端事实**，按会话分区后切会话不再搬
     /// 首次启动引导：`GET /config/status` 报 `configured=false` 时置真，
     /// render 走全屏引导页（`pages/setup.rs`）而不是主界面。
     pub(crate) needs_setup: bool,
@@ -399,9 +394,6 @@ struct ClientApp {
     /// 重命名输入框：打开对话框时**新建**一个实体（`InputState` 没有公开的
     /// `set_value`，复用旧实体无法回填原标题，只能每次新建）
     pub(crate) dialog_input: Option<Entity<InputState>>,
-    /// 消息用 Rc 包一层：闭包驱动的虚拟列表需要把数据带进 'static 闭包，
-    /// Rc::clone 是 O(1)，比每帧 clone Vec<MsgRow> 便宜得多
-    pub(crate) messages: Rc<Vec<MsgRow>>,
     /// gpui 原生变高虚拟列表的状态（只有可见项会被 render）
     pub(crate) msg_list_state: GpuiListState,
     /// 逐帧探针的上一帧快照：`(item_ix, offset, 条数, 视口高, 上滚标志)`。
@@ -428,12 +420,9 @@ struct ClientApp {
     /// 用途：滚轮事件不再无条件重渲染整列，只有「按钮该出现/该消失」翻转时才
     /// `cx.notify()`——每次滚轮都重渲染（含 overdraw 内的项）会让滚动发涩。
     pub(crate) older_btn_shown: std::cell::Cell<bool>,
-    /// 会话消息总数（messages 可能只保留最近 N 条用于渲染）
-    pub(crate) message_total: usize,
     pub(crate) status: String,
     pub(crate) port: u16,
     pub(crate) session_count: usize,
-    pub(crate) current_title: String,
     /// 当前选中会话 id —— 事件路由键：只渲染本会话的 `chat_stream` 增量
     pub(crate) current_session: Option<String>,
     /// 输入框（自研 `ComposerState`：行内文件 chip + 键盘 / IME / 选区 / 撤销都在里面）
@@ -456,13 +445,6 @@ struct ClientApp {
     /// 现在按钮 = `streaming || turn_running`（vite `isStreaming || turnRunning`
     /// 同口径）：任一说「在跑」就是跑，谁也不能把另一个覆盖掉。
     pub(crate) turn_running: bool,
-    /// 消息窗口的**世代号**：每次「快照 replace」与「整页加载落地」都动它。
-    ///
-    /// 用途：`load_messages` / `load_older_messages` 都是异步的。若请求在飞的时候
-    /// 快照帧（或另一路整页加载）先把更权威的内容 replace 进来，旧页随后落地就会
-    /// 把新内容冲掉 —— 表现为「进会话先看到内容、一闪又空了」。
-    /// 落地前比对世代号，变了就丢弃这一页（宁可不显示，也不要显示过期的）。
-    pub(crate) messages_epoch: u64,
     /// 待回填到输入框的文本（异步结果 → 编辑器）。
     ///
     /// 为什么需要这样一个槽位：`set_value` 需要 `&mut Window`，而回退等异步回调里
@@ -677,6 +659,23 @@ pub(crate) const MAX_PARKED_SESSIONS: usize = 12;
 /// 变成判断题。
 #[derive(Default)]
 pub(crate) struct SessionData {
+    /// 消息列表（`Rc` 共享：park/restore 时代价是拷指针）
+    pub(crate) messages: Rc<Vec<MsgRow>>,
+    /// 已加载条数（与 `messages.len()` 同步；标题与「加载更早」判据都用它）
+    pub(crate) message_total: usize,
+    /// 上滚游标：窗口最早一条的 `seq`（`None` = 到链首）
+    pub(crate) oldest_seq: Option<i64>,
+    /// 是否还有更早历史（服务端 `has_more`）
+    pub(crate) has_more_history: bool,
+    /// 「加载更早」请求在飞（防重入）
+    pub(crate) loading_older: bool,
+    /// 消息区标题（`会话消息（N 条 · 还有更早）`）
+    pub(crate) current_title: String,
+    /// 消息加载世代号：整页替换 +1，用于作废在飞的旧页请求。
+    ///
+    /// 按会话记（分区前是全局的）：切 A→B→A 之后 A 的世代没变，在飞的旧页仍能
+    /// 正确判定「期间没有别的替换」，不会白丢一页。
+    pub(crate) messages_epoch: u64,
     /// 最近一轮请求的**实时**用量（流式 `usage` 上报写入）
     pub(crate) ctx_live: Option<MsgUsage>,
     /// 流式上报的上下文窗口：模型没声明 `context_length` 时的兜底分母
@@ -783,9 +782,7 @@ pub(crate) struct SessionData {
 pub(crate) struct SessionSnapshot {
     /// park 那一刻的事件流代际（`ClientApp::stream_epoch`）
     pub(crate) epoch: u64,
-    // ── 会话语义：消息主屏（期 1 的核心收益）──
-    /// 消息列表
-    pub(crate) messages: Rc<Vec<MsgRow>>,
+    // ── 会话语义：消息主屏的**视图**部分（数据在 `SessionData`）──
     /// 虚拟列表状态：滚动位置 + 每项测量缓存（见上面的 `mem::replace` 说明）
     pub(crate) msg_list_state: Option<GpuiListState>,
     /// 「用户已经滚离底部」这个**意图**，随会话一起存。
@@ -796,10 +793,6 @@ pub(crate) struct SessionSnapshot {
     /// 意图是用户行为的结果（`scroll` handler 里按 `visible_range` 判定），
     /// 存下来才是真的。见 `restore_view_state`。
     pub(crate) msg_scrolled_up: bool,
-    pub(crate) message_total: usize,
-    pub(crate) oldest_seq: Option<i64>,
-    pub(crate) has_more_history: bool,
-    pub(crate) loading_older: bool,
     /// 消息内折叠块状态（思考 / 工具参数 / 工具结果）
     pub(crate) expand: Option<ExpandRef>,
     // ── 输入区 ──
@@ -808,8 +801,6 @@ pub(crate) struct SessionSnapshot {
     // 上下文环 / 统计行 / 请求性能 / 产出物 / 待办目标 / 任务面板 / 会话模型 /
     // 思考强度 / 待审批 / 追问 / 文件页 均已迁入 `SessionData`（按会话分区，
     // 见 `session_state`）
-    // ── 头部 ──
-    pub(crate) current_title: String,
     // 注：`new_session_workspace`（新建会话待绑定的目录）**刻意不进快照**。
     //
     // 它是「下一次新建会话」的设置，与任何会话的视图状态无关。此前误放进快照，
@@ -880,7 +871,7 @@ impl Render for ClientApp {
             let key = (
                 top.item_ix,
                 off.round() as i32,
-                self.messages.len(),
+                self.data().messages.len(),
                 self.msg_list_state.item_count(),
                 f32::from(self.last_viewport_h).round() as i32,
                 self.msg_scrolled_up.get(),

@@ -58,14 +58,14 @@ pub(crate) fn projection_usable(
 ///
 /// 返回 `false` = 快照里没有这条锚点（快照比锚点更旧）：什么都不做，切回时按条数
 /// 判据重拉一页。
-pub(crate) fn truncate_snapshot_at(snap: &mut SessionSnapshot, anchor_id: &str) -> bool {
-    let Some(ix) = snap.messages.iter().position(|m| m.id == anchor_id) else {
+pub(crate) fn truncate_data_at(data: &mut SessionData, anchor_id: &str) -> bool {
+    let Some(ix) = data.messages.iter().position(|m| m.id == anchor_id) else {
         return false;
     };
-    Rc::make_mut(&mut snap.messages).truncate(ix);
-    let n = snap.messages.len();
-    snap.message_total = n;
-    snap.current_title = if snap.has_more_history {
+    Rc::make_mut(&mut data.messages).truncate(ix);
+    let n = data.messages.len();
+    data.message_total = n;
+    data.current_title = if data.has_more_history {
         format!("会话消息（已加载 {n} 条 · 还有更早）")
     } else {
         format!("会话消息（{n} 条）")
@@ -318,8 +318,8 @@ impl ClientApp {
             return;
         };
         // 完全空的会话不值得占 LRU 槽位（空白会话之间来回切时别把有用的挤掉）
-        let empty = self.messages.is_empty()
-            && self.message_total == 0
+        let empty = self.data().messages.is_empty()
+            && self.data_mut().message_total == 0
             && self.data().todos.is_empty()
             && self.data().goals.is_empty()
             && self.data().pending_approvals.is_empty()
@@ -341,7 +341,6 @@ impl ClientApp {
             // 记下 park 时的事件流代际：切回时据此判断这份投影还能不能当权威内容
             // （见 `projection_usable`；跨代说明断线重连过，缺口不可恢复）。
             epoch: self.stream_epoch,
-            messages: std::mem::replace(&mut self.messages, Rc::new(Vec::new())),
             // `ListState` 内部是 `Rc<RefCell<..>>`：clone 会共享滚动位置，必须换走
             msg_list_state: Some(std::mem::replace(
                 &mut self.msg_list_state,
@@ -357,12 +356,7 @@ impl ClientApp {
                 &mut self.expand,
                 Rc::new(std::cell::RefCell::new(crate::msg::ExpandState::default())),
             )),
-            message_total: std::mem::take(&mut self.message_total),
-            oldest_seq: self.oldest_seq.take(),
-            has_more_history: std::mem::take(&mut self.has_more_history),
-            loading_older: std::mem::take(&mut self.loading_older),
             composer_images: std::mem::take(&mut self.composer_images),
-            current_title: std::mem::take(&mut self.current_title),
         };
         // LRU：同键先丢弃旧快照，最近使用的排到末尾
         self.parked
@@ -377,22 +371,15 @@ impl ClientApp {
 
     /// 把视图状态清回默认（首次进入某会话 / park 完一个空会话）。
     pub(crate) fn reset_view_state(&mut self) {
-        self.messages = Rc::new(Vec::new());
         self.msg_list_state =
             crate::app::new_msg_list_state(0, self.msg_scrolled_up.clone(), self.last_viewport_h);
         self.expand = Rc::new(std::cell::RefCell::new(crate::msg::ExpandState::default()));
-        self.message_total = 0;
-        self.oldest_seq = None;
-        self.has_more_history = false;
-        self.loading_older = false;
         self.composer_images.clear();
-        self.data_mut().session_model = None;
-        // 会话模型 / 思考强度 / 产出物 / 待办 / 任务面板 / 待审批 / 追问 / 文件页
+        // 消息 / 会话模型 / 思考强度 / 产出物 / 待办 / 任务面板 / 待审批 / 追问 / 文件页
         // 全都是**会话事实**，按 id 存在 `session_state` 里；「首次进入某会话」时
         // 那个槽本就不存在，读出即空 —— 所以这里一个都不清。
         // 只清视图态：追问的编辑框实体（随后由 `ensure_clarify_inputs` 按问题数重建）。
         self.clarify_inputs.clear();
-        self.current_title = "选择左侧会话查看消息".to_string();
         self.streaming = false;
         self.turn_running = false;
     }
@@ -415,7 +402,7 @@ impl ClientApp {
             snap.epoch,
             self.stream_epoch,
             self.events_connected,
-            snap.messages.len(),
+            self.data().messages.len(),
         ) {
             RestoreOutcome::Fresh
         } else {
@@ -450,7 +437,7 @@ impl ClientApp {
         // 好得多：它至少落在同一会话的相近位置。
         let anchor_ix = anchor.map(|off| off.item_ix);
         let anchor_seq = anchor
-            .and_then(|off| snap.messages.get(off.item_ix))
+            .and_then(|off| self.data().messages.get(off.item_ix))
             .map(|m| m.seq)
             .filter(|s| *s > 0);
         let anchor_offset = anchor.map_or(px(0.), |off| off.offset_in_item);
@@ -470,17 +457,17 @@ impl ClientApp {
         println!(
             "[消息] 切回定位: seq={anchor_seq:?} offset={:?} 条数={}",
             anchor_offset,
-            self.messages.len()
+            self.data().messages.len()
         );
-        self.messages = snap.messages;
+        // 消息数据不在这里搬：它一直留在 `session_state` 那个槽里（切走时没被搬走）
         // 意图先落定：恢复锚点**不改变**「用户滚离过底部」这个事实，所以取快照里
         // 存的值，而不是下面那句按 `item_ix` 反推。
         let scrolled_up_at_park = snap.msg_scrolled_up;
         // 锚点定位：`seq` 优先（窗口整体换过也能找回那条消息），退而用窗口索引
         // （`seq == 0` 的流式占位消息走这一条，见 `anchor_ix` 的注释）。
         let restored_ix = anchor_seq
-            .and_then(|seq| self.messages.iter().position(|m| m.seq == seq))
-            .or_else(|| anchor_ix.filter(|ix| *ix < self.messages.len()));
+            .and_then(|seq| self.data().messages.iter().position(|m| m.seq == seq))
+            .or_else(|| anchor_ix.filter(|ix| *ix < self.data().messages.len()));
         // 「要不要精确恢复位置」：用户离开时**不在真底部**，或**视口顶部落在某条消息
         // 内部**（`anchor_offset > 0`，长回复的典型形态）。
         //
@@ -516,7 +503,7 @@ impl ClientApp {
         // 新建实例没有 `last_layout_bounds`，必然落进 overdraw 分支；复用快照实例则
         // 天然带着上一次布局的视口高与各项测量缓存 —— 首帧画出来就是对的，不需要
         // 「先不跟随、两帧后再钉一次」那种补丁（那会在屏幕上闪一下）。
-        let n = self.messages.len();
+        let n = self.data().messages.len();
         self.msg_list_state = match snap.msg_list_state {
             Some(ls) => {
                 // 只对齐条数：等价于「末尾追加 / 末尾截断」，**不碰**已有项的测量缓存。
@@ -605,17 +592,12 @@ impl ClientApp {
         self.expand = snap.expand.unwrap_or_else(|| {
             Rc::new(std::cell::RefCell::new(crate::msg::ExpandState::default()))
         });
-        self.message_total = snap.message_total;
-        self.oldest_seq = snap.oldest_seq;
-        self.has_more_history = snap.has_more_history;
-        self.loading_older = snap.loading_older;
         self.composer_images = snap.composer_images;
         // 恢复是「换了一份权威值」，不接上一个会话的动画中间帧
         self.data_mut().usage_shown = None;
         // 编辑框实体不进快照（Entity 不是可序列化/可复制的状态）：清空后由调用方
         // 的 `ensure_clarify_inputs(cx)` 按当前问题数重建（它需要 cx，而本函数只有 &mut self）
         self.clarify_inputs.clear();
-        self.current_title = snap.current_title;
         // `streaming` 不随快照走：它由全局 `running_sessions` 决定，调用方设置
         outcome
     }
@@ -736,8 +718,8 @@ impl ClientApp {
         let restored = self.restore_view_state();
         // `Miss` = 没有快照（首次点新建）→ 用默认标题；`Fresh` / `Stale` 都有标题
         // （`Stale` 只是消息要重拉，标题仍是这个会话的）
-        if matches!(restored, RestoreOutcome::Miss) || self.current_title.trim().is_empty() {
-            self.current_title = "新会话（发送首条消息后创建）".to_string();
+        if matches!(restored, RestoreOutcome::Miss) || self.data().current_title.trim().is_empty() {
+            self.data_mut().current_title = "新会话（发送首条消息后创建）".to_string();
         }
         self.streaming = false;
         self.turn_running = false;
@@ -823,11 +805,11 @@ impl ClientApp {
         // （vite `useSessionHistory` 的 `needForce` 同口径）。
         // 投影分支必为空？不 —— `Fresh` 要求消息非空，所以这里的 `history_empty`
         // 只会出现在「要拉消息」的分支上。
-        let history_empty = self.messages.is_empty();
+        let history_empty = self.data().messages.is_empty();
         if use_projection {
             println!(
                 "[消息] 切回会话使用本地投影（{} 条，零请求）",
-                self.messages.len()
+                self.data().messages.len()
             );
         } else if matches!(restored, RestoreOutcome::Stale) {
             // 跨代（断线重连过 / 断开态）：本地投影不可信，直接拉权威页。
@@ -837,6 +819,7 @@ impl ClientApp {
             // （`offset_in_item`），只给 seq 会落到那条消息的顶部。
             let anchor = self.msg_list_state.logical_scroll_top();
             let anchor_seq = self
+                .data()
                 .messages
                 .get(anchor.item_ix)
                 .map(|m| m.seq)
@@ -989,14 +972,14 @@ impl ClientApp {
                             this.current_session = None;
                             this.streaming = false;
                             this.turn_running = false;
-                            this.messages = Rc::new(Vec::new());
+                            this.data_mut().messages = Rc::new(Vec::new());
                             this.msg_list_state = crate::app::new_msg_list_state(
                                 0,
                                 this.msg_scrolled_up.clone(),
                                 this.last_viewport_h,
                             );
-                            this.message_total = 0;
-                            this.current_title = "选择左侧会话查看消息".to_string();
+                            this.data_mut().message_total = 0;
+                            this.data_mut().current_title = "选择左侧会话查看消息".to_string();
                             // 数据槽在上面已随 `session_state.remove(&id)` 一起清掉，
                             // 这里只清视图态（当前会话指针已置 None）
                         }
@@ -1040,14 +1023,11 @@ impl ClientApp {
             // 实体不在（被 LRU 挤掉）→ 丢弃这段文本：切回时会新建空框。
             // 绝不 fallback 到 `self.input`，那是当前会话的框。
         }
-        let Some(pos) = self
-            .parked
-            .iter()
-            .position(|(k, _)| k.as_deref() == Some(session_id))
-        else {
+        // 数据槽里删（不再翻 parked 快照）：切回时 `data()` 读的就是这一份
+        let Some(d) = self.session_state.get_mut(session_id) else {
             return false;
         };
-        truncate_snapshot_at(&mut self.parked[pos].1, anchor_id)
+        truncate_data_at(d, anchor_id)
     }
 
     /// 请求回退到某条用户消息之前：先弹确认框（删除不可恢复）。
@@ -1475,7 +1455,7 @@ impl ClientApp {
         }
         // 当前就停在这张 tab 上 → 回到「没有会话」的空态（标题跟着回）
         if self.current_session.is_none() {
-            self.current_title = "选择左侧会话查看消息".to_string();
+            self.data_mut().current_title = "选择左侧会话查看消息".to_string();
         }
         cx.notify();
     }
@@ -1560,11 +1540,11 @@ mod projection_tests {
         assert_ne!(RestoreOutcome::Stale, RestoreOutcome::Fresh);
     }
 
-    // ── 回退在「已切走」时的快照修正（用户实测：切回仍看得见已删消息）──
+    // ── 回退在「已切走」时的数据修正（用户实测：切回仍看得见已删消息）──
 
-    use crate::sessions::truncate_snapshot_at;
+    use crate::sessions::truncate_data_at;
     use crate::types::MsgRow;
-    use crate::SessionSnapshot;
+    use crate::SessionData;
     use std::rc::Rc;
 
     fn msg(id: &str) -> MsgRow {
@@ -1582,8 +1562,8 @@ mod projection_tests {
         }
     }
 
-    fn snap_with(ids: &[&str]) -> SessionSnapshot {
-        SessionSnapshot {
+    fn data_with(ids: &[&str]) -> SessionData {
+        SessionData {
             messages: Rc::new(ids.iter().map(|i| msg(i)).collect()),
             message_total: ids.len(),
             has_more_history: false,
@@ -1592,35 +1572,35 @@ mod projection_tests {
         }
     }
 
-    /// 回退锚点后的快照只留锚点之前那些 —— 切回时才不会「已删消息还在」。
+    /// 回退锚点后的数据只留锚点之前那些 —— 切回时才不会「已删消息还在」。
     ///
     /// 判别力：把函数体改成「只返回 true 不截断」，条数断言红；改成截到 `ix + 1`，
     /// 「锚点自己也删掉」那条断言红。
     #[test]
     fn snapshot_truncates_at_anchor_exclusive() {
-        let mut snap = snap_with(&["m1", "m2", "m3"]);
-        assert!(truncate_snapshot_at(&mut snap, "m2"));
-        let ids: Vec<&str> = snap.messages.iter().map(|m| m.id.as_str()).collect();
+        let mut data = data_with(&["m1", "m2", "m3"]);
+        assert!(truncate_data_at(&mut data, "m2"));
+        let ids: Vec<&str> = data.messages.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(ids, vec!["m1"], "锚点及其后全删（含锚点自己）");
-        assert_eq!(snap.message_total, 1, "条数要同步，否则切回的标题说 3 条");
-        assert!(snap.current_title.contains('1'), "{}", snap.current_title);
+        assert_eq!(data.message_total, 1, "条数要同步，否则切回的标题说 3 条");
+        assert!(data.current_title.contains('1'), "{}", data.current_title);
     }
 
     /// 锚点是第一条 → 截成空表（回退到会话开头）。
     #[test]
     fn snapshot_truncates_to_empty_when_anchor_is_first() {
-        let mut snap = snap_with(&["m1", "m2"]);
-        assert!(truncate_snapshot_at(&mut snap, "m1"));
-        assert!(snap.messages.is_empty());
-        assert_eq!(snap.message_total, 0);
+        let mut data = data_with(&["m1", "m2"]);
+        assert!(truncate_data_at(&mut data, "m1"));
+        assert!(data.messages.is_empty());
+        assert_eq!(data.message_total, 0);
     }
 
-    /// 锚点不在快照里（快照比锚点更旧 / 已被清）→ 不动、返回 false，切回时重拉。
+    /// 锚点不在数据里（数据比锚点更旧 / 已被清）→ 不动、返回 false，切回时重拉。
     #[test]
     fn snapshot_untouched_when_anchor_missing() {
-        let mut snap = snap_with(&["m1", "m2"]);
-        assert!(!truncate_snapshot_at(&mut snap, "nope"));
-        assert_eq!(snap.messages.len(), 2, "找不到锚点不能顺手清空");
-        assert_eq!(snap.message_total, 2);
+        let mut data = data_with(&["m1", "m2"]);
+        assert!(!truncate_data_at(&mut data, "nope"));
+        assert_eq!(data.messages.len(), 2, "找不到锚点不能顺手清空");
+        assert_eq!(data.message_total, 2);
     }
 }

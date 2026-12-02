@@ -247,31 +247,38 @@ impl ClientApp {
             stream_epoch: 0,
             draft_restore_path: String::new(),
             parked: Vec::new(),
-            session_state: std::collections::HashMap::new(),
+            // 启动时先给「新会话」槽（key = 空串）填上首屏消息 —— 分区后
+            // 「当前会话的数据」也只从 `session_state` 读，不再有单字段副本
+            session_state: {
+                let mut map = std::collections::HashMap::new();
+                map.insert(
+                    String::new(),
+                    SessionData {
+                        messages,
+                        message_total: total,
+                        current_title: "选择左侧会话查看消息".to_string(),
+                        ..Default::default()
+                    },
+                );
+                map
+            },
             empty_data: SessionData::default(),
-            oldest_seq: None,
-            has_more_history: false,
-            loading_older: false,
             needs_setup: false,
             setup_dismissed: false,
             notices: Vec::new(),
             open_tabs: Vec::new(),
             new_session_workspace: None,
             dialog_input: None,
-            messages,
             msg_scrolled_up: scrolled_up.clone(),
             msg_list_state: new_msg_list_state(0, scrolled_up.clone(), px(0.)),
             older_btn_shown: std::cell::Cell::new(false),
-            message_total: total,
             status: "正在连接后端…".to_string(),
             port,
             session_count: 0,
-            current_title: "选择左侧会话查看消息".to_string(),
             current_session: None,
             input,
             streaming: false,
             turn_running: false,
-            messages_epoch: 0,
             pending_composer_text: None,
             view: View::Chat,
             models: Vec::new(),
@@ -833,8 +840,8 @@ impl ClientApp {
                     }
                 }
             }
-            let protect_inflight =
-                (self.busy() || self.running_sessions.contains(&sid)) && !self.messages.is_empty();
+            let protect_inflight = (self.busy() || self.running_sessions.contains(&sid))
+                && !self.data().messages.is_empty();
             if !protect_inflight {
                 // **保留阅读位置**：快照会把窗口整表替换，但用户可能正滚在历史里。
                 //
@@ -847,14 +854,15 @@ impl ClientApp {
                 // 滚过就必须原处不动 —— 与 dyad 那条 follow-intent 同口径。
                 let keep = if !self.follows_tail() {
                     let a = self.msg_list_state.logical_scroll_top();
-                    self.messages
+                    self.data()
+                        .messages
                         .get(a.item_ix)
                         .map(|m| (m.seq, a.offset_in_item))
                         .filter(|(s, _)| *s > 0)
                 } else {
                     None
                 };
-                self.messages = Rc::new(rows);
+                self.data_mut().messages = Rc::new(rows);
                 // ⚠️ 这里**不能重建** `ListState`。
                 //
                 // 早先的写法是「new_msg_list_state(...) 再按 seq scroll_to 找回位置」。
@@ -866,7 +874,7 @@ impl ClientApp {
                 // 改为只对齐条数：`splice` 在末尾追加/截断，已有项的测量缓存与当前
                 // `logical_scroll_top` 都保留（`splice` 会自动把 item_ix 跟着挪），
                 // 位置完全不动 —— 快照帧于是变成一次「无感刷新」。
-                let n = self.messages.len();
+                let n = self.data().messages.len();
                 let old_items = self.msg_list_state.item_count();
                 // 只有条数真的变了才动列表状态：快照帧绝大多数时候条数不变，
                 // 那时什么都不该做（每帧全量测量 151 项会把滚动拖卡）。
@@ -886,7 +894,7 @@ impl ClientApp {
                 // 位置：只有「用户本来滚在历史里」且锚点还能找到、并且确实与当前值
                 // 不同时才动它。在底部（`keep` 为 None）就交给跟随，一句都不必写。
                 if let Some((seq, off)) = keep {
-                    if let Some(ix) = self.messages.iter().position(|m| m.seq == seq) {
+                    if let Some(ix) = self.data().messages.iter().position(|m| m.seq == seq) {
                         let cur = self.msg_list_state.logical_scroll_top();
                         let same =
                             cur.item_ix == ix && f32::from(cur.offset_in_item) == f32::from(off);
@@ -898,9 +906,9 @@ impl ClientApp {
                         }
                     }
                 }
-                self.message_total = self.messages.len();
+                self.data_mut().message_total = self.data().messages.len();
                 // 世代号 +1：让**在飞的** `load_messages` 结果作废（见 `messages_epoch`）
-                self.messages_epoch = self.messages_epoch.wrapping_add(1);
+                self.data_mut().messages_epoch = self.data().messages_epoch.wrapping_add(1);
             }
             // 分页元信息**只跟着「窗口真被替换」走**（判据见 `paging_after_snapshot`）。
             //
@@ -910,11 +918,11 @@ impl ClientApp {
             // 到底之后「加载更早」按钮反复闪。
             let (oldest, more) = paging_after_snapshot(
                 !protect_inflight,
-                (self.oldest_seq, self.has_more_history),
+                (self.data().oldest_seq, self.data().has_more_history),
                 (next_before, has_more),
             );
-            self.oldest_seq = oldest;
-            self.has_more_history = more;
+            self.data_mut().oldest_seq = oldest;
+            self.data_mut().has_more_history = more;
             // 服务端权威进 `turn_running`；本地 `streaming` 只在**内容被替换**时
             // 跟着落（替换说明服务端认为这轮已结束、且拿到了权威内容）。
             self.turn_running = running;
@@ -941,10 +949,15 @@ impl ClientApp {
             .position(|(k, _)| k.as_deref() == Some(sid.as_str()))
         {
             let (key, mut snap) = self.parked.remove(pos);
-            snap.messages = Rc::new(rows);
-            snap.message_total = snap.messages.len();
-            snap.oldest_seq = next_before;
-            snap.has_more_history = has_more;
+            // 数据（消息 / 条数 / 游标 / has_more）写它**自己的槽**；快照只留视图侧
+            {
+                let n = rows.len();
+                let d = self.data_mut_of(&sid);
+                d.messages = Rc::new(rows);
+                d.message_total = n;
+                d.oldest_seq = next_before;
+                d.has_more_history = has_more;
+            }
             // 内容刚被服务端权威窗口整表替换 → 这份快照对**当前这一代**事件流是完整的，
             // 记上代际让切回直接命中投影（否则断线重连后每个后台会话都被判 `Stale`
             // 白拉一次，而这批快照正是重连时 `on_event_stream_connected` 强制重放产生的）。
@@ -1063,7 +1076,7 @@ impl ClientApp {
     /// 用 `splice` 而不是 `reset`：前者**保持滚动位置**（`54b04c6` 那条「流式上滚
     /// 被拖回」的教训 —— `reset()` 会清掉滚动锚点），后者只在整表替换时用。
     fn sync_list_count(&mut self) {
-        let want = self.messages.len();
+        let want = self.data().messages.len();
         let have = self.msg_list_state.item_count();
         if want > have {
             // 末尾新增：把「尾后」的空区间替换成新增的项
@@ -1167,7 +1180,7 @@ impl ClientApp {
     /// 之前。块的增删改变这一项的高度，重测必须精确到它：整列 `remeasure` 会把
     /// 已经滚过去的项全部丢掉测量缓存，长会话里能看见滚动位置跳动。
     fn turn_end_ix(&self, anchor: &str) -> Option<usize> {
-        let items = &self.messages;
+        let items = &self.data().messages;
         let start = items.iter().position(|m| m.id == anchor)?;
         let mut last = start;
         for i in (start + 1)..items.len() {
@@ -1179,58 +1192,21 @@ impl ClientApp {
         Some(last)
     }
 
-    /// 把一条事件写回**非当前会话**自己的那份消息快照（per-session store）。
+    /// 把一条事件写到**非当前会话**的数据槽上。
     ///
-    /// 做法：把该会话的会话态（消息 / 分页游标 / 追问态）临时换到 `self.*` 上，跑
-    /// **同一套**事件处理（`apply_stream_event`，靠 `offline` 关掉所有 UI 副作用），
-    /// 再换回去。为什么不另写一套"纯消息变换"：那会变成两份实现，迟早漂移 ——
-    /// 「思考段/工具段的追加顺序」这类细节漂一次就是渲染错乱。
+    /// 分区之后这里不再需要「把该会话状态换到 `self` 上、跑完再换回」——那是数据
+    /// 只有一份时的权宜（历史上还为此踩过「两个会话各拿到对方的游标」的坑）。
+    /// 现在 `apply_stream_event` 自己按 `sid` 写，`offline` 只负责关掉视图副作用。
     ///
-    /// 没有快照的会话（从没打开过）直接忽略：它的消息在切回时由 `load_messages` 拉，
+    /// 没有数据槽的会话（从没打开过）直接忽略：它的消息在切回时由 `load_messages` 拉，
     /// 不需要为了它常驻内存。
     fn apply_event_offline(&mut self, sid: &str, ev: &serde_json::Value, cx: &mut Context<Self>) {
-        let Some(pos) = self
-            .parked
-            .iter()
-            .position(|(k, _)| k.as_deref() == Some(sid))
-        else {
+        if !self.session_state.contains_key(sid) {
             return;
-        };
-        let (key, mut snap) = self.parked.remove(pos);
-        // ⚠️ 这里每一对字段都必须**成对换出再换回**（`replace` 两次 = swap）。
-        //
-        // 曾经 `oldest_seq` / `has_more_history` 只是被**读**进 `saved`、没有换出：
-        // 于是 `self` 上那两份仍然是**当前会话**的值，事件处理完之后
-        // `snap.has_more_history = self.has_more_history` 把「当前会话有没有更早」
-        // 写进了**后台会话**那份快照，而 `self.has_more_history = saved.3` 又把
-        // 「后台会话的值」写回当前会话 —— 两个会话各拿到对方的元信息。
-        //
-        // 用户实测（1.3.0）：当前会话明明已经到第一条，「加载更早」按钮却出现在顶部；
-        // 点下去用的还是**另一个会话**的游标（那个会话恰好在后台跑着、推了增量）。
-        let saved = (
-            std::mem::replace(&mut self.messages, snap.messages),
-            snap.message_total,
-            std::mem::replace(&mut self.oldest_seq, snap.oldest_seq),
-            std::mem::replace(&mut self.has_more_history, snap.has_more_history),
-        );
-        // 注：追问态已经不在这里交换了 —— 它迁进 `SessionData` 后按 `sid` 写，
-        // `apply_stream_event` 里直接落到那个会话的槽。这段「交换再换回」等消息族
-        // 也分区后整段消失。
+        }
         self.offline = true;
         self.apply_stream_event(ev, sid, cx);
         self.offline = false;
-        snap.messages = std::mem::replace(&mut self.messages, saved.0);
-        snap.message_total = self.message_total.max(saved.1);
-        // 换回：snap 拿回自己那份（事件不改分页元信息，等于原值送回），
-        // `self` 同时还原成当前会话的值。
-        snap.oldest_seq = std::mem::replace(&mut self.oldest_seq, saved.2);
-        snap.has_more_history = std::mem::replace(&mut self.has_more_history, saved.3);
-        self.message_total = saved.1;
-        // `snap.msg_list_state` **故意保留**：它现在唯一的用途是给
-        // `restore_view_state` 提供「阅读位置锚点」（取其中 `logical_scroll_top()
-        // .item_ix` 对应消息的 seq）。元素计数**不再**信任它 —— 离线期间 push 会
-        // 让它的 item_count 落后于 messages，而那正是「新内容渲染不出来」的根源。
-        self.parked.insert(pos, (key, snap));
     }
 
     /// 把一条事件应用到「当前正在处理的那个会话」的消息上。
@@ -1250,8 +1226,8 @@ impl ClientApp {
                 // 所以这里只跳过「开新步 + 追加正文」两件事。
                 if !delta.is_empty() {
                     // 工具步收尾后的第一段正文 = 新的一步（新消息），与库里「每步一条」对齐
-                    self.start_new_step_after_tools();
-                    self.append_delta(delta);
+                    self.start_new_step_after_tools(sid);
+                    self.append_delta(sid, delta);
                 }
                 // 上下文占用（`ContextRing` 的数据源）：usage 随 answer 块下发。
                 // 分子取 `prompt_tokens`（本轮上下文）——`total_tokens` 含输出，
@@ -1286,8 +1262,8 @@ impl ClientApp {
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
                 // 上一步已产出内容（正文 / 工具都出结果）→ 这是新一步的思考，新开消息
-                self.start_new_step();
-                self.append_thinking_delta(delta);
+                self.start_new_step(sid);
+                self.append_thinking_delta(sid, delta);
             }
             "tool_call" => {
                 // 结构化工具卡（对齐 vite `appendToolCalls`）：**不再**把工具调用塞成正文
@@ -1300,8 +1276,9 @@ impl ClientApp {
                     .and_then(|v| v.as_str())
                     .unwrap_or("工具")
                     .to_string();
-                self.start_new_step_after_tools();
+                self.start_new_step_after_tools(sid);
                 self.append_tool_call(
+                    sid,
                     tc.get("id")
                         .and_then(|v| v.as_str())
                         .unwrap_or_default()
@@ -1345,6 +1322,7 @@ impl ClientApp {
                         .unwrap_or_default();
                     if !id.is_empty() {
                         self.apply_tool_result(
+                            sid,
                             id,
                             tr.get("duration_ms").and_then(|v| v.as_i64()).unwrap_or(-1),
                             tr.get("success").and_then(|v| v.as_bool()).unwrap_or(true),
@@ -1368,13 +1346,15 @@ impl ClientApp {
                         .unwrap_or(false);
                     match classify_boundary_message(role, is_marker) {
                         BoundaryMessageAction::ReplaceAssistant => {
-                            self.apply_authoritative_message(msg)
+                            self.apply_authoritative_message(sid, msg)
                         }
                         // 早先这里只处理 assistant，其余一律丢弃 —— 于是后端「落库即
                         // 推送」（ADR-028 门控 `System || compression_marker`）推出的
                         // 压缩点和后台任务完成通知，在界面上一律没有。用户实测：
                         // 「上下文占比从 58% 掉到 2%，一个压缩点都没显示」。
-                        BoundaryMessageAction::AppendBoundary => self.append_boundary_message(msg),
+                        BoundaryMessageAction::AppendBoundary => {
+                            self.append_boundary_message(sid, msg)
+                        }
                         BoundaryMessageAction::Ignore => {}
                     }
                 }
@@ -1391,7 +1371,7 @@ impl ClientApp {
                     // 流式错误必须进 toast：否则下一次轮询写状态行就把它盖掉了
                     self.set_error(format!("出错：{msg}"));
                 }
-                self.append_delta(&format!("\n\n> ⚠️ {msg}\n"));
+                self.append_delta(sid, &format!("\n\n> ⚠️ {msg}\n"));
             }
             // ADR-031：用户消息落库确认 —— 把服务端真实 id 补到本地那条乐观行上。
             // 这个 chunk_type 早先没处理（落进 `_ => {}`），于是用户消息的 id 永远
@@ -1403,7 +1383,7 @@ impl ClientApp {
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
                 if !real.is_empty() {
-                    let mut next: Vec<MsgRow> = (*self.messages).clone();
+                    let mut next: Vec<MsgRow> = (*self.data().messages).clone();
                     // 从末尾找第一条还没 id 的 user 行（就是那条乐观渲染的占位）
                     if let Some(m) = next
                         .iter_mut()
@@ -1411,7 +1391,7 @@ impl ClientApp {
                         .find(|m| m.role == "user" && m.id.is_empty())
                     {
                         m.id = real.to_string();
-                        self.messages = Rc::new(next);
+                        self.data_mut().messages = Rc::new(next);
                     }
                     // 会话**此刻才落库**：首轮 `send_text` 里的订阅必然 404（会话不存在），
                     // 这里补一次。订阅成功 → 服务端推快照 → 断线自愈/权威对齐有兜底。
@@ -1506,8 +1486,8 @@ impl ClientApp {
     /// 早期前端把整轮所有步堆在同一条占位里，于是：工具调用只能当正文塞成
     /// `` `🔧 name` `` 文本（没有参数/结果/耗时），而一旦任何地方把这条消息换成
     /// 后端的权威消息，前面几步就一起消失了（用户报的「流式结束后工具调用都不见了」）。
-    fn push_assistant_row(&mut self) -> usize {
-        let mut next: Vec<MsgRow> = (*self.messages).clone();
+    fn push_assistant_row(&mut self, sid: &str) -> usize {
+        let mut next: Vec<MsgRow> = (*self.data_or_empty(sid).messages).clone();
         next.push(MsgRow {
             role: "assistant".to_string(),
             text: "".into(),
@@ -1522,15 +1502,15 @@ impl ClientApp {
         });
         self.trim_loaded_front(&mut next);
         let idx = next.len() - 1;
-        self.messages = Rc::new(next);
+        self.data_mut_of(sid).messages = Rc::new(next);
         // ⚠️ 这里**不能用 `reset()`**：`ListState::reset` 会把
         // `logical_scroll_top` 清成 `None`，而它的「默认值」是**最后一项**
         // （`StateInner::logical_scroll_top` 的 `unwrap_or_else`）—— 等于把
         // 用户的滚动锚点悄悄挪到底部。于是即便随后不调 `scroll_to_end`，
         // 流式新开一步时用户的上滚位置也已经被抹掉了。
         // 改用 `splice` 在末尾**插入一项**：项数变了、现有锚点保持。
-        let n = self.messages.len();
-        self.message_total = self.messages.len();
+        let n = self.data_or_empty(sid).messages.len();
+        self.data_mut_of(sid).message_total = n;
         if !self.offline {
             // 走 `splice_list`（splice + 重测新末行与邻居）：直接 `splice` 会让
             // **原来那条末行**保留旧高度 —— 它此刻已经变成中间行（多出时间戳 /
@@ -1542,11 +1522,17 @@ impl ClientApp {
     }
 
     /// 确保最后一条是 assistant（否则新建）。返回是否新建。
-    fn ensure_assistant_tail(&mut self) -> bool {
-        if self.messages.last().map(|m| m.role.as_str()) == Some("assistant") {
+    fn ensure_assistant_tail(&mut self, sid: &str) -> bool {
+        if self
+            .data_or_empty(sid)
+            .messages
+            .last()
+            .map(|m| m.role.as_str())
+            == Some("assistant")
+        {
             return false;
         }
-        self.push_assistant_row();
+        self.push_assistant_row(sid);
         true
     }
 
@@ -1568,14 +1554,14 @@ impl ClientApp {
     }
 
     /// 步边界：上一条已收尾（或根本不是 assistant）→ 新开一条 assistant 消息。
-    fn start_new_step(&mut self) {
-        let need = match self.messages.last() {
+    fn start_new_step(&mut self, sid: &str) {
+        let need = match self.data_or_empty(sid).messages.last() {
             None => true,
             Some(m) if m.role != "assistant" => true,
             Some(m) => Self::step_closed(m),
         };
         if need {
-            self.push_assistant_row();
+            self.push_assistant_row(sid);
         }
     }
 
@@ -1583,14 +1569,14 @@ impl ClientApp {
     ///
     /// 为什么不复用 [`Self::start_new_step`]：正文是**逐块**流下来的，若按
     /// 「已有正文段就新开」判定，第二块 delta 就会另起一条消息——一句回复被劈成几十条。
-    fn start_new_step_after_tools(&mut self) {
-        let need = match self.messages.last() {
+    fn start_new_step_after_tools(&mut self, sid: &str) {
+        let need = match self.data_or_empty(sid).messages.last() {
             None => true,
             Some(m) if m.role != "assistant" => true,
             Some(m) => !m.tool_calls.is_empty() && m.tool_calls.iter().all(|t| t.result.is_some()),
         };
         if need {
-            self.push_assistant_row();
+            self.push_assistant_row(sid);
         }
     }
 
@@ -1601,16 +1587,17 @@ impl ClientApp {
     /// 混在同一个 Markdown 段里把渲染搞乱。
     pub(crate) fn append_tool_call(
         &mut self,
+        sid: &str,
         id: String,
         name: String,
         arguments: String,
         presentation: String,
     ) {
-        self.ensure_assistant_tail();
-        if self.messages.last().is_none() {
+        self.ensure_assistant_tail(sid);
+        if self.data_or_empty(sid).messages.last().is_none() {
             return;
         }
-        let mut next: Vec<MsgRow> = (*self.messages).clone();
+        let mut next: Vec<MsgRow> = (*self.data_or_empty(sid).messages).clone();
         let idx = next.len() - 1;
         next[idx].segs.push(Seg::Tool {
             id: id.clone(),
@@ -1627,7 +1614,7 @@ impl ClientApp {
             duration_ms: None,
             error: None,
         });
-        self.messages = Rc::new(next);
+        self.data_mut_of(sid).messages = Rc::new(next);
         if !self.offline {
             // ⚠️ **不清 `streaming`**。这里是「某一步的 assistant 权威消息」落地，
             // 不是「本轮结束」的信号：一轮多步（工具调用）里每一步都会推边界，
@@ -1646,13 +1633,14 @@ impl ClientApp {
     /// 一条（下一步的思考先到、结果后到），只认最后一条会丢。
     pub(crate) fn apply_tool_result(
         &mut self,
+        sid: &str,
         tool_call_id: &str,
         duration_ms: i64,
         success: bool,
         error: Option<String>,
         content: Option<String>,
     ) {
-        let mut next: Vec<MsgRow> = (*self.messages).clone();
+        let mut next: Vec<MsgRow> = (*self.data_or_empty(sid).messages).clone();
         let mut hit: Option<usize> = None;
         'outer: for (mi, m) in next.iter_mut().enumerate().rev() {
             for t in m.tool_calls.iter_mut() {
@@ -1668,7 +1656,7 @@ impl ClientApp {
             }
         }
         if let Some(mi) = hit {
-            self.messages = Rc::new(next);
+            self.data_mut_of(sid).messages = Rc::new(next);
             if !self.offline {
                 self.msg_list_state.remeasure_items(mi..mi + 1);
             }
@@ -1706,7 +1694,7 @@ impl ClientApp {
                     site.line(),
                     top.item_ix,
                     f32::from(top.offset_in_item),
-                    self.messages.len(),
+                    self.data().messages.len(),
                 ));
             }
             self.msg_list_state.scroll_to_end();
@@ -1733,21 +1721,21 @@ impl ClientApp {
         self.msg_list_state.is_following_tail()
     }
 
-    pub(crate) fn append_delta(&mut self, delta: &str) {
+    pub(crate) fn append_delta(&mut self, sid: &str, delta: &str) {
         if delta.is_empty() {
             return;
         }
         // 最后一条不是 assistant（刚发的用户消息 / system 通知）→ 新开一条，
         // 而不是把正文丢掉（早期直接 `return`，表现为「模型说话了但界面什么都不显示」）
-        self.ensure_assistant_tail();
-        if self.messages.last().is_none() {
+        self.ensure_assistant_tail(sid);
+        if self.data_or_empty(sid).messages.last().is_none() {
             return;
         }
-        let mut next: Vec<MsgRow> = (*self.messages).clone();
+        let mut next: Vec<MsgRow> = (*self.data_or_empty(sid).messages).clone();
         let idx = next.len() - 1;
         next[idx].text = format!("{}{}", next[idx].text, delta).into();
         push_seg_delta(&mut next[idx].segs, delta, false);
-        self.messages = Rc::new(next);
+        self.data_mut_of(sid).messages = Rc::new(next);
         if !self.offline {
             // 这里**不** `remeasure_items`：可见项每帧布局都会重新测量
             // （`layout_items` 对 `visible_height < available_height` 的项逐帧
@@ -1761,18 +1749,18 @@ impl ClientApp {
     /// 往最后一条 assistant 消息追加**思考**增量（实时渲染可折叠思考块）。
     ///
     /// 思考**不进** `text`：那是正文口径（宽度估算按正文算，思考不该撑宽气泡）。
-    pub(crate) fn append_thinking_delta(&mut self, delta: &str) {
+    pub(crate) fn append_thinking_delta(&mut self, sid: &str, delta: &str) {
         if delta.is_empty() {
             return;
         }
-        self.ensure_assistant_tail();
-        if self.messages.last().is_none() {
+        self.ensure_assistant_tail(sid);
+        if self.data_or_empty(sid).messages.last().is_none() {
             return;
         }
-        let mut next: Vec<MsgRow> = (*self.messages).clone();
+        let mut next: Vec<MsgRow> = (*self.data_or_empty(sid).messages).clone();
         let idx = next.len() - 1;
         push_seg_delta(&mut next[idx].segs, delta, true);
-        self.messages = Rc::new(next);
+        self.data_mut_of(sid).messages = Rc::new(next);
         if !self.offline {
             // 这里**不** `remeasure_items`：可见项每帧布局都会重新测量
             // （`layout_items` 对 `visible_height < available_height` 的项逐帧
@@ -1794,17 +1782,19 @@ impl ClientApp {
     /// **落点是算出来的，不是「最后一条」**：一轮多步里权威消息可能晚于下一步的
     /// `thought` 到达，盲替换会把下一步的思考占位覆盖成上一步的工具卡（见
     /// [`authoritative_target`]）。
-    pub(crate) fn apply_authoritative_message(&mut self, msg: &serde_json::Value) {
+    pub(crate) fn apply_authoritative_message(&mut self, sid: &str, msg: &serde_json::Value) {
         let (segs, tool_calls) = parse_segments(msg);
         let incoming_id = msg
             .get("id")
             .and_then(|v| v.as_str())
             .filter(|s| !s.is_empty());
         let tool_ids: Vec<String> = tool_calls.iter().map(|t| t.id.clone()).collect();
-        let Some(idx) = authoritative_target(&self.messages, incoming_id, &tool_ids) else {
+        let Some(idx) =
+            authoritative_target(&self.data_or_empty(sid).messages, incoming_id, &tool_ids)
+        else {
             return;
         };
-        let mut next: Vec<MsgRow> = (*self.messages).clone();
+        let mut next: Vec<MsgRow> = (*self.data_or_empty(sid).messages).clone();
         let merged = merge_tool_results(tool_calls, &next[idx].tool_calls);
         next[idx].text = segments_body_text(msg).into();
         next[idx].segs = segs;
@@ -1822,7 +1812,7 @@ impl ClientApp {
         if let Some(ts) = parse_msg_ts(msg) {
             next[idx].ts = Some(ts);
         }
-        self.messages = Rc::new(next);
+        self.data_mut_of(sid).messages = Rc::new(next);
         if !self.offline {
             // 这里**不** `remeasure_items`：可见项每帧布局都会重新测量
             // （`layout_items` 对 `visible_height < available_height` 的项逐帧
@@ -1839,18 +1829,18 @@ impl ClientApp {
     /// assistant 占位」，且前提是最后一条确实是 assistant。压缩点在用户刚发消息
     /// 之后到达（此时最后一条是 user），于是被整条丢弃——用户实测「上下文占比从
     /// 58% 掉到 2%，一个压缩点都没显示」。System 通知（后台任务完成）同理。
-    pub(crate) fn append_boundary_message(&mut self, msg: &serde_json::Value) {
+    pub(crate) fn append_boundary_message(&mut self, sid: &str, msg: &serde_json::Value) {
         let id = msg
             .get("id")
             .and_then(|v| v.as_str())
             .unwrap_or_default()
             .to_string();
         // 幂等：推送可能重放（重连快照 + 实时），同 id 不重复追加
-        if !id.is_empty() && self.messages.iter().any(|m| m.id == id) {
+        if !id.is_empty() && self.data_or_empty(sid).messages.iter().any(|m| m.id == id) {
             return;
         }
         let row = parse_msg_row(msg);
-        let mut next: Vec<MsgRow> = (*self.messages).clone();
+        let mut next: Vec<MsgRow> = (*self.data_or_empty(sid).messages).clone();
         // **按 `seq` 插入，不是 push**：压缩点 / System 通知的推送与后续消息的到达
         // 顺序并不保证（切回会话时的事件重放、`落库即推` 与流式的交错）。无条件
         // 追加会让压缩点落到**它之后**的消息下面 —— 用户实测看到的「这一轮没有
@@ -1860,8 +1850,8 @@ impl ClientApp {
         next.insert(pos, row);
         // 与流式追加同一口径：超窗口丢最早的（压缩点的补齐由 `render_window` 负责）
         self.trim_loaded_front(&mut next);
-        self.messages = Rc::new(next);
-        self.message_total = self.messages.len();
+        self.data_mut_of(sid).messages = Rc::new(next);
+        self.data_mut_of(sid).message_total = self.data_or_empty(sid).messages.len();
         if !self.offline {
             // ⚠️ 这里**不能**用 `reset_msg_list_state`：它内部是
             // `reset_with_uniform_height` + `scroll_to_end()` + 把「上滚」标志清零，
@@ -1876,14 +1866,14 @@ impl ClientApp {
             // 已有项的测量缓存不动，`logical_scroll_top.item_ix` 在 `old_range.end <= ix`
             // 时会 +1，正好跟着同一条消息走，阅读位置纹丝不动。
             let old_len = self.msg_list_state.item_count();
-            if self.messages.len() == old_len + 1 && pos <= old_len {
+            if self.data_or_empty(sid).messages.len() == old_len + 1 && pos <= old_len {
                 self.msg_list_state.splice(pos..pos, 1);
             } else {
                 // 窗口被 `trim_loaded_front` 裁剪过（条数没按预期增长）：只能重建。
                 // 这种情况本来就丢项，重建后至少让「跟随者」贴底、上滚者留在原地。
                 reset_msg_list_state(
                     &self.msg_list_state,
-                    self.messages.len(),
+                    self.data_or_empty(sid).messages.len(),
                     &self.msg_scrolled_up,
                 );
             }
@@ -2043,7 +2033,7 @@ impl ClientApp {
         // 补齐。新会话在第一次 `open_session` 之前就走这条，否则这段窗口没有兜底。
         self.subscribe_session(session_id.clone(), false, cx);
 
-        let mut next: Vec<MsgRow> = (*self.messages).clone();
+        let mut next: Vec<MsgRow> = (*self.data().messages).clone();
         next.push(MsgRow {
             role: "user".to_string(),
             text: text.clone().into(),
@@ -2073,14 +2063,14 @@ impl ClientApp {
             seq: 0,
         });
         self.trim_loaded_front(&mut next);
-        self.messages = Rc::new(next);
+        self.data_mut().messages = Rc::new(next);
         reset_msg_list_state(
             &self.msg_list_state,
-            self.messages.len(),
+            self.data().messages.len(),
             &self.msg_scrolled_up,
         );
         self.msg_list_state.scroll_to_end();
-        self.message_total = self.messages.len();
+        self.data_mut().message_total = self.data().messages.len();
         self.streaming = true;
         // 服务端权威那一路也乐观置真：`turn_state(running)` 到达前的这段窗口里，
         // 两路并联才不会因为「只有本地为真」而被别的路径覆盖（见 `busy`）。
@@ -2151,7 +2141,7 @@ impl ClientApp {
                         this.turn_running = false;
                         this.running_sessions.remove(&sid_for_cleanup);
                         this.set_error(format!("发送失败：{e}"));
-                        this.append_delta(&format!("\n\n> ⚠️ 发送失败：{e}\n"));
+                        this.append_delta(&sid_for_cleanup, &format!("\n\n> ⚠️ 发送失败：{e}\n"));
                         cx.notify();
                     });
                 }
@@ -2203,7 +2193,7 @@ impl ClientApp {
             .unwrap_or(false);
         let rows: Vec<MsgRow> = arr.iter().map(parse_msg_row).collect();
         let n = rows.len();
-        self.messages = Rc::new(rows);
+        self.data_mut().messages = Rc::new(rows);
         // 产出物：服务端随本页下发（只在本页含链尾时算，上滚页为空数组）。
         // 空数组不清空，判据在 `apply_artifacts_json` 内部。
         if let Some(items) = body.get("artifacts").and_then(|v| v.as_array()) {
@@ -2213,7 +2203,7 @@ impl ClientApp {
         self.msg_list_state =
             new_msg_list_state(n, self.msg_scrolled_up.clone(), self.last_viewport_h);
         // 整页替换后把滚动锚点找回来（只按服务端下发的 seq 查表）
-        match anchor_seq.and_then(|seq| self.messages.iter().position(|m| m.seq == seq)) {
+        match anchor_seq.and_then(|seq| self.data().messages.iter().position(|m| m.seq == seq)) {
             Some(ix) => {
                 self.msg_list_state.scroll_to(gpui_kit::ListOffset {
                     item_ix: ix,
@@ -2223,15 +2213,15 @@ impl ClientApp {
             // 无锚点（首屏 / 回退后）→ 停在最新一条
             None => self.msg_list_state.scroll_to_end(),
         }
-        self.message_total = n;
-        self.oldest_seq = cursor;
-        self.has_more_history = more;
-        self.loading_older = false;
+        self.data_mut().message_total = n;
+        self.data_mut().oldest_seq = cursor;
+        self.data_mut().has_more_history = more;
+        self.data_mut().loading_older = false;
         // 这一页成为新的基线：之后的整页加载都要以它为基准比对
-        self.messages_epoch = self.messages_epoch.wrapping_add(1);
+        self.data_mut().messages_epoch = self.data().messages_epoch.wrapping_add(1);
         // 标题要如实说明「只是已加载的一段」：分页后 total 是当前窗口条数，
         // 不是会话总条数
-        self.current_title = if more {
+        self.data_mut().current_title = if more {
             format!("会话消息（已加载 {n} 条 · 还有更早）")
         } else {
             format!("会话消息（{n} 条）")
@@ -2262,19 +2252,24 @@ impl ClientApp {
         if self.is_stale_for(session_id) {
             return true;
         }
-        let Some(ix) = self.messages.iter().position(|m| m.id == anchor_message_id) else {
+        let Some(ix) = self
+            .data()
+            .messages
+            .iter()
+            .position(|m| m.id == anchor_message_id)
+        else {
             return false;
         };
-        let old_items = self.messages.len();
-        Rc::make_mut(&mut self.messages).truncate(ix);
-        let n = self.messages.len();
+        let old_items = self.data().messages.len();
+        Rc::make_mut(&mut self.data_mut().messages).truncate(ix);
+        let n = self.data().messages.len();
         // 条数变了必须同步列表状态（item_count 在构造时固定）
         self.msg_list_state.splice(n..old_items, 0);
-        self.message_total = n;
+        self.data_mut().message_total = n;
         // 新基线：让在飞的整页加载作废（否则它会把刚截掉的尾部又贴回来）
-        self.messages_epoch = self.messages_epoch.wrapping_add(1);
+        self.data_mut().messages_epoch = self.data().messages_epoch.wrapping_add(1);
         // 上滚游标与 has_more 不动：回退只删末尾，更早的历史仍然有效
-        self.current_title = if self.has_more_history {
+        self.data_mut().current_title = if self.data().has_more_history {
             format!("会话消息（已加载 {n} 条 · 还有更早）")
         } else {
             format!("会话消息（{n} 条）")
@@ -2322,7 +2317,7 @@ impl ClientApp {
         let port = self.port;
         println!("[消息] 加载会话 {session_id}（base={base}）");
         // 发起时的世代号：落地前必须没变过（期间若快照 replace 过，这一页就是旧的）
-        let epoch_at_request = self.messages_epoch;
+        let epoch_at_request = self.data().messages_epoch;
         cx.spawn(async move |this, cx| {
             let url = format!(
                 "http://{SERVER_HOST}:{port}/api/v1/sessions/{session_id}/messages?base={base}"
@@ -2348,7 +2343,7 @@ impl ClientApp {
                             // 请求期间快照帧已经 replace 过 → 这一页是旧的，丢弃。
                             // 不丢的话会出现「快照先到（新） → 旧页后到（旧）」的覆盖，
                             // 表现是内容闪一下又变少/变旧。
-                            if this.messages_epoch != epoch_at_request {
+                            if this.data().messages_epoch != epoch_at_request {
                                 println!("[消息] 首屏 {n} 条作废（期间快照已对齐）");
                                 return;
                             }
@@ -2374,11 +2369,11 @@ impl ClientApp {
                     println!("[消息] 拉取失败: {e}");
                     cx.update(|app| {
                         let _ = this.update(app, |this, cx| {
-                            this.current_title = format!("加载失败：{e}");
+                            this.data_mut().current_title = format!("加载失败：{e}");
                             // 失败时把分页元信息清掉（vite `reloadSession` 的失败
                             // 回退同口径）：否则「加载更早」会拿着作废的游标反复请求。
-                            this.oldest_seq = None;
-                            this.has_more_history = false;
+                            this.data_mut().oldest_seq = None;
+                            this.data_mut().has_more_history = false;
                             this.set_error(format!("加载会话失败：{e}"));
                             cx.notify();
                         });
@@ -2396,7 +2391,7 @@ impl ClientApp {
     /// 早先的做法是「一次拉 200 条、只渲染 60 条」——更早的历史永远看不到，
     /// 拉回来的 140 条还白费。
     pub(crate) fn load_older_messages(&mut self, cx: &mut Context<Self>) {
-        if self.loading_older || !self.has_more_history {
+        if self.data().loading_older || !self.data().has_more_history {
             return;
         }
         let Some(sid) = self.current_session.clone() else {
@@ -2408,19 +2403,19 @@ impl ClientApp {
         // 游标缺失 / 为 0 = 已经到链首（服务端在 `seq == 0` 时把 `next_before_seq`
         // 过滤成 `null`）。这里必须把「还有更早」一并落定：否则按钮会常亮而点击
         // 无效——用户实测「到了最早一条，按钮还在」。
-        let Some(cursor) = self.oldest_seq.filter(|s| *s > 0) else {
-            if self.has_more_history {
-                self.has_more_history = false;
+        let Some(cursor) = self.data().oldest_seq.filter(|s| *s > 0) else {
+            if self.data().has_more_history {
+                self.data_mut().has_more_history = false;
                 cx.notify();
             }
             return;
         };
-        if self.messages.len() >= MAX_LOADED_MESSAGES {
+        if self.data().messages.len() >= MAX_LOADED_MESSAGES {
             self.set_status(format!("已加载 {MAX_LOADED_MESSAGES} 条，不再往前加载"));
             cx.notify();
             return;
         }
-        self.loading_older = true;
+        self.data_mut().loading_older = true;
         let port = self.port;
         self.set_status("正在加载更早的消息…".to_string());
         cx.spawn(async move |this, cx| {
@@ -2429,7 +2424,7 @@ impl ClientApp {
             );
             let res = fetch_json(url).await;
             let _ = this.update(cx, |this, cx| {
-                this.loading_older = false;
+                this.data_mut().loading_older = false;
                 // 加载期间切走了 → 丢弃这一页（否则会把上一个会话的更早消息前插进来）
                 if this.is_stale_for(&sid) {
                     return;
@@ -2450,6 +2445,7 @@ impl ClientApp {
                 let older: Vec<MsgRow> = arr.iter().map(parse_msg_row).collect();
                 // 按 id 去重（服务端页边界可能重叠）：保留前插的那份
                 let known: std::collections::HashSet<String> = this
+                    .data_or_empty(&sid)
                     .messages
                     .iter()
                     .map(|m| m.id.clone())
@@ -2460,13 +2456,13 @@ impl ClientApp {
                     .filter(|m| m.id.is_empty() || !known.contains(&m.id))
                     .collect();
                 let added = merged.len();
-                merged.extend((*this.messages).iter().cloned());
-                this.oldest_seq = body.get("next_before_seq").and_then(|v| v.as_i64());
-                this.has_more_history = body
+                merged.extend((*this.data().messages).iter().cloned());
+                this.data_mut().oldest_seq = body.get("next_before_seq").and_then(|v| v.as_i64());
+                this.data_mut().has_more_history = body
                     .get("has_more")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-                this.messages = Rc::new(merged);
+                this.data_mut().messages = Rc::new(merged);
                 // 用 `splice` **前插**，而不是重建 `ListState`：
                 // 1. 重建会丢掉**所有已测量高度** → 整列表按估算值重排 → 视口跳
                 //    （用户实测「加载更早之后画面会跳一下」的根因之一）；
@@ -2486,15 +2482,15 @@ impl ClientApp {
                     // 与官方 `MessageScrollerState::prepend` 同一语义。
                     this.msg_list_state.splice(0..0, added);
                 }
-                this.message_total = this.messages.len();
+                this.data_mut().message_total = this.data().messages.len();
                 // 标题跟着走（「还有更早」随 has_more 出现/消失）
-                this.current_title = if this.has_more_history {
+                this.data_mut().current_title = if this.data().has_more_history {
                     format!(
                         "会话消息（已加载 {} 条 · 还有更早）",
-                        this.messages.len()
+                        this.data().messages.len()
                     )
                 } else {
-                    format!("会话消息（{} 条）", this.messages.len())
+                    format!("会话消息（{} 条）", this.data().messages.len())
                 };
                 this.set_status(if added > 0 {
                     format!("已加载 {added} 条更早的消息")
@@ -2636,6 +2632,14 @@ impl ClientApp {
     pub(crate) fn data_of(&self, sid: &str) -> Option<&SessionData> {
         self.session_state.get(sid)
     }
+
+    /// **指定会话**的数据（只读；没有槽位就给空数据）。
+    ///
+    /// 与 [`Self::data_of`] 的区别：消息处理里 90% 是「有就读、没有当空」，
+    /// 让调用方写 `Option` 分支只会把代码淹掉。空数据由 `empty_data` 兜底。
+    pub(crate) fn data_or_empty(&self, sid: &str) -> &SessionData {
+        self.session_state.get(sid).unwrap_or(&self.empty_data)
+    }
     /// 当前会话是否「有轮在跑」—— 按钮 / 输入闸门的**唯一**判据。
     ///
     /// 两路**并联**（vite `isStreaming || turnRunning` 同口径）：
@@ -2718,9 +2722,9 @@ impl ClientApp {
         next.drain(..drop_n);
         if let Some(first) = next.first() {
             if first.seq > 0 {
-                self.oldest_seq = Some(first.seq);
+                self.data_mut().oldest_seq = Some(first.seq);
                 // 前面确实还有（我们刚把它裁掉了），上滚入口保持可见
-                self.has_more_history = true;
+                self.data_mut().has_more_history = true;
             }
         }
     }

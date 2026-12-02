@@ -253,7 +253,7 @@ impl ClientApp {
             .collect();
 
         // 最后一条消息的正文头：「消息内容到底显示出来没有」不必看图即可断言。
-        let last_msg = self.messages.last().map(|m| {
+        let last_msg = self.data().messages.last().map(|m| {
             let text: &str = m.text.as_ref();
             // 观测口径：`text` 只装**正文**（`segments_body_text`），所以「纯思考」或
             // 「纯工具调用」的消息它的 chars 为 0 —— 那是正确语义，不是空白消息。
@@ -318,7 +318,7 @@ impl ClientApp {
         // `below` = 消息区下方「思考中…」、`bubble` = 气泡内「思考中 · N 字」、
         // `none` = 都不显示。用户报的「输入之后界面上没有思考中提示」只有这条能断言
         // —— 截图看不出呼吸动画，也分不清「没渲染」和「渲染了但透明度低」。
-        let (stream_pending_key, stream_thinking_chars) = match self.messages.last() {
+        let (stream_pending_key, stream_thinking_chars) = match self.data().messages.last() {
             Some(m) => (
                 match stream_pending(m, self.streaming) {
                     StreamPending::Bubble => "bubble",
@@ -367,7 +367,7 @@ impl ClientApp {
             },
             "session": {
                 "current": &self.current_session,
-                "title": &self.current_title,
+                "title": &self.data().current_title,
                 "count": self.session_count,
                 // 事件流的连接态与订阅集（断线可观测：`connected=false` 时界面会挂
                 // 断线横幅，且重连后会自动重放订阅、由快照帧与数据库收敛）
@@ -412,12 +412,12 @@ impl ClientApp {
                     .collect::<Vec<_>>(),
             },
             "messages": {
-                "loaded": self.messages.len(),
-                "total": self.message_total,
+                "loaded": self.data().messages.len(),
+                "total": self.data().message_total,
                 // 上滚分页状态（断言「有没有更早的 / 加载后条数是否增加」只看这里）
-                "oldest_seq": self.oldest_seq,
-                "has_more": self.has_more_history,
-                "loading_older": self.loading_older,
+                "oldest_seq": self.data().oldest_seq,
+                "has_more": self.data().has_more_history,
+                "loading_older": self.data().loading_older,
                 // 「↑ 加载更早的消息」此刻是否可见。**判据单点**：直接调渲染用的
                 // 同一个方法（`ClientApp::older_entry_visible`），不在这里重写一遍
                 // 条件——否则自动化断言会与真实界面脱节（测过的不是用户看到的）。
@@ -452,6 +452,7 @@ impl ClientApp {
                 // 拿到结果」只能看这里（截图看不出边界，`text` 又是拍平后的正文）。
                 // `segs` 形如 ["thinking","tool","tool"]。
                 "recent": self
+                    .data()
                     .messages
                     .iter()
                     .rev()
@@ -740,7 +741,7 @@ impl ClientApp {
                 // 只靠读代码判断不了（`start_new_session` 内部会把它重置成 None）。
                 "new_session_workspace": self.new_session_workspace.clone(),
                 "new_session_is_unbound": self.current_session.is_none()
-                    && self.messages.is_empty(),
+                    && self.data().messages.is_empty(),
                 "editable_tabs": FIELDS
                     .iter()
                     .map(|f| f.tab.key())
@@ -1346,6 +1347,7 @@ impl ClientApp {
                     .unwrap_or(self.zoomed_image.is_none());
                 if open {
                     let src = self
+                        .data()
                         .messages
                         .iter()
                         .rev()
