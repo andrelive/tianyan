@@ -521,25 +521,25 @@ impl ClientApp {
                 "status": &self.picker_status,
             },
             "workspace": {
-                "root": &self.ws_root,
-                "path": &self.ws_path,
-                "status": &self.ws_status,
-                "entries": self.ws_entries.iter().map(|e| serde_json::json!({
+                "root": &self.data().ws_root,
+                "path": &self.data().ws_path,
+                "status": &self.data().ws_status,
+                "entries": self.data().ws_entries.iter().map(|e| serde_json::json!({
                     "name": &e.name, "path": &e.path, "dir": e.is_dir, "size": e.size,
                 })).collect::<Vec<_>>(),
-                "file": self.ws_file.as_ref().map(|(p, text)| serde_json::json!({
+                "file": self.data().ws_file.as_ref().map(|(p, text)| serde_json::json!({
                     "path": p,
                     "lines": text.lines().count(),
                     "chars": text.chars().count(),
                 })),
                 "diff": {
-                    "open": self.ws_diff_open,
-                    "status": &self.ws_diff_status,
-                    "files": self.ws_diff_files.iter().map(|f| serde_json::json!({
+                    "open": self.data().ws_diff_open,
+                    "status": &self.data().ws_diff_status,
+                    "files": self.data().ws_diff_files.iter().map(|f| serde_json::json!({
                         "path": &f.path, "status": &f.status,
                         "old_lines": f.old_lines, "new_lines": f.new_lines,
                     })).collect::<Vec<_>>(),
-                    "current": self.ws_diff.as_ref().map(|(p, text)| serde_json::json!({
+                    "current": self.data().ws_diff.as_ref().map(|(p, text)| serde_json::json!({
                         "path": p,
                         "lines": text.lines().count(),
                         "added": text.lines()
@@ -1212,8 +1212,8 @@ impl ClientApp {
                 let open = cmd
                     .get("open")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(!self.ws_diff_open);
-                self.ws_diff_open = open;
+                    .unwrap_or(!self.data().ws_diff_open);
+                self.data_mut().ws_diff_open = open;
                 if open {
                     self.load_workspace_diff_list(cx);
                 }

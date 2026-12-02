@@ -274,24 +274,8 @@ struct ClientApp {
     pub(crate) picker_entries: Vec<(String, String)>,
     /// 目录选择器状态行
     pub(crate) picker_status: String,
-    /// 文件页：工作区根（绝对路径，来自 tree 响应）
-    pub(crate) ws_root: String,
-    /// 文件页：当前目录（相对根；`""` = 根）
-    pub(crate) ws_path: String,
-    /// 文件页：当前目录的条目
-    pub(crate) ws_entries: Vec<WsEntry>,
-    /// 文件页：打开的文件（`(相对路径, 内容)`）
-    pub(crate) ws_file: Option<(String, String)>,
-    /// 文件页状态行（加载中 / 截断提示 / 错误）
-    pub(crate) ws_status: String,
-    /// 文件页：diff 面板是否展开
-    pub(crate) ws_diff_open: bool,
-    /// 文件页：改动文件列表
-    pub(crate) ws_diff_files: Vec<WsDiffFile>,
-    /// 文件页：当前查看的 diff（相对路径 + unified 文本）
-    pub(crate) ws_diff: Option<(String, String)>,
-    /// 文件页：diff 面板状态行
-    pub(crate) ws_diff_status: String,
+    // 文件页（工作区根 / 当前目录 / 条目 / 打开的文件 / diff 面板）已迁入
+    // `SessionData`：它们按会话绑定的工作目录解析，属"会话事实"而非视图瞬态
     /// 反向弱引用：`gpui_list` 的渲染闭包只能拿 `&mut App`，点击折叠块时要
     /// 回写 view 状态 → 与旧 `SessionsDelegate` 同一手法
     pub(crate) app_ref: AppRef,
@@ -739,6 +723,24 @@ pub(crate) struct SessionData {
     pub(crate) clarify_answers: Vec<String>,
     /// 追问卡片停在哪一屏（切回时回到同一屏）
     pub(crate) clarify_tab: usize,
+    /// 文件页：工作区根（绝对路径，来自 tree 响应）
+    pub(crate) ws_root: String,
+    /// 文件页：当前目录（相对根；`""` = 根）
+    pub(crate) ws_path: String,
+    /// 文件页：当前目录的条目
+    pub(crate) ws_entries: Vec<WsEntry>,
+    /// 文件页：打开的文件（`(相对路径, 内容)`）
+    pub(crate) ws_file: Option<(String, String)>,
+    /// 文件页状态行（加载中 / 截断提示 / 错误）
+    pub(crate) ws_status: String,
+    /// 文件页：diff 面板是否展开
+    pub(crate) ws_diff_open: bool,
+    /// 文件页：改动文件列表
+    pub(crate) ws_diff_files: Vec<WsDiffFile>,
+    /// 文件页：当前查看的 diff（相对路径 + unified 文本）
+    pub(crate) ws_diff: Option<(String, String)>,
+    /// 文件页：diff 面板状态行
+    pub(crate) ws_diff_status: String,
 }
 
 /// 一个会话的**视图状态快照**（切走时 park、切回时 restore）。
@@ -804,17 +806,8 @@ pub(crate) struct SessionSnapshot {
     /// 待发送图片（文本草稿在**每会话一个输入框实体**里，见 `ClientApp::inputs`）
     pub(crate) composer_images: Vec<String>,
     // 上下文环 / 统计行 / 请求性能 / 产出物 / 待办目标 / 任务面板 / 会话模型 /
-    // 思考强度 / 待审批 / 追问 均已迁入 `SessionData`（按会话分区，见 `session_state`）
-    // ── 文件页（按会话绑定的工作目录解析）──
-    pub(crate) ws_root: String,
-    pub(crate) ws_path: String,
-    pub(crate) ws_entries: Vec<WsEntry>,
-    pub(crate) ws_file: Option<(String, String)>,
-    pub(crate) ws_status: String,
-    pub(crate) ws_diff_open: bool,
-    pub(crate) ws_diff_files: Vec<WsDiffFile>,
-    pub(crate) ws_diff: Option<(String, String)>,
-    pub(crate) ws_diff_status: String,
+    // 思考强度 / 待审批 / 追问 / 文件页 均已迁入 `SessionData`（按会话分区，
+    // 见 `session_state`）
     // ── 头部 ──
     pub(crate) current_title: String,
     // 注：`new_session_workspace`（新建会话待绑定的目录）**刻意不进快照**。

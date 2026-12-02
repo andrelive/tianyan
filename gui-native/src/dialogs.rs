@@ -1070,7 +1070,7 @@ impl ClientApp {
             }
             PickerTarget::Session => {
                 let Some(sid) = self.current_session.clone() else {
-                    self.ws_status = "没有活动会话，无法绑定目录".to_string();
+                    self.data_mut().ws_status = "没有活动会话，无法绑定目录".to_string();
                     cx.notify();
                     return;
                 };
@@ -1092,21 +1092,21 @@ impl ClientApp {
                                 // 文件页清空重拉（那是同类串台：用户在新会话里看到文件页
                                 // 莫名清空，然后填上另一个会话的目录树）。
                                 if this.current_session.as_deref() != Some(sid.as_str()) {
-                                    this.invalidate_parked_workspace(&sid);
+                                    this.invalidate_session_workspace(&sid);
                                     cx.notify();
                                     return;
                                 }
-                                this.ws_root.clear();
-                                this.ws_entries.clear();
-                                this.ws_file = None;
-                                this.ws_path.clear();
+                                this.data_mut().ws_root.clear();
+                                this.data_mut().ws_entries.clear();
+                                this.data_mut().ws_file = None;
+                                this.data_mut().ws_path.clear();
                                 this.load_workspace_tree(String::new(), cx);
                                 cx.notify();
                             });
                         }
                         Err(e) => {
                             let _ = this.update(cx, |this, cx| {
-                                this.ws_status = format!("绑定目录失败：{e}");
+                                this.data_mut().ws_status = format!("绑定目录失败：{e}");
                                 cx.notify();
                             });
                         }

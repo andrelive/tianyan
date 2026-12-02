@@ -25,24 +25,24 @@ impl ClientApp {
     /// 编辑保存（apply-patch）、diff 面板、目录绑定留阶段 2 —— 那三块各自要一套
     /// 状态机（草稿 / 冲突 / 快照索引），先把"能看"落地。
     pub(crate) fn render_workspace(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let crumb = if self.ws_path.is_empty() {
-            if self.ws_root.is_empty() {
+        let crumb = if self.data().ws_path.is_empty() {
+            if self.data().ws_root.is_empty() {
                 "未选择会话（无可浏览目录）".to_string()
             } else {
-                self.ws_root.clone()
+                self.data().ws_root.clone()
             }
         } else {
             format!(
                 "{}/{}",
-                self.ws_root.trim_end_matches(['\\', '/']),
-                self.ws_path
+                self.data().ws_root.trim_end_matches(['\\', '/']),
+                self.data().ws_path
             )
         };
 
         let mut list = div().flex_1().min_h_0().w_full().flex().flex_col().gap_1();
-        if !self.ws_path.is_empty() {
+        if !self.data().ws_path.is_empty() {
             let parent = {
-                let p = self.ws_path.replace('\\', "/");
+                let p = self.data().ws_path.replace('\\', "/");
                 match p.rfind('/') {
                     Some(pos) => p[..pos].to_string(),
                     None => String::new(),
@@ -74,7 +74,7 @@ impl ClientApp {
                     })),
             );
         }
-        for (ix, entry) in self.ws_entries.iter().enumerate() {
+        for (ix, entry) in self.data().ws_entries.iter().enumerate() {
             let is_dir = entry.is_dir;
             let path = entry.path.clone();
             let name = entry.name.clone();
@@ -137,7 +137,7 @@ impl ClientApp {
             );
         }
 
-        let content = match &self.ws_file {
+        let content = match &self.data().ws_file {
             None => div()
                 .flex_1()
                 .flex()
@@ -233,7 +233,7 @@ impl ClientApp {
                             .flex_shrink_0()
                             .text_size(px(11.))
                             .text_color(rgb(colors::TEXT_TERTIARY()))
-                            .child(self.ws_status.clone()),
+                            .child(self.data().ws_status.clone()),
                     )
                     // 选择工作目录：逐级浏览后绑定到当前会话
                     .child(
@@ -272,13 +272,13 @@ impl ClientApp {
                             .py_1()
                             .rounded_md()
                             .border_1()
-                            .border_color(rgb(if self.ws_diff_open {
+                            .border_color(rgb(if self.data().ws_diff_open {
                                 colors::ACCENT()
                             } else {
                                 colors::BORDER()
                             }))
                             .text_size(px(11.))
-                            .text_color(rgb(if self.ws_diff_open {
+                            .text_color(rgb(if self.data().ws_diff_open {
                                 colors::ACCENT()
                             } else {
                                 colors::TEXT_SECONDARY()
@@ -286,8 +286,8 @@ impl ClientApp {
                             .cursor_pointer()
                             .child("Diff")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.ws_diff_open = !this.ws_diff_open;
-                                if this.ws_diff_open {
+                                this.data_mut().ws_diff_open = !this.data().ws_diff_open;
+                                if this.data().ws_diff_open {
                                     this.load_workspace_diff_list(cx);
                                 }
                                 cx.notify();
@@ -317,10 +317,10 @@ impl ClientApp {
                                     .border_color(rgb(colors::BORDER()))
                                     .text_size(px(11.))
                                     .text_color(rgb(colors::TEXT_SECONDARY()))
-                                    .child(if self.ws_path.is_empty() {
+                                    .child(if self.data().ws_path.is_empty() {
                                         "工作区根目录".to_string()
                                     } else {
-                                        self.ws_path.clone()
+                                        self.data().ws_path.clone()
                                     }),
                             )
                             .child(
@@ -342,7 +342,7 @@ impl ClientApp {
                             .child(content),
                     )
                     // diff 面板（右侧，可开关）：AI 改了什么，一眼看到
-                    .children(if self.ws_diff_open {
+                    .children(if self.data().ws_diff_open {
                         Some(self.render_diff_panel(cx))
                     } else {
                         None
@@ -353,16 +353,17 @@ impl ClientApp {
     /// diff 面板（右侧）：改动文件列表 + 选中文件的 unified diff（+/- 染色）。
     pub(crate) fn render_diff_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut files = div().flex().flex_col().gap_1().w_full();
-        if self.ws_diff_files.is_empty() {
+        if self.data().ws_diff_files.is_empty() {
             files = files.child(
                 div()
                     .text_size(px(11.))
                     .text_color(rgb(colors::TEXT_TERTIARY()))
-                    .child(self.ws_diff_status.clone()),
+                    .child(self.data().ws_diff_status.clone()),
             );
         }
-        for (ix, f) in self.ws_diff_files.iter().enumerate() {
+        for (ix, f) in self.data().ws_diff_files.iter().enumerate() {
             let selected = self
+                .data()
                 .ws_diff
                 .as_ref()
                 .map(|(p, _)| p == &f.path)
@@ -422,7 +423,7 @@ impl ClientApp {
             );
         }
 
-        let detail = match &self.ws_diff {
+        let detail = match &self.data().ws_diff {
             None => div()
                 .flex_1()
                 .flex()
@@ -554,16 +555,16 @@ impl ClientApp {
                         if this.current_session != session {
                             return;
                         }
-                        this.ws_root = root;
-                        this.ws_path = path;
-                        this.ws_entries = entries;
-                        this.ws_status = format!("{n} 项");
+                        this.data_mut().ws_root = root;
+                        this.data_mut().ws_path = path;
+                        this.data_mut().ws_entries = entries;
+                        this.data_mut().ws_status = format!("{n} 项");
                         cx.notify();
                     });
                 }
                 Err(e) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.ws_status = format!("读取目录失败：{e}");
+                        this.data_mut().ws_status = format!("读取目录失败：{e}");
                         cx.notify();
                     });
                 }
@@ -618,14 +619,14 @@ impl ClientApp {
                         if this.current_session != session {
                             return;
                         }
-                        this.ws_file = Some((path, text));
-                        this.ws_status = status;
+                        this.data_mut().ws_file = Some((path, text));
+                        this.data_mut().ws_status = status;
                         cx.notify();
                     });
                 }
                 Err(e) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.ws_status = format!("读取文件失败：{e}");
+                        this.data_mut().ws_status = format!("读取文件失败：{e}");
                         cx.notify();
                     });
                 }
@@ -678,8 +679,8 @@ impl ClientApp {
                         .unwrap_or_default();
                     let n = files.len();
                     let _ = this.update(cx, |this, cx| {
-                        this.ws_diff_files = files;
-                        this.ws_diff_status = if n == 0 {
+                        this.data_mut().ws_diff_files = files;
+                        this.data_mut().ws_diff_status = if n == 0 {
                             "工作区无改动（相对本次会话快照）".to_string()
                         } else {
                             format!("{n} 个文件有改动")
@@ -689,7 +690,7 @@ impl ClientApp {
                 }
                 Err(e) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.ws_diff_status = format!("读取改动列表失败：{e}");
+                        this.data_mut().ws_diff_status = format!("读取改动列表失败：{e}");
                         cx.notify();
                     });
                 }
@@ -732,13 +733,13 @@ impl ClientApp {
                         unified
                     };
                     let _ = this.update(cx, |this, cx| {
-                        this.ws_diff = Some((path, text));
+                        this.data_mut().ws_diff = Some((path, text));
                         cx.notify();
                     });
                 }
                 Err(e) => {
                     let _ = this.update(cx, |this, cx| {
-                        this.ws_diff_status = format!("读取 diff 失败：{e}");
+                        this.data_mut().ws_diff_status = format!("读取 diff 失败：{e}");
                         cx.notify();
                     });
                 }

@@ -234,15 +234,6 @@ impl ClientApp {
             picker_parent: None,
             picker_entries: Vec::new(),
             picker_status: String::new(),
-            ws_root: String::new(),
-            ws_path: String::new(),
-            ws_entries: Vec::new(),
-            ws_file: None,
-            ws_status: String::new(),
-            ws_diff_open: false,
-            ws_diff_files: Vec::new(),
-            ws_diff: None,
-            ws_diff_status: String::new(),
             dialog: None,
             zoomed_image: None,
             composer_images: Vec::new(),
@@ -597,7 +588,7 @@ impl ClientApp {
             }
             // 目录树每次重拉会丢失展开态，只在空时拉（工作区根 = 会话绑定目录）
             View::Workspace => {
-                if self.ws_root.is_empty() {
+                if self.data().ws_root.is_empty() {
                     self.load_workspace_tree(String::new(), cx);
                 }
             }

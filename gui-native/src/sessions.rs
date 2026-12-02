@@ -323,7 +323,7 @@ impl ClientApp {
             && self.data().todos.is_empty()
             && self.data().goals.is_empty()
             && self.data().pending_approvals.is_empty()
-            && self.ws_root.is_empty();
+            && self.data().ws_root.is_empty();
         if empty {
             self.reset_view_state();
             return;
@@ -362,15 +362,6 @@ impl ClientApp {
             has_more_history: std::mem::take(&mut self.has_more_history),
             loading_older: std::mem::take(&mut self.loading_older),
             composer_images: std::mem::take(&mut self.composer_images),
-            ws_root: std::mem::take(&mut self.ws_root),
-            ws_path: std::mem::take(&mut self.ws_path),
-            ws_entries: std::mem::take(&mut self.ws_entries),
-            ws_file: self.ws_file.take(),
-            ws_status: std::mem::take(&mut self.ws_status),
-            ws_diff_open: std::mem::take(&mut self.ws_diff_open),
-            ws_diff_files: std::mem::take(&mut self.ws_diff_files),
-            ws_diff: self.ws_diff.take(),
-            ws_diff_status: std::mem::take(&mut self.ws_diff_status),
             current_title: std::mem::take(&mut self.current_title),
         };
         // LRU：同键先丢弃旧快照，最近使用的排到末尾
@@ -396,26 +387,11 @@ impl ClientApp {
         self.loading_older = false;
         self.composer_images.clear();
         self.data_mut().session_model = None;
-        self.data_mut().thinking = None;
-        // 没有快照 = 没有可信值：先按「未知」渲染（显示「…」），
-        // 由 `open_session` 里的 `load_session_model` 回来后再落到 default 或具体档位
-        self.data_mut().thinking_loaded = false;
-        // 产出物 / 待办 / 任务面板已随 `SessionData` 分区：这里只清**视图态**，
-        // 数据由 `data()` 按会话 id 取（无槽 = 空）
-        self.data_mut().pending_approvals.clear();
-        self.data_mut().clarification = None;
-        self.data_mut().clarify_answers.clear();
-        self.data_mut().clarify_tab = 0;
+        // 会话模型 / 思考强度 / 产出物 / 待办 / 任务面板 / 待审批 / 追问 / 文件页
+        // 全都是**会话事实**，按 id 存在 `session_state` 里；「首次进入某会话」时
+        // 那个槽本就不存在，读出即空 —— 所以这里一个都不清。
+        // 只清视图态：追问的编辑框实体（随后由 `ensure_clarify_inputs` 按问题数重建）。
         self.clarify_inputs.clear();
-        self.ws_root.clear();
-        self.ws_path.clear();
-        self.ws_entries.clear();
-        self.ws_file = None;
-        self.ws_status.clear();
-        self.ws_diff_open = false;
-        self.ws_diff_files.clear();
-        self.ws_diff = None;
-        self.ws_diff_status.clear();
         self.current_title = "选择左侧会话查看消息".to_string();
         self.streaming = false;
         self.turn_running = false;
@@ -639,41 +615,28 @@ impl ClientApp {
         // 编辑框实体不进快照（Entity 不是可序列化/可复制的状态）：清空后由调用方
         // 的 `ensure_clarify_inputs(cx)` 按当前问题数重建（它需要 cx，而本函数只有 &mut self）
         self.clarify_inputs.clear();
-        self.ws_root = snap.ws_root;
-        self.ws_path = snap.ws_path;
-        self.ws_entries = snap.ws_entries;
-        self.ws_file = snap.ws_file;
-        self.ws_status = snap.ws_status;
-        self.ws_diff_open = snap.ws_diff_open;
-        self.ws_diff_files = snap.ws_diff_files;
-        self.ws_diff = snap.ws_diff;
-        self.ws_diff_status = snap.ws_diff_status;
         self.current_title = snap.current_title;
         // `streaming` 不随快照走：它由全局 `running_sessions` 决定，调用方设置
         outcome
     }
 
-    /// 作废某个**已切走**会话快照里的工作区页（工作目录变了 / 目录树已失效）。
+    /// 作废某个**已切走**会话的文件页（工作目录变了 / 目录树已失效）。
     ///
-    /// 只清 `ws_*` 那几格：`messages` 等其它内容仍可当投影用（切回判据只看消息条数），
-    /// 文件页留空、由页面重新拉 —— 与「目录变了就重拉树」同一结果，区别是不碰当前视图。
-    pub(crate) fn invalidate_parked_workspace(&mut self, session_id: &str) {
-        let Some((_, snap)) = self
-            .parked
-            .iter_mut()
-            .find(|(k, _)| k.as_deref() == Some(session_id))
-        else {
+    /// 只清它数据槽里的 `ws_*`：其它事实（消息 / 用量）照旧，文件页留空、由页面重新拉
+    /// —— 与「目录变了就重拉树」同一结果，区别是不碰当前视图。
+    pub(crate) fn invalidate_session_workspace(&mut self, session_id: &str) {
+        let Some(d) = self.session_state.get_mut(session_id) else {
             return;
         };
-        snap.ws_root.clear();
-        snap.ws_path.clear();
-        snap.ws_entries.clear();
-        snap.ws_file = None;
-        snap.ws_status.clear();
-        snap.ws_diff_open = false;
-        snap.ws_diff_files.clear();
-        snap.ws_diff = None;
-        snap.ws_diff_status.clear();
+        d.ws_root.clear();
+        d.ws_path.clear();
+        d.ws_entries.clear();
+        d.ws_file = None;
+        d.ws_status.clear();
+        d.ws_diff_open = false;
+        d.ws_diff_files.clear();
+        d.ws_diff = None;
+        d.ws_diff_status.clear();
     }
 
     /// 把当前输入框实体存进 `inputs`（`Entity` 是句柄，拷贝不复制状态）。
