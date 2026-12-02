@@ -80,6 +80,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   回退 id、不显示假版本号）。`--pack-all` 一次搬运 80 个包（80 成功 / 0 失败）。
 - `SkillManager` 新增 `read_attachment`（读单个附件正文；路径来自 HTTP 查询参数，
   绝对路径 / 反斜杠 / `..` 一律拒绝，目录按「没有这个附件」处理）。
+- **会话数据层按会话分区（gui-native，四批）**：新增 `SessionData` 承载**服务端事实**
+  （上下文占用 / 用量 / 请求性能 / 产出物 / 待办目标 / 任务面板 / 会话模型 / 思考强度 /
+  待审批 / 追问 / 文件页），存 `session_state: HashMap<会话 id, SessionData>`；
+  `parked` 快照从此只留**视图态**（滚动位置 / 测量缓存 / 折叠 / 输入框）。
+  写路径一律带 `sid`（`data_mut_of(sid)`），「写当前会话」不再是唯一写法——串台从
+  「每处都要记得判断」变成结构上不可能。附带三处判据收敛：`apply_artifacts` 的双写
+  路径合成一条、左栏「等待回答」问号从两套判据（当前 / 快照）合成一条
+  （`data_of(id)`）、`invalidate_parked_workspace` → `invalidate_session_workspace`
+  （直接作废数据槽，不必翻快照）。四批共迁 32 个字段；消息族（`messages` / 分页 /
+  折叠态）与 `offline` 收尾留作下一批。
 
 ### Fixed
 
