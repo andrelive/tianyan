@@ -16,7 +16,13 @@
 //! cargo run -p tianyan-tools-ops --bin skill_import -- --dry-run          # 预览（不连数据目录）
 //! cargo run -p tianyan-tools-ops --bin skill_import                       # 导入（配置指向的数据目录）
 //! cargo run -p tianyan-tools-ops --bin skill_import -- --data-dir <path>  # 覆盖数据目录（彩排/隔离）
+//! cargo run -p tianyan-tools-ops --bin skill_import -- --pack-all --no-vectors  # 服务在跑时补内容
 //! ```
+//!
+//! `--no-vectors`：只写内容与摘要、**不碰 LanceDB**。给「服务正在运行」的现网库补内容用
+//! （同一 dataset 两个 writer 会 commit 冲突乃至丢更新，而停服会掐掉正在用它的会话）。
+//! 跳过之后前端三栏 / `call_skill` 的 files / `read_attachment` 立即可用，只有
+//! `search_vfs` 要等 GC 任务的 `reconcile_vector_index`（每 6h）把缺的向量补齐。
 //!
 //! 幂等：已存在的技能原地更新（content/abstract/向量），可重复运行；
 //! 单条失败不中止整批（失败项修复后重跑即可）。
@@ -69,6 +75,14 @@ async fn run() -> Result<(), tianyan::TianyanError> {
     let args: Vec<String> = std::env::args().collect();
     let dry_run = args.iter().any(|a| a == "--dry-run");
     let verify_only = args.iter().any(|a| a == "--verify");
+    // `--no-vectors`：只写内容与摘要，**不碰 LanceDB**。
+    //
+    // 用途：给「服务正在跑」的现网库补内容。同一 dataset 两个 writer（运行中的
+    // server + 本工具）会 commit 冲突乃至丢更新，而停服又会掐掉正在用它的会话。
+    // 跳过之后内容/摘要照常落库（前端三栏、`call_skill` 的 files、`read_attachment`
+    // 都不依赖向量），向量由 GC 任务的 `reconcile_vector_index`（每 6h，按
+    // 「内容有、向量缺」重建）补齐。
+    let no_vectors = args.iter().any(|a| a == "--no-vectors");
     // 真包：`--pack <id>` 可重复；`--pack-all` = 所有存在 references 目录的技能
     let mut pack_ids: Vec<String> = Vec::new();
     for (i, a) in args.iter().enumerate() {
@@ -138,6 +152,13 @@ async fn run() -> Result<(), tianyan::TianyanError> {
 
     // ── --verify：技能检索自检（语义检索应命中导入的技能）───────────
     if verify_only {
+        if no_vectors {
+            println!(
+                "\n--verify：跳过（--no-vectors 下向量尚未写入，检索必然命中不到；\
+                 等 GC 的 reconcile 跑完再做自检）"
+            );
+            return Ok(());
+        }
         println!("\n--verify：技能检索自检");
         let probes = [
             ("排查 bug 的反馈回路纪律", "diagnosing-bugs"),
@@ -208,7 +229,7 @@ async fn run() -> Result<(), tianyan::TianyanError> {
         let mut ok = 0usize;
         let mut failed = 0usize;
         for id in &ids {
-            match import_pack(&vfs, &src_dir, &refs_root, id).await {
+            match import_pack(&vfs, &src_dir, &refs_root, id, no_vectors).await {
                 Ok(r) => {
                     ok += 1;
                     println!(
@@ -230,6 +251,13 @@ async fn run() -> Result<(), tianyan::TianyanError> {
             }
         }
         println!("\n真包完成：{ok} 成功 / {failed} 失败");
+        if no_vectors {
+            println!(
+                "已跳过向量写入（--no-vectors）：内容与摘要已落库；向量由 GC 任务\
+                 `reconcile_vector_index`（每 6h）按「内容有、向量缺」补齐。\n\
+                 期间 search_vfs 命中不到这批附件，技能页三栏 / call_skill 的 files 不受影响。"
+            );
+        }
         if failed > 0 {
             return Err(tianyan::TianyanError::Custom(format!(
                 "skill_import: {failed} 个真包导入失败"
@@ -243,7 +271,7 @@ async fn run() -> Result<(), tianyan::TianyanError> {
     let mut ok = 0usize;
     let mut failed = 0usize;
     for s in &sources {
-        match import_one(&vfs, s).await {
+        match import_one(&vfs, s, no_vectors).await {
             Ok(updated) => {
                 ok += 1;
                 println!(
@@ -272,6 +300,7 @@ async fn run() -> Result<(), tianyan::TianyanError> {
 async fn import_one(
     vfs: &VirtualFileSystemImpl,
     s: &SkillSource,
+    no_vectors: bool,
 ) -> Result<bool, tianyan::TianyanError> {
     let uri = TianyanUri::new(ContextNamespace::Skill, vec![s.id.clone()]);
     let existed = vfs.exists(&uri).await?;
@@ -281,9 +310,12 @@ async fn import_one(
     vfs.write(&uri, ContentLevel::Detail, &s.content).await?;
     vfs.write(&uri, ContentLevel::Abstract, &s.abstract_text)
         .await?;
-    // 显式索引（write 不触发；缺失则 search_vfs 语义检索不到）
-    vfs.update_summary_vectors(&uri, &s.abstract_text, &s.content)
-        .await?;
+    // 显式索引（write 不触发；缺失则 search_vfs 语义检索不到）。
+    // `--no-vectors` 时跳过，交给 GC 的 reconcile 补（见 `run` 里的说明）。
+    if !no_vectors {
+        vfs.update_summary_vectors(&uri, &s.abstract_text, &s.content)
+            .await?;
+    }
     // 读回自检（内容精确往返）
     let back = vfs.read(&uri, ContentLevel::Detail).await?;
     if back.trim() != s.content.trim() {
@@ -322,6 +354,7 @@ async fn import_pack(
     src_dir: &Path,
     refs_root: &Path,
     id: &str,
+    no_vectors: bool,
 ) -> Result<PackReport, tianyan::TianyanError> {
     let entry_path = src_dir.join(format!("{id}.md"));
     let entry_text = std::fs::read_to_string(&entry_path).map_err(|e| {
@@ -338,8 +371,10 @@ async fn import_pack(
     }
     vfs.write(&root, ContentLevel::Abstract, &source.abstract_text)
         .await?;
-    vfs.update_summary_vectors(&root, &source.abstract_text, &source.content)
-        .await?;
+    if !no_vectors {
+        vfs.update_summary_vectors(&root, &source.abstract_text, &source.content)
+            .await?;
+    }
 
     let entry_uri = TianyanUri::new(
         ContextNamespace::Skill,
@@ -394,7 +429,9 @@ async fn import_pack(
             vfs.write(&uri, ContentLevel::Detail, &text).await?;
             vfs.write(&uri, ContentLevel::Abstract, &title).await?;
             let overview: String = text.chars().take(800).collect();
-            vfs.update_summary_vectors(&uri, &title, &overview).await?;
+            if !no_vectors {
+                vfs.update_summary_vectors(&uri, &title, &overview).await?;
+            }
             files += 1;
         }
     }

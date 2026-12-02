@@ -200,28 +200,38 @@ impl StorageBackend for SqliteBackend {
         Ok(())
     }
 
-    /// 列出指定 URI 下的一级子条目（基于 SQL 前缀匹配过滤）。
+    /// 列出指定 URI 下的一级子条目（基于**主键范围**过滤）。
     ///
-    /// 前缀匹配用 `substr + length`（按字符计）而非 `LIKE`：LIKE 会把 URI
-    /// 里的 `%`/`_` 当通配符，可能返回不属于该前缀的条目（与
-    /// [`Self::delete_entry`] 同一口径——长度一律由 SQL 侧计算）。
+    /// 用范围比较 `uri >= '{prefix}/' AND uri < '{prefix}0'` 而不是
+    /// `substr(uri,1,length(?1)) = ?1`：
+    ///
+    /// - 函数包裹列 ⇒ SQLite 用不上 `uri` 主键索引，每条列目录都是**全表扫描**
+    ///   （实测：1.1 GB / 1278 条目的库上，150 个技能各列一次附件 → 技能列表接口
+    ///   2.2 秒；单个 30 附件的大技能详情 0.9 秒）；
+    /// - 范围下界 `prefix + '/'` 与上界 `prefix + '0'` 之间**恰好**是该前缀的全部
+    ///   后代：下一个字符是 `/`(0x2F) < `0`(0x30)，而兄弟条目（`x-y` 的 `-`、
+    ///   `x2` 的 `2`）都落在范围外。TEXT 默认 BINARY 排序，按字节比较，无歧义。
+    ///
+    /// 仍然不用 `LIKE`：LIKE 会把 URI 里的 `%`/`_` 当通配符（与 [`Self::delete_entry`]
+    /// 同一口径的顾虑）。二级以下的后代仍由下面 Rust 侧按 `/` 过滤。
     async fn list_directory(&self, uri: &TianyanUri) -> Result<Vec<ContextEntry>> {
         let conn = self.db.lock().await;
         let prefix = format!("{}/", uri);
         // 只列出一级子条目：匹配 prefix，且 prefix 之后不含 '/'
+        let upper = format!("{uri}0");
 
         let mut stmt = conn
             .prepare(
                 "SELECT uri, is_directory, abstract_content, overview_content, detail_content,
                         created_at, updated_at
-                 FROM vfs_entries WHERE substr(uri, 1, length(?1)) = ?1",
+                 FROM vfs_entries WHERE uri >= ?1 AND uri < ?2",
             )
             .map_err(|e| TianyanError::Custom(format!("存储后端错误：查询目录失败: {e}")))?;
 
         let prefix_len = prefix.len();
 
         let rows = stmt
-            .query_map(rusqlite::params![&prefix], |row| {
+            .query_map(rusqlite::params![&prefix, &upper], |row| {
                 let full_uri: String = row.get(0)?;
                 // 过滤掉二级及以下的子条目
                 let rest = &full_uri[prefix_len..];
@@ -533,6 +543,59 @@ mod tests {
         assert!(
             entries[0].metadata.uri.to_string().contains("a_b/one.md"),
             "列举结果误含通配符匹配到的兄弟目录条目：{}",
+            entries[0].metadata.uri
+        );
+    }
+
+    /// 回归：主键范围列举**不误含带 `-` 的兄弟前缀**，也不把二级当一级。
+    ///
+    /// 技能 id 常见 `godot-2d` / `godot-2d-movement`：`-`(0x2D) 小于 `/`(0x2F)，
+    /// 兄弟落在范围 `[prefix/, prefix0)` 之外；`godot-2d/sub/c.md` 在范围内但属于
+    /// 二级，由 Rust 侧的 `/` 过滤剔除。判别力：把范围下界从 `prefix/` 退化成
+    /// `prefix`（不带斜杠），同级兄弟 `godot-2d-movement` 会被当成子条目混进来。
+    #[tokio::test]
+    async fn test_list_directory_range_excludes_dash_siblings() {
+        let be = setup().await;
+        let own = TianyanUri::new(
+            ContextNamespace::Skill,
+            vec!["godot-2d".to_string(), "a.md".to_string()],
+        );
+        let sibling = TianyanUri::new(
+            ContextNamespace::Skill,
+            vec!["godot-2d-movement".to_string(), "b.md".to_string()],
+        );
+        let deeper = TianyanUri::new(
+            ContextNamespace::Skill,
+            vec![
+                "godot-2d".to_string(),
+                "sub".to_string(),
+                "c.md".to_string(),
+            ],
+        );
+        for uri in [&own, &sibling, &deeper] {
+            be.write_entry(&ContextEntry::new_file(uri.clone()))
+                .await
+                .unwrap();
+        }
+
+        let parent = TianyanUri::new(ContextNamespace::Skill, vec!["godot-2d".to_string()]);
+        let entries = be.list_directory(&parent).await.unwrap();
+        assert_eq!(
+            entries.len(),
+            1,
+            "只应列出一级子条目（兄弟前缀与二级后代都不算）：{:?}",
+            entries
+                .iter()
+                .map(|e| e.metadata.uri.to_string())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            entries[0]
+                .metadata
+                .uri
+                .to_string()
+                .ends_with("godot-2d/a.md"),
+            "列举结果错：{}",
             entries[0].metadata.uri
         );
     }
