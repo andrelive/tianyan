@@ -6,6 +6,10 @@
 //!   （同一套「读完整配置 → 只改这个字段 → 整份 PUT」，窗口一次往返）。
 //! - **偏好可见**：行内直接标「当前对话 / 当前嵌入 / 当前视觉」，不用回头对三个下拉。
 //! - **能增删**：提供商与模型都能加、能删（行内二次确认），vite 只有加模型。
+//! - **规格可改**：每个模型都能改上下文窗口 / 单次输出上限 / 嵌入输入上限
+//!   （vite 的三个输入框随 Web 端退役而消失，native 重写时漏掉，1.3.1 补回）。
+//!   行内显示的是**生效值**（`GET /config` 的 `model_specs`），编辑器按生效值预填，
+//!   清空某一项 = 不覆盖该字段（回落到内置规格表 / 默认值）。
 //!
 //! ⚠️ `/config/models/switch` 只覆盖 `preferences.chat`（服务端实现里 capability
 //! 参数不参与写入），所以嵌入/视觉偏好统一走 `/config` 的整份 PUT，不新增接口。
@@ -25,6 +29,20 @@ pub(crate) const CAPS: [(&str, &str); 4] = [
     ("text-embedding", "文本嵌入"),
     ("multimodal-embedding", "多模态嵌入"),
 ];
+/// 规格三项在配置文件里的字段名（与 `core::config::ModelEntry` 的 serde 口径一致）。
+///
+/// 写回与解析共用这一份常量：字段名散落成字符串字面量时，改名只会在某一处漏掉。
+pub(crate) const SPEC_FIELDS: [(&str, &str); 3] = [
+    ("context_length", "上下文窗口"),
+    ("max_output_tokens", "单次输出上限"),
+    ("max_input_tokens", "嵌入输入上限"),
+];
+
+/// 三项规格的可选值：`(上下文窗口, 单次输出上限, 嵌入输入上限)`，`None` = 不覆盖。
+///
+/// 具名类型而不是裸三元组：三处签名各写一遍容易把顺序抄错，`Result<(Option<u64>,
+/// Option<u64>, Option<u64>), String>` 也会被 clippy 判为类型过于复杂。
+pub(crate) type SpecFields = (Option<u64>, Option<u64>, Option<u64>);
 
 impl ClientApp {
     /// 渲染「模型服务」栏目。
@@ -372,8 +390,20 @@ impl ClientApp {
                 if !m.capabilities.is_empty() {
                     parts.push(m.capabilities.clone());
                 }
-                if let Some(ctx_len) = m.context {
-                    parts.push(format!("ctx {ctx_len}"));
+                // 展示**生效值**（后端解析后的最终预算），不是原始配置值：
+                // 用户关心的是「实际会用多少」，而显式配置与内置表命中的区别
+                // 在编辑器里看清空与否就够。无 spec（拉取失败）才退回显式值。
+                match m.spec {
+                    Some(s) => parts.push(format!(
+                        "ctx {} · out {}",
+                        compact_tokens(s.context),
+                        compact_tokens(s.output)
+                    )),
+                    None => {
+                        if let Some(ctx_len) = m.context {
+                            parts.push(format!("ctx {ctx_len}"));
+                        }
+                    }
                 }
                 parts.join(" · ")
             };
@@ -448,6 +478,18 @@ impl ClientApp {
                 .as_ref()
                 .map(|(kind, p, mm)| kind == "model" && *p == provider && *mm == name)
                 .unwrap_or(false);
+            // 「规格」入口：与「编辑提供商」同款——开一个单实例编辑器，按生效值预填
+            pref_actions = pref_actions.child(button_small(
+                ("model-spec", ix),
+                "规格",
+                cx.listener({
+                    let p = provider.clone();
+                    let n = name.clone();
+                    move |this, _, _w, cx| {
+                        this.open_model_spec_editor(p.clone(), n.clone(), cx);
+                    }
+                }),
+            ));
             if confirming {
                 pref_actions = pref_actions
                     .child(button_danger(
@@ -533,6 +575,102 @@ impl ClientApp {
                 .child(pref_actions),
             );
         }
+        // ── 规格编辑器（单实例：同一时刻只编辑一个模型）──
+        if let Some((spec_provider, spec_model)) = self.editing_model_spec.clone() {
+            // 生效值来自本次加载的 `model_specs`：用户改之前先看清「现在是多少」，
+            // 否则「改窗口」与「改输出」在界面上没有对照物。
+            let effective = self
+                .models
+                .iter()
+                .find(|m| m.provider == spec_provider && m.name == spec_model)
+                .and_then(|m| m.spec);
+            let effective_line = match effective {
+                Some(s) => format!(
+                    "当前生效：ctx {} · out {} · in {}（留空 = 不覆盖，回落内置规格表/默认值）",
+                    compact_tokens(s.context),
+                    compact_tokens(s.output),
+                    compact_tokens(s.input)
+                ),
+                None => "当前生效：未知（未取到 model_specs；保存后会自动刷新）".to_string(),
+            };
+            model_card = model_card.child(
+                div()
+                    .mt_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(colors::BORDER()))
+                    .bg(rgb(colors::BG_PRIMARY()))
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(colors::TEXT_SECONDARY()))
+                            .child(format!("规格 · {spec_provider}/{spec_model}")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(rgb(colors::TEXT_TERTIARY()))
+                            .child(effective_line),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(rgb(colors::TEXT_TERTIARY()))
+                            .child(
+                                "保存后三项即成为显式配置（不再跟随内置规格表）；\
+                                 点「恢复自动」清空并保存可撤回",
+                            ),
+                    )
+                    .child(spec_field_row(
+                        "上下文窗口",
+                        "输入+输出共享（token）",
+                        &self.edit_spec_context,
+                    ))
+                    .child(spec_field_row(
+                        "单次输出上限",
+                        "含思考链（token）",
+                        &self.edit_spec_output,
+                    ))
+                    .child(spec_field_row(
+                        "嵌入输入上限",
+                        "仅嵌入模型有意义",
+                        &self.edit_spec_input,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(button_accent(
+                                "model-spec-save",
+                                "保存",
+                                cx.listener(|this, _, _w, cx| {
+                                    this.save_model_spec(cx);
+                                }),
+                            ))
+                            .child(button(
+                                "model-spec-reset",
+                                "恢复自动（清空三项）",
+                                cx.listener(|this, _, _w, cx| {
+                                    this.reset_model_spec(cx);
+                                }),
+                            ))
+                            .child(button(
+                                "model-spec-cancel",
+                                "取消",
+                                cx.listener(|this, _, _w, cx| {
+                                    this.editing_model_spec = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
+            );
+        }
         if self.model_form_open {
             let mut form = div()
                 .mt_2()
@@ -548,7 +686,7 @@ impl ClientApp {
                     div()
                         .text_size(px(10.))
                         .text_color(rgb(colors::TEXT_TERTIARY()))
-                        .child("提供商（点选）· 模型名（与上游一致）· 能力标签"),
+                        .child("提供商（点选）· 模型名（与上游一致）· 能力标签 · 规格可留空走自动"),
                 );
             let mut prov_row = div().flex().flex_row().gap_1().flex_wrap();
             for (ix, p) in self.providers.iter().enumerate() {
@@ -626,13 +764,30 @@ impl ClientApp {
                         })),
                 );
             }
-            form = form.child(caps_row).child(button_accent(
-                "model-create",
-                "添加模型",
-                cx.listener(|this, _, _w, cx| {
-                    this.add_model_to_provider(cx);
-                }),
-            ));
+            form = form
+                .child(caps_row)
+                .child(spec_field_row(
+                    "上下文窗口",
+                    "留空 = 自动",
+                    &self.model_form_context,
+                ))
+                .child(spec_field_row(
+                    "单次输出上限",
+                    "留空 = 自动",
+                    &self.model_form_output,
+                ))
+                .child(spec_field_row(
+                    "嵌入输入上限",
+                    "留空 = 自动（仅嵌入模型）",
+                    &self.model_form_input,
+                ))
+                .child(button_accent(
+                    "model-create",
+                    "添加模型",
+                    cx.listener(|this, _, _w, cx| {
+                        this.add_model_to_provider(cx);
+                    }),
+                ));
             model_card = model_card.child(form);
         }
         col = col.child(model_card);
@@ -726,6 +881,23 @@ impl ClientApp {
             cx.notify();
             return;
         }
+        // 规格三项：留空 = 不下发（后端保持 `None`，交给内置规格表/默认值解析）。
+        // 非法值在这里就拒——省一次必然失败的往返，也避免把后端 422 的整份
+        // 配置错误当成「添加失败」。
+        let spec = match self.read_spec_fields(
+            &self.model_form_context.clone(),
+            &self.model_form_output.clone(),
+            &self.model_form_input.clone(),
+            cx,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.models_msg = e;
+                self.models_msg_err = true;
+                cx.notify();
+                return;
+            }
+        };
         let endpoint = self
             .providers
             .iter()
@@ -737,12 +909,21 @@ impl ClientApp {
         self.models_msg_err = false;
         cx.spawn(async move |this, cx| {
             let url = format!("http://{SERVER_HOST}:{port}/api/v1/config/providers/add-model");
-            let body = serde_json::json!({
+            let mut body = serde_json::json!({
                 "provider_name": provider,
                 "endpoint": endpoint,
                 "model_name": name,
                 "capabilities": caps,
             });
+            for (field, value) in [
+                (SPEC_FIELDS[0].0, spec.0),
+                (SPEC_FIELDS[1].0, spec.1),
+                (SPEC_FIELDS[2].0, spec.2),
+            ] {
+                if let Some(v) = value {
+                    body[field] = serde_json::json!(v);
+                }
+            }
             let res = post_json(url, body).await;
             let _ = this.update(cx, |this, cx| {
                 match res {
@@ -768,6 +949,140 @@ impl ClientApp {
             });
         })
         .detach();
+    }
+
+    /// 打开模型规格编辑器：按**生效值**预填三个输入框。
+    ///
+    /// 预填生效值而不是原始配置值：没配过规格的模型（走内置规格表）三个框本该是空的，
+    /// 用户想「在现有基础上调大一点」时无从下手。预填后改哪项就是改哪项，保存时
+    /// 三项一起写，也就不会踩「只填一项 → 其余回落 8K 默认」的坑。
+    ///
+    /// 窗口经 [`Self::window_handle`] 现取（而不是收 `&mut Window`）：自动化端口在
+    /// `Context` 里执行动作时没有 window，两条路径必须落到同一个插入 API
+    /// （ADR-052「动作复用真实点击路径」）。
+    pub(crate) fn open_model_spec_editor(
+        &mut self,
+        provider: String,
+        model: String,
+        cx: &mut Context<Self>,
+    ) {
+        let row = self
+            .models
+            .iter()
+            .find(|m| m.provider == provider && m.name == model);
+        let (ctx_text, out_text, in_text) = match row.and_then(|m| m.spec) {
+            Some(s) => (
+                s.context.to_string(),
+                s.output.to_string(),
+                s.input.to_string(),
+            ),
+            // 没取到生效值：退回显式配置的窗口，其余两项留空（不猜数字）
+            None => (
+                row.and_then(|m| m.context)
+                    .map(|n| n.to_string())
+                    .unwrap_or_default(),
+                String::new(),
+                String::new(),
+            ),
+        };
+        let handle = self.window_handle;
+        let seeds = [
+            (self.edit_spec_context.clone(), ctx_text),
+            (self.edit_spec_output.clone(), out_text),
+            (self.edit_spec_input.clone(), in_text),
+        ];
+        let _ = handle.update(cx, move |_, window, cx| {
+            for (editor, text) in seeds {
+                editor.update(cx, |state, cx| state.set_value(text, window, cx));
+            }
+        });
+        self.editing_model_spec = Some((provider, model));
+        self.models_msg = "编辑规格：改完点「保存」（会先重读配置再写）".to_string();
+        self.models_msg_err = false;
+        cx.notify();
+    }
+
+    /// 「恢复自动」：清空三个输入框 = 保存后三项字段全部删除，规格回落自动解析。
+    ///
+    /// 只清输入框、不立即写盘：用户可能只是想重填或反悔，落库统一由「保存」承担。
+    pub(crate) fn reset_model_spec(&mut self, cx: &mut Context<Self>) {
+        let handle = self.window_handle;
+        let editors = [
+            self.edit_spec_context.clone(),
+            self.edit_spec_output.clone(),
+            self.edit_spec_input.clone(),
+        ];
+        let _ = handle.update(cx, move |_, window, cx| {
+            for editor in editors {
+                editor.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+            }
+        });
+        self.models_msg = "已清空三项：点「保存」即恢复自动解析（内置规格表/默认值）".to_string();
+        self.models_msg_err = false;
+        cx.notify();
+    }
+
+    /// 保存模型规格（读最新配置 → 只改该模型三项 → 整份 PUT）。
+    pub(crate) fn save_model_spec(&mut self, cx: &mut Context<Self>) {
+        let Some((provider, model)) = self.editing_model_spec.clone() else {
+            return;
+        };
+        let spec = match self.read_spec_fields(
+            &self.edit_spec_context.clone(),
+            &self.edit_spec_output.clone(),
+            &self.edit_spec_input.clone(),
+            cx,
+        ) {
+            Ok(v) => v,
+            Err(e) => {
+                self.models_msg = e;
+                self.models_msg_err = true;
+                cx.notify();
+                return;
+            }
+        };
+        let port = self.port;
+        self.models_msg = format!("正在保存 {provider}/{model} 的规格…");
+        self.models_msg_err = false;
+        cx.spawn(async move |this, cx| {
+            let base = format!("http://{SERVER_HOST}:{port}/api/v1");
+            let p2 = provider.clone();
+            let m2 = model.clone();
+            let res =
+                read_modify_write(&base, move |cfg| write_spec_fields(cfg, &p2, &m2, spec)).await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => {
+                        this.models_msg = format!("{provider}/{model} 规格已保存");
+                        this.models_msg_err = false;
+                        this.editing_model_spec = None;
+                        // 重拉列表：生效值来自后端解析，不刷新就看不到改动的结果
+                        this.load_models(cx);
+                    }
+                    Err(e) => {
+                        this.models_msg = format!("保存规格失败：{e}");
+                        this.models_msg_err = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 读三个规格输入框（留空 = `None`，非法值 → 错误文案）。
+    fn read_spec_fields(
+        &self,
+        context: &Entity<InputState>,
+        output: &Entity<InputState>,
+        input: &Entity<InputState>,
+        cx: &Context<Self>,
+    ) -> Result<SpecFields, String> {
+        Ok((
+            parse_spec_field(SPEC_FIELDS[0].1, context.read(cx).value().as_ref())?,
+            parse_spec_field(SPEC_FIELDS[1].1, output.read(cx).value().as_ref())?,
+            parse_spec_field(SPEC_FIELDS[2].1, input.read(cx).value().as_ref())?,
+        ))
     }
 
     /// 删除模型：从配置里移除该 provider 下的这个模型。
@@ -1106,6 +1421,10 @@ impl ClientApp {
                                 && m == want_model
                                 && (want_provider.is_empty() || p == want_provider)
                         };
+                        // 生效规格（`/config` 顶层 `model_specs`，key = `provider/model`）。
+                        // 行内展示与规格编辑器预填都用它：那是后端解析后的**最终**预算
+                        // （显式 > 内置规格表 > 默认），也就是请求真正会用的数字。
+                        let specs = parse_model_specs(cfg_res.as_ref().ok());
                         let mut rows: Vec<ModelRow> = Vec::new();
                         if let Some(models) = body.get("models").and_then(|v| v.as_array()) {
                             for m in models {
@@ -1147,6 +1466,7 @@ impl ClientApp {
                                     capabilities: caps.join("/"),
                                     caps,
                                     context,
+                                    spec: specs.get(&spec_key(&provider, &name)).copied(),
                                     reasoning_efforts,
                                     name,
                                     provider,
@@ -1247,6 +1567,165 @@ where
     .map(|_| ())
 }
 
+/// `provider/model` 键（`GET /config` 的 `model_specs` 口径）。
+pub(crate) fn spec_key(provider: &str, model: &str) -> String {
+    format!("{provider}/{model}")
+}
+
+/// 解析 `/config` 顶层的 `model_specs`（key = `provider/model`）为生效值表。
+///
+/// 任一字段缺失的条目**整体跳过**：三个数字是同一份预算，只拿到一半没有意义
+/// （展示成"只生效两项"反而误导）。没有 `model_specs`（老后端/拉取失败）时返回空表，
+/// 调用方回退到显式配置值。
+pub(crate) fn parse_model_specs(
+    body: Option<&serde_json::Value>,
+) -> std::collections::HashMap<String, ModelSpecView> {
+    let Some(map) = body
+        .and_then(|b| b.get("model_specs"))
+        .and_then(|v| v.as_object())
+    else {
+        return std::collections::HashMap::new();
+    };
+    map.iter()
+        .filter_map(|(key, v)| {
+            Some((
+                key.clone(),
+                ModelSpecView {
+                    context: v.get("context_length")?.as_u64()?,
+                    output: v.get("max_output_tokens")?.as_u64()?,
+                    input: v.get("max_input_tokens")?.as_u64()?,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// 解析规格输入框的文本：空（含纯空白）→ `None`（不覆盖该字段），
+/// 正整数 → `Some`，否则（0 / 负数 / 非数字）→ 错误文案。
+///
+/// 0 在前端就拒：后端 `ProviderConfig::validate` 会以「整份配置」的口径报错，
+/// 那串文案落到「添加失败」里读不出是哪一项填错了。
+pub(crate) fn parse_spec_field(label: &str, raw: &str) -> Result<Option<u64>, String> {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    let value: u64 = text
+        .parse()
+        .map_err(|_| format!("{label}：需要正整数（当前「{text}」）"))?;
+    if value == 0 {
+        return Err(format!("{label}：必须大于 0"));
+    }
+    Ok(Some(value))
+}
+
+/// 把三项规格写进配置 JSON 的指定模型（`None` = **删除该字段**）。
+///
+/// 删除而不是写 `null`：`ModelEntry` 的三个字段都是 `Option` + `serde(default)`，
+/// 字段缺失才是「不配置」的正常形态；留一堆 `null` 键会让 `tianyan.toml` 里
+/// 出现噪声（用户手改时也会被误导成"这三项必须显式给值"）。
+pub(crate) fn write_spec_fields(
+    cfg: &mut serde_json::Value,
+    provider: &str,
+    model: &str,
+    spec: SpecFields,
+) -> Result<(), String> {
+    let target = cfg
+        .get_mut("models")
+        .and_then(|m| m.get_mut("providers"))
+        .and_then(|p| p.as_array_mut())
+        .ok_or_else(|| "配置里没有 models.providers".to_string())?
+        .iter_mut()
+        .find(|p| p.get("name").and_then(|v| v.as_str()) == Some(provider))
+        .ok_or_else(|| format!("配置里没有提供商 {provider}"))?
+        .get_mut("models")
+        .and_then(|m| m.as_array_mut())
+        .ok_or_else(|| format!("提供商 {provider} 缺少 models 数组"))?
+        .iter_mut()
+        .find(|m| m.get("name").and_then(|v| v.as_str()) == Some(model))
+        .ok_or_else(|| format!("提供商 {provider} 下没有模型 {model}"))?;
+    let object = target
+        .as_object_mut()
+        .ok_or_else(|| format!("模型 {model} 的配置不是对象"))?;
+    for (field, value) in [
+        (SPEC_FIELDS[0].0, spec.0),
+        (SPEC_FIELDS[1].0, spec.1),
+        (SPEC_FIELDS[2].0, spec.2),
+    ] {
+        match value {
+            Some(v) => {
+                object.insert(field.to_string(), serde_json::json!(v));
+            }
+            None => {
+                object.remove(field);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// 把 token 数折成紧凑写法（`1000000` → `1M`、`128000` → `128K`、`8192` → `8192`）。
+///
+/// 只在**行内展示**用（编辑器里始终是精确数字）：一行 meta 塞 "ctx 1000000 · out 32000"
+/// 会把模型名挤没，而调参时看的那个数字在编辑框里。
+///
+/// 折 K 的下限是 1 万：`8192` 折成 "8.2K" 反而丢精度（用户看不出这是 8192），
+/// 而 3.2 万以上折 K 几乎不损失信息。
+pub(crate) fn compact_tokens(v: u64) -> String {
+    const M: u64 = 1_000_000;
+    const K: u64 = 1_000;
+    const K_MIN: u64 = 10_000;
+    if v >= M {
+        if v.is_multiple_of(M) {
+            format!("{}M", v / M)
+        } else {
+            format!("{:.1}M", v as f64 / M as f64)
+        }
+    } else if v >= K_MIN {
+        if v.is_multiple_of(K) {
+            format!("{}K", v / K)
+        } else {
+            format!("{:.1}K", v as f64 / K as f64)
+        }
+    } else {
+        v.to_string()
+    }
+}
+
+/// 规格编辑器的一行（标签 + 输入框 + 提示）。
+///
+/// 三处复用（编辑面板三项、新增表单三项），所以抽出来——逐处手写会让三行的
+/// 宽度/间距各歪一点。
+pub(crate) fn spec_field_row(
+    label: &'static str,
+    hint: &'static str,
+    input: &Entity<InputState>,
+) -> AnyElement {
+    div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(
+            div()
+                .w(px(92.))
+                .flex_shrink_0()
+                .text_size(px(10.))
+                .text_color(rgb(colors::TEXT_SECONDARY()))
+                .child(label),
+        )
+        .child(div().flex_1().min_w_0().child(field_wrap(input)))
+        .child(
+            div()
+                .w(px(150.))
+                .flex_shrink_0()
+                .text_size(px(9.))
+                .text_color(rgb(colors::TEXT_TERTIARY()))
+                .child(hint),
+        )
+        .into_any_element()
+}
+
 /// 普通按钮（灰底）。
 fn button(
     id: impl Into<gpui_kit::ElementId>,
@@ -1326,4 +1805,141 @@ fn button_small(
         .child(label)
         .on_click(on_click)
         .into_any_element()
+}
+
+#[cfg(test)]
+mod spec_tests {
+    // 不用 `use super::*`：bin crate 里它会把模块树与巨大泛型拉进 `#[test]` 宏展开，
+    // 实测 rustc 直接 STATUS_STACK_OVERFLOW（gui-native/README.md 陷阱 22）。
+    use crate::pages::settings::models::{
+        compact_tokens, parse_model_specs, parse_spec_field, spec_key, write_spec_fields,
+        SPEC_FIELDS,
+    };
+    use crate::types::ModelSpecView;
+
+    fn cfg_with_model() -> serde_json::Value {
+        serde_json::json!({
+            "models": { "providers": [ {
+                "name": "deepseek",
+                "models": [ { "name": "deepseek-v4-flash", "capabilities": ["chat"] } ]
+            } ] }
+        })
+    }
+
+    #[test]
+    fn empty_or_blank_spec_field_means_no_override() {
+        // 留空 = 不覆盖该字段（后端 SpecOverrides 保持 None，交给内置表/默认值）
+        assert_eq!(parse_spec_field("上下文窗口", "").unwrap(), None);
+        assert_eq!(parse_spec_field("上下文窗口", "   ").unwrap(), None);
+        assert_eq!(parse_spec_field("上下文窗口", "\t\n ").unwrap(), None);
+    }
+
+    #[test]
+    fn positive_spec_field_parses_with_surrounding_space() {
+        assert_eq!(
+            parse_spec_field("上下文窗口", "128000").unwrap(),
+            Some(128_000)
+        );
+        assert_eq!(
+            parse_spec_field("上下文窗口", " 64000 ").unwrap(),
+            Some(64_000)
+        );
+    }
+
+    #[test]
+    fn zero_and_non_numeric_spec_fields_are_rejected() {
+        // 0 在前端就拒：后端以「整份配置」口径报错，落到「添加失败」里读不出哪一项
+        let err = parse_spec_field("单次输出上限", "0").unwrap_err();
+        assert!(err.contains("必须大于 0"), "err: {err}");
+        let err = parse_spec_field("单次输出上限", "abc").unwrap_err();
+        assert!(err.contains("需要正整数"), "err: {err}");
+        assert!(parse_spec_field("单次输出上限", "-1").is_err());
+    }
+
+    #[test]
+    fn write_spec_fields_inserts_and_removes() {
+        let mut cfg = cfg_with_model();
+        write_spec_fields(
+            &mut cfg,
+            "deepseek",
+            "deepseek-v4-flash",
+            (Some(200_000), Some(16_000), Some(184_000)),
+        )
+        .unwrap();
+        let model = &cfg["models"]["providers"][0]["models"][0];
+        assert_eq!(model["context_length"], 200_000);
+        assert_eq!(model["max_output_tokens"], 16_000);
+        assert_eq!(model["max_input_tokens"], 184_000);
+
+        // 全空 = 三项字段全部删除（回落自动解析），不留下 null 噪声键
+        write_spec_fields(
+            &mut cfg,
+            "deepseek",
+            "deepseek-v4-flash",
+            (None, None, None),
+        )
+        .unwrap();
+        let model = &cfg["models"]["providers"][0]["models"][0];
+        let object = model.as_object().unwrap();
+        for (field, label) in SPEC_FIELDS {
+            assert!(!object.contains_key(field), "{label}（{field}）应已删除");
+        }
+    }
+
+    #[test]
+    fn write_spec_fields_reports_missing_target() {
+        let mut cfg = cfg_with_model();
+        let err = write_spec_fields(&mut cfg, "nope", "m", (Some(1), None, None)).unwrap_err();
+        assert!(err.contains("没有提供商 nope"), "err: {err}");
+        let err =
+            write_spec_fields(&mut cfg, "deepseek", "nope", (Some(1), None, None)).unwrap_err();
+        assert!(err.contains("没有模型 nope"), "err: {err}");
+        let mut empty = serde_json::json!({});
+        assert!(write_spec_fields(&mut empty, "p", "m", (None, None, None)).is_err());
+    }
+
+    #[test]
+    fn parse_model_specs_skips_incomplete_entries() {
+        let body = serde_json::json!({
+            "model_specs": {
+                "deepseek/deepseek-v4-flash": {
+                    "context_length": 1000000,
+                    "max_output_tokens": 32000,
+                    "max_input_tokens": 968000
+                },
+                "openai/gpt-4o": { "context_length": 128000 }
+            }
+        });
+        let specs = parse_model_specs(Some(&body));
+        // 只拿到一项的条目不参与展示（三个数字是同一份预算）
+        assert_eq!(specs.len(), 1);
+        assert_eq!(
+            specs.get("deepseek/deepseek-v4-flash").copied(),
+            Some(ModelSpecView {
+                context: 1_000_000,
+                output: 32_000,
+                input: 968_000
+            })
+        );
+        // 没有 model_specs（老后端 / 拉取失败）→ 空表，调用方回退显式值
+        assert!(parse_model_specs(None).is_empty());
+        assert!(parse_model_specs(Some(&serde_json::json!({}))).is_empty());
+    }
+
+    #[test]
+    fn compact_tokens_folds_large_numbers() {
+        assert_eq!(compact_tokens(1_000_000), "1M");
+        assert_eq!(compact_tokens(2_000_000), "2M");
+        assert_eq!(compact_tokens(128_000), "128K");
+        assert_eq!(compact_tokens(8_192), "8192");
+        assert_eq!(compact_tokens(131_072), "131.1K");
+    }
+
+    #[test]
+    fn spec_key_matches_backend_convention() {
+        assert_eq!(
+            spec_key("deepseek", "deepseek-v4-flash"),
+            "deepseek/deepseek-v4-flash"
+        );
+    }
 }

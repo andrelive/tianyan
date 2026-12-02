@@ -128,6 +128,25 @@ impl MockVfs {
             .or_default()
             .push(ContextEntry::new_directory(entry_uri.clone()));
     }
+    /// 在指定目录下添加条目，并带一句 L0 摘要。
+    ///
+    /// `list` 原样返回 `ContextEntry`，所以技能附件清单能直接读到 `abstract_content`
+    /// 而不必逐条 `read_abstract`——本方法就是为那条路径提供可断言的测试数据。
+    pub fn add_entry_with_abstract(
+        &self,
+        dir_uri: &TianyanUri,
+        entry_uri: &TianyanUri,
+        abstract_text: &str,
+    ) {
+        let mut entry = ContextEntry::new_file(entry_uri.clone());
+        entry.abstract_content = Some(abstract_text.to_string());
+        self.entries
+            .write()
+            .unwrap()
+            .entry(dir_uri.to_string())
+            .or_default()
+            .push(entry);
+    }
 
     /// 设置指定 URI 的 exists() 返回值。
     pub fn set_exists(&self, uri: &TianyanUri, val: bool) {

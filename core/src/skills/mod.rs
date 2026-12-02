@@ -2,11 +2,21 @@
 //!
 //! 技能 = **方法论文档**（VFS `skill/` 命名空间），不是可执行单元：
 //!
-//! - **写**：技能由 bootstrap 预置（`planning`）与外部导入写入 VFS
-//!   `skill/{id}/`（content.md + abstract.md）。旧“GEPA 技能自学习引擎”
-//!   （`skills/learning`，~1100 行）已删除：全仓无生产消费方，且其
-//!   `apply_evaluation` 的 Deprecate 分支用 `write_content` **覆盖写**——
-//!   会把技能正文替换成弃用标记（销毁内容）。
+//! - **写**：技能由 bootstrap 预置（`planning`）与外部导入写入 VFS。两种形态并存：
+//!   - **真包**（业界 Agent Skills 形状）：`skill/{id}/SKILL.md`（入口正文）+
+//!     `skill/{id}/references/*`（附属文件，按需读）+ 根条目的 L0 摘要
+//!     （`skill/{id}`）——导入用 `tools-ops` 的 `skill_import --pack`；
+//!   - **单文档**（历史形态，现网存量）：正文直接存在 `skill/{id}` 节点上，
+//!     根条目同时承载 L0 摘要。
+//!
+//! 读侧 [`SkillManager::entry_uri`] 是两种形态的**唯一入口解析点**（真包优先读
+//! `SKILL.md`，否则读节点自身），[`SkillManager::list_attachments`] 给出真包的
+//! 附件清单——`call_skill` 据此把「入口正文 + 附件路径」一起交给模型，附件正文
+//! 按需 `vfs_read`（渐进披露第三层）。
+//!
+//! 旧“GEPA 技能自学习引擎”（`skills/learning`，~1100 行）已删除：全仓无生产消费方，
+//! 且其 `apply_evaluation` 的 Deprecate 分支用 `write_content` **覆盖写**——会把技能
+//! 正文替换成弃用标记（销毁内容）。
 //! - **读**：[`SkillManager`] 从 VFS 发现技能（L0 摘要）与读取内容（L2 详情）；
 //!   `call_skill` 工具直接读 VFS 返回内容，由 LLM 参考后自行用工具执行。
 //! - **质量评审：旧范式已退役**（ADR-049 期 4c）。历史上有「技能使用复审」契约
@@ -38,6 +48,14 @@
 mod manager;
 
 pub use manager::{SkillManager, SkillSummary};
+/// 技能 abstract 的字符上限（契约值，用于写入侧告警；**不做读取侧截断**）。
+/// 技能包入口文件名（真包形态：`skill/{id}/SKILL.md`）。
+///
+/// 与业界 Agent Skills 的目录约定一致（`SKILL.md` + `references/` + `scripts/`）：
+/// 入口承载方法论正文，附属文件按需读取。旧形态（正文直接存 `skill/{id}` 节点自身）
+/// 继续被 [`SkillManager::read_skill`] 兼容——现网 81 个技能全是那种形状，不做一次性切换。
+pub const SKILL_ENTRY_FILE: &str = "SKILL.md";
+
 /// 技能 abstract 的字符上限（契约值，用于写入侧告警；**不做读取侧截断**）。
 ///
 /// 技能清单**全量**进 system 前缀，每条 abstract 的前缀成本是**每轮都付**的。

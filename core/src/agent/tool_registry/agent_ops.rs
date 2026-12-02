@@ -305,6 +305,11 @@ impl ToolRegistry {
     /// 技能 = 方法论文档（VFS `skill/{id}/`），无执行语义——模型读到内容后
     /// 参考方法论自行用基础工具执行。planning 为预置技能（bootstrap 写入），
     /// GEPA 学习技能由进化引擎写入，两者同构。
+    ///
+    /// **技能包**（`skill/{id}/SKILL.md` + `references/` 等附属文件）：正文读入口，
+    /// 附属文件不进正文，而是以 `files: [{path, hint}]` 清单返回 + 一句 `hint`
+    /// 指路（模型按需 `vfs_read tianyan://skill/{id}/{path}`）。附件全量塞进结果
+    /// 会让一次 call_skill 花掉几十 K token（bevy-ecs 的 references 单文件就 12KB）。
     pub(crate) async fn execute_call_skill(
         &self,
         arguments: &str,
@@ -313,21 +318,41 @@ impl ToolRegistry {
         let vfs = self.vfs.as_ref().ok_or_else(|| {
             TianyanError::Custom(format!("tool: 执行失败：{}", "VFS not configured"))
         })?;
+        let manager = crate::skills::SkillManager::new(vfs.clone());
 
-        let uri = TianyanUri::new(ContextNamespace::Skill, vec![params.skill_id.clone()]);
-        if !vfs.exists(&uri).await.map_err(wrap_tool_error)? {
+        // 入口解析：真包读 `SKILL.md`，旧形态读节点自身（`SkillManager` 是唯一判据处）
+        let Some(uri) = manager
+            .entry_uri(&params.skill_id)
+            .await
+            .map_err(wrap_tool_error)?
+        else {
             return Err(TianyanError::Custom(format!(
                 "tool: 执行失败：技能 '{}' 不存在（VFS skill/ 命名空间下无此技能）",
                 params.skill_id
             )));
-        }
+        };
 
         let (abstract_text, detail) = tokio::join!(
             vfs.read_content(&uri, ContentLevel::Abstract),
             vfs.read_content(&uri, ContentLevel::Detail),
         );
-        let abstract_text = abstract_text.map_err(wrap_tool_error)?;
+        // 入口文件常常**没有自己的 L0**（导入器只写正文）——「该层从未写入」是
+        // 合法状态，回退读技能根的摘要；只有真正的存储故障才上抛。
+        let mut abstract_text = match abstract_text {
+            Ok(text) => text,
+            Err(e) if e.is_not_found() => String::new(),
+            Err(e) => return Err(wrap_tool_error(e)),
+        };
         let detail = detail.map_err(wrap_tool_error)?;
+
+        // 真包入口若没写自己的 L0（导入器可省），回退读技能根的摘要——L0 清单读的
+        // 就是根条目，两处口径一致才不会出现「清单有摘要、call_skill 空着」。
+        if abstract_text.trim().is_empty() {
+            let root = TianyanUri::new(ContextNamespace::Skill, vec![params.skill_id.clone()]);
+            if let Ok(root_abstract) = vfs.read_content(&root, ContentLevel::Abstract).await {
+                abstract_text = root_abstract;
+            }
+        }
 
         if detail.trim().is_empty() {
             return Err(TianyanError::Custom(format!(
@@ -336,10 +361,13 @@ impl ToolRegistry {
             )));
         }
 
-        // 记账：技能正文进了模型上下文（`touch_access` 契约）。与 `vfs_read`
-        // 读同一 uri 走的是同一个计数点——两条入口等价化的记账半边。
+        // 记账：技能正文进了模型上下文（`touch_access` 契约）。**记在技能根**
+        // （`skill/{id}`）而不是入口文件：技能面板与演化读的是根条目的
+        // `access_count`，`vfs_read tianyan://skill/{id}` 也记在根上——三处必须
+        // 同一 uri 口径，否则真包技能的调用统计永远是 0（被演化当成零调用）。
         // best effort：记账失败不影响读取结果。
-        if let Err(e) = vfs.touch_access(&uri).await {
+        let skill_root = TianyanUri::new(ContextNamespace::Skill, vec![params.skill_id.clone()]);
+        if let Err(e) = vfs.touch_access(&skill_root).await {
             tracing::debug!(error = %e, skill_id = %params.skill_id, "技能访问计数写入失败（跳过）");
         }
 
@@ -353,6 +381,39 @@ impl ToolRegistry {
             serde_json::Value::String(abstract_text),
         );
         data.insert("detail".to_string(), serde_json::Value::String(detail));
+
+        // 附属文件清单：只给路径 + 一句说明，正文按需读（渐进披露第三层）
+        let files = manager
+            .list_attachments(&params.skill_id)
+            .await
+            .map_err(wrap_tool_error)?;
+        if !files.is_empty() {
+            data.insert(
+                "files".to_string(),
+                serde_json::Value::Array(
+                    files
+                        .iter()
+                        .map(|f| {
+                            serde_json::json!({
+                                "path": f.path,
+                                "hint": f.hint,
+                                "uri": format!(
+                                    "tianyan://skill/{}/{}",
+                                    params.skill_id, f.path
+                                ),
+                            })
+                        })
+                        .collect(),
+                ),
+            );
+            data.insert(
+                "hint".to_string(),
+                serde_json::Value::String(
+                    "需要更多细节时用 vfs_read 读 files 里的 uri（按需加载，不占本轮预算）"
+                        .to_string(),
+                ),
+            );
+        }
         Ok(serde_json::Value::Object(data.into_iter().collect()))
     }
 

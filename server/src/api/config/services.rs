@@ -419,9 +419,8 @@ impl ConfigService {
         endpoint: &str,
         model_name: &str,
         capabilities: &[String],
+        spec: tianyan::model::spec::SpecOverrides,
     ) -> Result<(), ApiError> {
-        use tianyan::config::ModelCapability;
-
         let mut config = self.state.config().read().await.clone();
 
         // 查找或创建指定名称的 provider
@@ -468,27 +467,48 @@ impl ConfigService {
         }
 
         // 映射能力标签，未知标签忽略；空则默认 chat
-        let mut mapped: Vec<ModelCapability> = capabilities
-            .iter()
-            .filter_map(|c| match c.as_str() {
-                "chat" => Some(ModelCapability::Chat),
-                "vision" => Some(ModelCapability::Vision),
-                "text-embedding" => Some(ModelCapability::TextEmbedding),
-                "multimodal-embedding" => Some(ModelCapability::MultimodalEmbedding),
-                _ => None,
-            })
-            .collect();
-        if mapped.is_empty() {
-            mapped.push(ModelCapability::Chat);
-        }
-
-        provider.models.push(tianyan::config::ModelEntry {
-            name: model_name.to_string(),
-            capabilities: mapped,
-            ..Default::default()
-        });
+        provider
+            .models
+            .push(build_model_entry(model_name, capabilities, spec));
 
         self.persist_and_reload(config).await
+    }
+}
+
+/// 由添加请求构造模型条目（能力标签映射 + 可选规格覆盖）。
+///
+/// 能力标签映射规则：未知标签忽略；全部无法识别时默认 `chat`——模型至少要有一个
+/// 标签，否则 `ProviderConfig::validate` 会拒绝整份配置保存。
+///
+/// 规格三项由 [`tianyan::model::spec::SpecOverrides`] 原样落到条目上：`None` 保持
+/// 「不配置」，交给「显式 > 内置规格表 > 默认」的回退链路解析。
+fn build_model_entry(
+    model_name: &str,
+    capabilities: &[String],
+    spec: tianyan::model::spec::SpecOverrides,
+) -> tianyan::config::ModelEntry {
+    use tianyan::config::ModelCapability;
+
+    let mut mapped: Vec<ModelCapability> = capabilities
+        .iter()
+        .filter_map(|c| match c.as_str() {
+            "chat" => Some(ModelCapability::Chat),
+            "vision" => Some(ModelCapability::Vision),
+            "text-embedding" => Some(ModelCapability::TextEmbedding),
+            "multimodal-embedding" => Some(ModelCapability::MultimodalEmbedding),
+            _ => None,
+        })
+        .collect();
+    if mapped.is_empty() {
+        mapped.push(ModelCapability::Chat);
+    }
+    tianyan::config::ModelEntry {
+        name: model_name.to_string(),
+        capabilities: mapped,
+        context_length: spec.context_length,
+        max_output_tokens: spec.max_output_tokens,
+        max_input_tokens: spec.max_input_tokens,
+        ..Default::default()
     }
 }
 
@@ -520,6 +540,61 @@ mod tests {
             capabilities: vec![ModelCapability::Chat],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn test_build_model_entry_writes_optional_spec() {
+        // 带规格：三项原样落到条目上（`add-model` 请求里的平铺字段）
+        let spec = tianyan::model::spec::SpecOverrides {
+            context_length: Some(200_000),
+            max_output_tokens: Some(16_000),
+            max_input_tokens: Some(184_000),
+        };
+        let entry = build_model_entry("gpt-4o", &["chat".to_string()], spec);
+        assert_eq!(entry.name, "gpt-4o");
+        assert_eq!(entry.capabilities, vec![ModelCapability::Chat]);
+        assert_eq!(entry.context_length, Some(200_000));
+        assert_eq!(entry.max_output_tokens, Some(16_000));
+        assert_eq!(entry.max_input_tokens, Some(184_000));
+    }
+
+    #[test]
+    fn test_build_model_entry_without_spec_stays_none() {
+        // 不带规格：三项保持 None（= 交给内置规格表/默认值回退链路）
+        let entry = build_model_entry(
+            "custom-chat",
+            &["chat".to_string()],
+            tianyan::model::spec::SpecOverrides::default(),
+        );
+        assert!(entry.context_length.is_none());
+        assert!(entry.max_output_tokens.is_none());
+        assert!(entry.max_input_tokens.is_none());
+    }
+
+    #[test]
+    fn test_build_model_entry_maps_capabilities() {
+        // 已知标签逐个映射，未知标签忽略
+        let caps: Vec<String> = ["vision", "text-embedding", "multimodal-embedding", "bogus"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let entry = build_model_entry("m", &caps, tianyan::model::spec::SpecOverrides::default());
+        assert_eq!(
+            entry.capabilities,
+            vec![
+                ModelCapability::Vision,
+                ModelCapability::TextEmbedding,
+                ModelCapability::MultimodalEmbedding
+            ]
+        );
+
+        // 全部无法识别 → 默认 chat（否则 ProviderConfig::validate 会拒绝保存）
+        let entry = build_model_entry(
+            "m",
+            &["bogus".to_string()],
+            tianyan::model::spec::SpecOverrides::default(),
+        );
+        assert_eq!(entry.capabilities, vec![ModelCapability::Chat]);
     }
 
     #[test]

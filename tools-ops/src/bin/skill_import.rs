@@ -20,6 +20,27 @@
 //!
 //! 幂等：已存在的技能原地更新（content/abstract/向量），可重复运行；
 //! 单条失败不中止整批（失败项修复后重跑即可）。
+//!
+//! # 真包模式（`--pack`）
+//!
+//! 旧模式只导「入口正文 + 一句话摘要」，上游技能的 `references/`、`scripts/`、
+//! `assets/` 全被丢掉——而技能正文里明确写着「需要细节时读
+//! `references/xxx.md`」，模型照着去找却找不到（现网 158 条 skill 条目最深只到
+//! `skill/{id}/{file}`，子路径 0 条；1.1MB 附件全躺在仓里）。
+//!
+//! `--pack <id>`（可重复）/ `--pack-all` 把入口与附件合成**真包**写进 VFS：
+//!
+//! ```text
+//! skill/{id}/SKILL.md                    ← 入口正文（Detail）
+//! skill/{id}/references/*.md             ← 附件（Detail + 首行标题摘要 + 向量）
+//! skill/{id}/skill.json                  ← 元数据（name/description/来源）
+//! skill/{id}（根）                       ← L0 摘要（技能清单读它）
+//! ```
+//!
+//! 入口文件**不单独进向量**：根条目已用同一份正文建 overview 向量，再建一次只会
+//! 让检索重复命中同一个技能。附件各建一条（abstract = 首行标题，overview =
+//! 正文前 800 字），于是「查查询冲突调度」能命中 `references/queries-and-scheduling.md`
+//! 并回到它的技能。
 
 use std::path::{Path, PathBuf};
 
@@ -48,6 +69,16 @@ async fn run() -> Result<(), tianyan::TianyanError> {
     let args: Vec<String> = std::env::args().collect();
     let dry_run = args.iter().any(|a| a == "--dry-run");
     let verify_only = args.iter().any(|a| a == "--verify");
+    // 真包：`--pack <id>` 可重复；`--pack-all` = 所有存在 references 目录的技能
+    let mut pack_ids: Vec<String> = Vec::new();
+    for (i, a) in args.iter().enumerate() {
+        if a == "--pack" {
+            if let Some(id) = args.get(i + 1) {
+                pack_ids.push(id.clone());
+            }
+        }
+    }
+    let pack_all = args.iter().any(|a| a == "--pack-all");
     let data_dir_override: Option<PathBuf> = args
         .iter()
         .position(|a| a == "--data-dir")
@@ -65,6 +96,37 @@ async fn run() -> Result<(), tianyan::TianyanError> {
 
     if dry_run {
         println!("\ndry-run（只读预览）：不连接数据目录、不写入。");
+        if pack_all || !pack_ids.is_empty() {
+            // 纯文件系统统计：不连数据目录、不发嵌入请求
+            let refs_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("assets")
+                .join("import-skills-references");
+            let ids: Vec<String> = if pack_all {
+                let mut v: Vec<String> = std::fs::read_dir(&refs_root)
+                    .map(|rd| {
+                        rd.filter_map(|e| {
+                            e.ok().map(|e| e.file_name().to_string_lossy().to_string())
+                        })
+                        .filter(|n| src_dir.join(format!("{n}.md")).exists())
+                        .collect()
+                    })
+                    .unwrap_or_default();
+                v.sort();
+                v
+            } else {
+                pack_ids.clone()
+            };
+            println!("\n真包计划（{} 个技能）：", ids.len());
+            for id in &ids {
+                let dir = refs_root.join(id);
+                let files = if dir.is_dir() {
+                    collect_files(&dir).len()
+                } else {
+                    0
+                };
+                println!("  - {id}（入口 + 附件 {files} 个）");
+            }
+        }
         return Ok(());
     }
 
@@ -84,6 +146,13 @@ async fn run() -> Result<(), tianyan::TianyanError> {
                 "parallel-agent-orchestration",
             ),
             ("代码审查 双轴 气味基线", "code-review"),
+            // 真包自检：检索要能命中**附件**（不只是技能本身）。
+            // 判别力：附件若没进向量库（或没按 skill/{id}/references/... 落路径），
+            // 这条必红——它正是「导了 references 但模型永远搜不到」的回归守卫。
+            (
+                "Bevy 查询冲突与系统调度顺序",
+                "bevy-ecs/references/queries-and-scheduling.md",
+            ),
         ];
         let mut hit = 0usize;
         for (query, expect) in probes {
@@ -105,6 +174,67 @@ async fn run() -> Result<(), tianyan::TianyanError> {
             }
         }
         println!("  自检结果：{hit}/{} 命中", probes.len());
+        return Ok(());
+    }
+
+    // ── 真包模式（--pack / --pack-all）────────────────────────────────────
+    if pack_all || !pack_ids.is_empty() {
+        let refs_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("import-skills-references");
+        let ids: Vec<String> = if pack_all {
+            let mut v: Vec<String> = std::fs::read_dir(&refs_root)
+                .map_err(|e| {
+                    tianyan::TianyanError::Custom(format!(
+                        "skill_import: references 目录不可读：{}（{e}）",
+                        refs_root.display()
+                    ))
+                })?
+                .filter_map(|e| e.ok().map(|e| e.file_name().to_string_lossy().to_string()))
+                // 没有入口 md 的目录（`licenses` / `web` 之类）不是一个技能
+                .filter(|name| src_dir.join(format!("{name}.md")).exists())
+                .collect();
+            v.sort();
+            v
+        } else {
+            pack_ids.clone()
+        };
+        if ids.is_empty() {
+            return Err(tianyan::TianyanError::Custom(
+                "skill_import: 没有可导入的真包（--pack-all 时检查入口 md 是否存在）".to_string(),
+            ));
+        }
+        println!("真包导入：{} 个技能", ids.len());
+        let mut ok = 0usize;
+        let mut failed = 0usize;
+        for id in &ids {
+            match import_pack(&vfs, &src_dir, &refs_root, id).await {
+                Ok(r) => {
+                    ok += 1;
+                    println!(
+                        "[真包] {}：入口 {} 字符，附件 {} 个{}",
+                        r.id,
+                        r.entry_chars,
+                        r.files,
+                        if r.skipped.is_empty() {
+                            String::new()
+                        } else {
+                            format!("（跳过 {} 个非文本/空文件）", r.skipped.len())
+                        }
+                    );
+                }
+                Err(e) => {
+                    failed += 1;
+                    eprintln!("[失败] {id}：{e}（修复后重跑即可，幂等）");
+                }
+            }
+        }
+        println!("\n真包完成：{ok} 成功 / {failed} 失败");
+        if failed > 0 {
+            return Err(tianyan::TianyanError::Custom(format!(
+                "skill_import: {failed} 个真包导入失败"
+            )));
+        }
         return Ok(());
     }
 
@@ -165,6 +295,126 @@ async fn import_one(
         )));
     }
     Ok(existed)
+}
+
+/// 单个真包的导入结果。
+struct PackReport {
+    /// 技能 id。
+    id: String,
+    /// 入口正文的字符数。
+    entry_chars: usize,
+    /// 成功写入的附件数。
+    files: usize,
+    /// 跳过项（非文本 / 空文件），相对路径。
+    skipped: Vec<String>,
+}
+
+/// 把「入口 md + 上游附件目录」合成**真包**写进 VFS（幂等：重复运行原地更新）。
+///
+/// 三件事的分工（读侧对应 `SkillManager::entry_uri` 与 `list_attachments`）：
+/// - 根 `skill/{id}`：只放 L0 摘要 + overview 向量（技能清单与检索读它）；
+/// - 入口 `skill/{id}/SKILL.md`：只放正文（`read_skill` / `call_skill` 读它，
+///   **不单独建向量**，否则检索会重复命中同一个技能）；
+/// - 附件 `skill/{id}/{相对路径}`：正文 + 首行标题摘要 + overview 向量（检索能
+///   命中「查询冲突调度」这类细节，并回到它所属的技能）。
+async fn import_pack(
+    vfs: &VirtualFileSystemImpl,
+    src_dir: &Path,
+    refs_root: &Path,
+    id: &str,
+) -> Result<PackReport, tianyan::TianyanError> {
+    let entry_path = src_dir.join(format!("{id}.md"));
+    let entry_text = std::fs::read_to_string(&entry_path).map_err(|e| {
+        tianyan::TianyanError::Custom(format!(
+            "skill_import: 读不到入口 {}（{e}）",
+            entry_path.display()
+        ))
+    })?;
+    let source = parse_source(&entry_text, &format!("{id}.md"))?;
+
+    let root = TianyanUri::new(ContextNamespace::Skill, vec![source.id.clone()]);
+    if !vfs.exists(&root).await? {
+        vfs.create_directory(&root).await?;
+    }
+    vfs.write(&root, ContentLevel::Abstract, &source.abstract_text)
+        .await?;
+    vfs.update_summary_vectors(&root, &source.abstract_text, &source.content)
+        .await?;
+
+    let entry_uri = TianyanUri::new(
+        ContextNamespace::Skill,
+        vec![
+            source.id.clone(),
+            tianyan::skills::SKILL_ENTRY_FILE.to_string(),
+        ],
+    );
+    vfs.write(&entry_uri, ContentLevel::Detail, &source.content)
+        .await?;
+
+    let mut files = 0usize;
+    let mut skipped = Vec::new();
+    let skill_refs = refs_root.join(&source.id);
+    if skill_refs.is_dir() {
+        let mut paths = collect_files(&skill_refs);
+        paths.sort();
+        for path in paths {
+            let rel = path
+                .strip_prefix(&skill_refs)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            // 非 UTF-8（图片/字体/压缩包）与空文件不作为技能附件进 VFS
+            let text = match std::fs::read_to_string(&path) {
+                Ok(t) if !t.trim().is_empty() => t,
+                _ => {
+                    skipped.push(rel);
+                    continue;
+                }
+            };
+            let mut segments = vec![source.id.clone()];
+            segments.extend(rel.split('/').map(|s| s.to_string()));
+            let uri = TianyanUri::new(ContextNamespace::Skill, segments);
+            let title = first_heading(&text).unwrap_or_else(|| rel.clone());
+            vfs.write(&uri, ContentLevel::Detail, &text).await?;
+            vfs.write(&uri, ContentLevel::Abstract, &title).await?;
+            let overview: String = text.chars().take(800).collect();
+            vfs.update_summary_vectors(&uri, &title, &overview).await?;
+            files += 1;
+        }
+    }
+
+    Ok(PackReport {
+        id: source.id,
+        entry_chars: source.content.chars().count(),
+        files,
+        skipped,
+    })
+}
+
+/// 递归收集目录下的文件（不跟随符号链接）。
+fn collect_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            out.extend(collect_files(&path));
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+    out
+}
+
+/// 取正文首个标题行作为附件摘要（`## 查询与调度` → `查询与调度`）。
+fn first_heading(text: &str) -> Option<String> {
+    text.lines()
+        .map(str::trim)
+        .find(|line| line.starts_with('#'))
+        .map(|line| line.trim_start_matches('#').trim().to_string())
+        .filter(|s| !s.is_empty())
 }
 
 /// 加载源目录下全部 `*.md`（按文件名排序，稳定顺序）。

@@ -233,7 +233,12 @@ pub(crate) struct ModelRow {
     /// 能力标签原样（判定「能不能设为嵌入/视觉」要看它，字符串包含判定会误判
     /// ——`text-embedding` 也含 `embedding`，`multimodal-embedding` 同理）
     pub(crate) caps: Vec<String>,
+    /// **显式配置**的上下文窗口（`GET /config/models` 的 `context_length`；`None` = 未配置，
+    /// 规格由内置表/默认值决定）。展示用生效值见 [`ModelRow::spec`]。
     pub(crate) context: Option<u64>,
+    /// **生效**规格（`GET /config` 的 `model_specs["provider/model"]`，后端解析后的最终预算）；
+    /// 拉取失败或后端未下发时为 `None`（此时展示回退到 [`ModelRow::context`]）。
+    pub(crate) spec: Option<ModelSpecView>,
     /// 该模型自己声明的思考强度档位（`/config/models` 的 `reasoning_efforts`）。
     /// 空 = 不支持思考 → 输入区的「思考」选择器整体隐藏（对齐 vite `ThinkingSelect`）
     pub(crate) reasoning_efforts: Vec<String>,
@@ -243,6 +248,17 @@ pub(crate) struct ModelRow {
     pub(crate) is_embedding: bool,
     /// 是否为当前视觉首选模型（`preferences.vision` 命中）
     pub(crate) is_vision: bool,
+}
+/// 模型规格的**生效值**（后端 `ModelSpec` 的前端投影）。
+///
+/// 三个数字就是请求真正会用的预算：`context` 决定压缩阈值与占用百分比分母，
+/// `output` 是动态 `max_tokens` 的上限，`input` 是嵌入单次输入上限。设置页用它
+/// 作为「当前生效」展示与规格编辑器的预填值——用户看到的即实际生效的。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ModelSpecView {
+    pub(crate) context: u64,
+    pub(crate) output: u64,
+    pub(crate) input: u64,
 }
 
 /// 定时任务的间隔预设（秒；`0` = 自定义）。对齐 Web 版 `INTERVAL_PRESETS`。
@@ -372,6 +388,13 @@ pub(crate) enum SessionListRow {
         meta: String,
         /// 该会话正在跑的后台任务数（>0 显示红色角标）
         tasks: usize,
+        /// 该会话是否在等用户回答追问（`ask_user` 挂起）。
+        ///
+        /// 判据是 [`crate::ClientApp::session_awaiting_answer`]——当前会话看
+        /// `clarification`，切走过的会话看它自己那份 parked 快照。与顶部 Tab（1.3.1
+        /// 已删除）曾用
+        /// **同一份**判据：两处显示不一致比都不显示更糟。
+        awaiting: bool,
         selected: bool,
     },
     /// 列表底部折叠的「查看更多 (n)」行

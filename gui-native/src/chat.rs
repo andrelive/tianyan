@@ -455,7 +455,11 @@ impl ClientApp {
             .into_any_element()
     }
 
-    /// 左栏：头部（状态行 + 新建会话）+ 搜索框 + 时间线列表 + 底部文件视图入口。
+    /// 左栏：头部（状态行 + 新建会话）+ 搜索框 + 待创建会话行 + 时间线列表 +
+    /// 底部文件视图入口。
+    ///
+    /// 1.3.1 起这里是**唯一的会话导航**（右栏顶部 Tab 条已删）：切换、选中高亮、
+    /// 运行中/等待回答/任务角标全在行内，「待创建的新会话」在时间线上方单独一行。
     pub(crate) fn render_chat_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .w(px(colors::LIST_WIDTH))
@@ -536,6 +540,8 @@ impl ClientApp {
                 ),
             )
             // 会话列表：一条全局时间线（1.2.17 起不再按工作区分组）
+            // 待创建的新会话（已选工作区、还没发首条消息）住在时间线上方
+            .child(self.render_pending_session_row(cx))
             .child(
                 div()
                     .flex_1()
@@ -591,6 +597,91 @@ impl ClientApp {
             .into_any_element()
     }
 
+    /// 左栏顶部：待创建的新会话（`new_session_workspace`）那一行。
+    ///
+    /// 为什么需要它：新建会话在**发首条消息之前**服务端没有记录，左栏时间线里
+    /// 根本没有这一项。1.3.1 删掉顶部 Tab 条后，这张「虚拟会话」只能住在这里——
+    /// 否则用户点 `+` 选完目录、又切去别的会话，就再也找不回那个准备建在哪儿的会话。
+    ///
+    /// 三种状态与原顶部 Tab 一致：当前就停在它上面（高亮边框）、切走了（灰着但仍在）、
+    /// 点 × 丢弃所选目录（[`Self::dismiss_pending_session`]）。
+    fn render_pending_session_row(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(ws) = self.new_session_workspace.clone() else {
+            // 没有待创建会话 → 整行不出现（不占高度）
+            return div().into_any_element();
+        };
+        let is_cur = self.current_session.is_none();
+        div()
+            .px_2()
+            .pt_2()
+            .child(
+                div()
+                    .id("pending-session-row")
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .gap_1()
+                    .border_1()
+                    .border_color(rgb(if is_cur {
+                        colors::ACCENT()
+                    } else {
+                        colors::BORDER()
+                    }))
+                    .bg(rgb(if is_cur {
+                        colors::BG_TERTIARY()
+                    } else {
+                        colors::BG_PRIMARY()
+                    }))
+                    .text_size(px(12.))
+                    .text_color(rgb(if is_cur {
+                        colors::TEXT_PRIMARY()
+                    } else {
+                        colors::TEXT_SECONDARY()
+                    }))
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_color(rgb(colors::TEXT_TERTIARY()))
+                            .child("＋"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .overflow_hidden()
+                            .child(format!("新会话 · {}", group_label(&ws))),
+                    )
+                    .child(
+                        div()
+                            .id("pending-session-row-x")
+                            .px_1()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .child(
+                                svg()
+                                    .path(IconName::X.path())
+                                    .size(px(10.))
+                                    .text_color(rgb(colors::TEXT_TERTIARY())),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                // 不吞冒泡会顺带触发外层的「切回空态」
+                                cx.stop_propagation();
+                                this.dismiss_pending_session(cx);
+                            })),
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.activate_pending_session(Some(window), cx);
+                    })),
+            )
+            .into_any_element()
+    }
+
     /// 左栏空态：没有会话，或搜索没有命中。
     ///
     /// 两种空态必须分开说：前者要指路（点 `+` 选目录），后者要说明「是过滤没命中，
@@ -638,7 +729,12 @@ impl ClientApp {
         col.into_any_element()
     }
 
-    /// 右栏：会话 Tab 条 + 消息列 + 三条横幅 + 输入卡片 + 统计行。
+    /// 右栏：消息列 + 三条横幅 + 输入卡片 + 统计行。
+    ///
+    /// 1.3.1 起**没有顶部会话 Tab 条**：左栏已是一条全局时间线（切换、选中高亮、
+    /// 运行中/等待回答/任务角标全在行内），顶部再排一遍"打开的会话"只是把同一份
+    /// 信息说两次。待创建的新会话（服务端还没有记录）改住左栏顶部一行，
+    /// 见 [`Self::render_pending_session_row`]。
     pub(crate) fn render_chat_main(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .flex_1()
@@ -653,8 +749,6 @@ impl ClientApp {
                     .h_full()
                     .flex()
                     .flex_col()
-                    // 顶部：打开的会话 Tab 条（浏览器式；无 tab 时退回单行标题）
-                    .child(self.render_session_tabs(cx))
                     .child(self.render_message_column(cx))
                     .child(self.render_banners(cx))
                     .child(self.render_composer(cx))

@@ -357,6 +357,22 @@ impl ClientApp {
                 InputState::new(window, cx).placeholder("模型名（与上游一致，如 gpt-4o）")
             }),
             model_form_caps: Vec::new(),
+            model_form_context: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("上下文窗口（留空=自动，如 128000）")
+            }),
+            model_form_output: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("单次输出上限（留空=自动，如 16000）")
+            }),
+            model_form_input: cx.new(|cx| {
+                InputState::new(window, cx).placeholder("嵌入输入上限（留空=自动，仅嵌入模型）")
+            }),
+            editing_model_spec: None,
+            edit_spec_context: cx
+                .new(|cx| InputState::new(window, cx).placeholder("上下文窗口（如 128000）")),
+            edit_spec_output: cx
+                .new(|cx| InputState::new(window, cx).placeholder("单次输出上限（如 16000）")),
+            edit_spec_input: cx
+                .new(|cx| InputState::new(window, cx).placeholder("嵌入输入上限（仅嵌入模型）")),
             prov_form_open: false,
             prov_form_name: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("提供商名称（如 openai / ollama）")
@@ -801,7 +817,7 @@ impl ClientApp {
         // 轮状态是**会话级全局**事实（与 `handle_event` 里 `turn_state` 的记账同口径）：
         // 快照帧带的是权威值，不管是不是当前会话都要落到 `running_sessions`。
         // 漏了这一步的后果：别的会话在跑这件事只活在他自己那份 `parked` 快照里，
-        // 顶部 Tab / 左栏的活跃绿点点不亮（用户报的「顶部没有活跃提示」）。
+        // 左栏的活跃绿点/问号点不亮（当年报的是「顶部没有活跃提示」，顶部栏已删）。
         if running {
             self.running_sessions.insert(sid.clone());
         } else {
@@ -2049,7 +2065,7 @@ impl ClientApp {
                 sid
             }
         };
-        // 顶部 Tab 与「运行中」绿点：新会话首轮**没走过** `open_session`，
+        // 左栏的「运行中」绿点/问号：新会话首轮**没走过** `open_session`，
         // 不在这里补 Tab 的话顶部只剩一行标题，活跃提示无处显示。
         self.ensure_tab(&session_id);
         // 这一轮所属的会话立即订阅：服务端收到订阅会推一帧快照，断线后重连时

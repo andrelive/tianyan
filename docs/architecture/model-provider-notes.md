@@ -70,6 +70,8 @@
 
 > **第三级兜底**（`core/src/model/spec.rs:222-233`）：provider 前缀不匹配时**仅按模型名前缀**匹配，网关 provider（如 `opencode`）挂载知名模型（`deepseek-v4-flash`）也能命中规格（`spec.rs:520-528` 测试锁定）。
 
+> **设置页入口**（`gui-native/src/pages/settings/models.rs`）：设置 → 模型服务 → 模型行的「规格」按钮打开单实例编辑器，三个输入框按**生效值**（`GET /config` 的 `model_specs`）预填，保存走 `PUT /config`（读全量 → 只改该模型三项 → 整份写回，清空某项 = 删除该字段回落）；新增模型可在「新增模型」表单里直接填，对应 `POST /config/providers/add-model` 的可选字段（契约 `tianyan::model::spec::SpecOverrides`）。`from_entry_fields` 的语义是「任一字段有值 ⇒ 其余缺失字段取**全局默认** 32768 / 8192 / 8192」，不是查内置规格表。
+
 ### 1.5 思考强度档位声明（advisory）
 
 - 档位由**模型自己声明**：`ModelEntry.reasoning_efforts: Option<Vec<String>>`（`core/src/config/model.rs:245-247`）；`None` = 不支持思考（对话中不显示档位选择）；`"off"` 为内置语义（不附加参数）。

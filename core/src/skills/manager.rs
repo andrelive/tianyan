@@ -34,6 +34,19 @@ pub struct SkillManager {
     vfs: Arc<dyn VirtualFileSystem>,
 }
 
+/// 技能包内的一个附属文件（入口 `SKILL.md` 之外的一切）。
+///
+/// 它对应业界 Agent Skills 渐进披露的第三层：入口正文说「需要更多细节时读
+/// `references/xxx.md`」，模型据此按需 `vfs_read`。天演此前没有这一层——
+/// 导入器明确不导 references，正文里只剩一句指向本机绝对路径的注释。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkillAttachment {
+    /// 相对技能根的路径（如 `references/queries-and-scheduling.md`）。
+    pub path: String,
+    /// 一句话说明（该条目自己的 L0 摘要；空则由调用方按文件名兜底）。
+    pub hint: String,
+}
+
 impl SkillManager {
     /// 创建新的技能管理器。
     pub fn new(vfs: Arc<dyn VirtualFileSystem>) -> Self {
@@ -81,17 +94,84 @@ impl SkillManager {
 
     /// 读取技能完整内容（L2 详情）。
     ///
-    /// 返回 `None` 表示技能不存在（VFS 无该目录或内容为空）。
+    /// **入口解析顺序**（真包优先，旧形态兜底）：
+    /// 1. `skill/{id}/SKILL.md`（真包形态的入口文件）；
+    /// 2. `skill/{id}` 节点自身的 detail（旧形态：正文直接存在节点上）。
+    ///
+    /// 返回 `None` 表示技能不存在（两种入口都读不到内容）。
     pub async fn read_skill(&self, skill_id: &str) -> Result<Option<String>> {
-        let uri = TianyanUri::new(ContextNamespace::Skill, vec![skill_id.to_string()]);
-        if !self.vfs.exists(&uri).await? {
+        let uri = self.entry_uri(skill_id).await?;
+        let Some(uri) = uri else {
             return Ok(None);
-        }
+        };
         let content = self.vfs.read_content(&uri, ContentLevel::Detail).await?;
         if content.trim().is_empty() {
             return Ok(None);
         }
         Ok(Some(content))
+    }
+
+    /// 解析技能的**入口** URI：真包读 `SKILL.md`，旧形态读节点自身。
+    ///
+    /// 三种情况都返回 `Ok(None)`：技能根本不存在、入口文件不存在且节点自身也没内容。
+    /// 判据只看"能不能读到正文"，不看目录标志位——现网单文件与目录两种形态并存，
+    /// 按 `is_directory` 分流会漏掉一半（这是 `list_available_skills` 当年踩过的坑）。
+    pub async fn entry_uri(&self, skill_id: &str) -> Result<Option<TianyanUri>> {
+        let root = TianyanUri::new(ContextNamespace::Skill, vec![skill_id.to_string()]);
+        if !self.vfs.exists(&root).await? {
+            return Ok(None);
+        }
+        let entry = TianyanUri::new(
+            ContextNamespace::Skill,
+            vec![
+                skill_id.to_string(),
+                crate::skills::SKILL_ENTRY_FILE.to_string(),
+            ],
+        );
+        if self.vfs.exists(&entry).await? {
+            return Ok(Some(entry));
+        }
+        Ok(Some(root))
+    }
+
+    /// 列出技能包里的附属文件（入口之外的一切子条目）。
+    ///
+    /// 只下探一层分组目录（`references/`、`scripts/`、`assets/` 这类）：技能包的
+    /// 结构约定就是「入口 + 若干分组」，再深既没有约定也没有收益。
+    ///
+    /// `hint` 取子条目自己的 L0 摘要（`ContextEntry::abstract_content`，`list`
+    /// 已经把它带回来，不需要再逐条读一次）。旧形态技能没有子条目 → 返回空表。
+    pub async fn list_attachments(&self, skill_id: &str) -> Result<Vec<SkillAttachment>> {
+        let root = TianyanUri::new(ContextNamespace::Skill, vec![skill_id.to_string()]);
+        if !self.vfs.exists(&root).await? {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for entry in self.vfs.list(&root).await? {
+            let name = entry.uri().path().last().cloned().unwrap_or_default();
+            if name.is_empty() || name == crate::skills::SKILL_ENTRY_FILE {
+                continue;
+            }
+            if entry.metadata.is_directory {
+                for child in self.vfs.list(entry.uri()).await? {
+                    let child_name = child.uri().path().last().cloned().unwrap_or_default();
+                    if child_name.is_empty() {
+                        continue;
+                    }
+                    out.push(SkillAttachment {
+                        path: format!("{name}/{child_name}"),
+                        hint: child.abstract_content.clone().unwrap_or_default(),
+                    });
+                }
+            } else {
+                out.push(SkillAttachment {
+                    path: name,
+                    hint: entry.abstract_content.clone().unwrap_or_default(),
+                });
+            }
+        }
+        out.sort_by(|a, b| a.path.cmp(&b.path));
+        Ok(out)
     }
 
     /// 归档技能（软删除）：`skill/{id}` → `skill/_archive/{id}`。
@@ -194,6 +274,121 @@ mod tests {
 
         let missing = manager.read_skill("not_exist").await.unwrap();
         assert!(missing.is_none(), "不存在的技能应返回 None");
+    }
+
+    /// 构造 `tianyan://skill/...` URI（测试内简写）。
+    fn uri(segments: &[&str]) -> TianyanUri {
+        TianyanUri::new(
+            ContextNamespace::Skill,
+            segments.iter().map(|s| s.to_string()).collect(),
+        )
+    }
+
+    /// 真包形态：入口 `SKILL.md` 优先于节点自身正文。
+    ///
+    /// 判别力：若 `read_skill` 退回「只读 `skill/{id}` 节点」，本用例立刻变红——
+    /// 那正是真包导入后正文读不到的原因（内容写在 `SKILL.md` 上）。
+    #[tokio::test]
+    async fn test_read_skill_prefers_entry_file() {
+        let skill_root = uri(&[]);
+        let dir = uri(&["pack-skill"]);
+        let entry = uri(&["pack-skill", crate::skills::SKILL_ENTRY_FILE]);
+        let mock = MockVfs::new();
+        mock.add_directory(&skill_root, &dir);
+        mock.add_entry(&dir, &entry);
+        mock.set_content(&dir, ContentLevel::Detail, "# 旧形态正文（不该被读到）");
+        mock.set_content(&entry, ContentLevel::Detail, "# 入口正文");
+        let vfs: Arc<dyn VirtualFileSystem> = Arc::new(mock);
+
+        let manager = SkillManager::new(vfs);
+        assert_eq!(
+            manager
+                .entry_uri("pack-skill")
+                .await
+                .unwrap()
+                .map(|u| u.to_string()),
+            Some("tianyan://skill/pack-skill/SKILL.md".to_string())
+        );
+        assert_eq!(
+            manager.read_skill("pack-skill").await.unwrap().as_deref(),
+            Some("# 入口正文")
+        );
+    }
+
+    /// 旧形态（正文存节点自身）仍可读：现网 81 个技能都是这种形状。
+    #[tokio::test]
+    async fn test_read_skill_falls_back_to_node_body() {
+        let dir = uri(&["legacy-skill"]);
+        let mock = MockVfs::new();
+        mock.set_content(&dir, ContentLevel::Detail, "# 节点正文");
+        let vfs: Arc<dyn VirtualFileSystem> = Arc::new(mock);
+
+        let manager = SkillManager::new(vfs);
+        assert_eq!(
+            manager
+                .entry_uri("legacy-skill")
+                .await
+                .unwrap()
+                .map(|u| u.to_string()),
+            Some("tianyan://skill/legacy-skill".to_string())
+        );
+        assert_eq!(
+            manager.read_skill("legacy-skill").await.unwrap().as_deref(),
+            Some("# 节点正文")
+        );
+    }
+
+    /// 附件清单：入口被排除，分组目录下探一层，hint 取子条目的 L0 摘要。
+    #[tokio::test]
+    async fn test_list_attachments_excludes_entry_and_walks_groups() {
+        let skill_root = uri(&[]);
+        let dir = uri(&["bevy-ecs"]);
+        let entry = uri(&["bevy-ecs", crate::skills::SKILL_ENTRY_FILE]);
+        let refs_dir = uri(&["bevy-ecs", "references"]);
+        let ref_file = uri(&["bevy-ecs", "references", "queries-and-scheduling.md"]);
+        let loose_file = uri(&["bevy-ecs", "NOTES.md"]);
+        let mock = MockVfs::new();
+        mock.add_directory(&skill_root, &dir);
+        mock.add_directory(&dir, &refs_dir);
+        mock.add_entry(&dir, &entry);
+        mock.add_entry_with_abstract(&dir, &loose_file, "散落的备注");
+        mock.add_entry_with_abstract(&refs_dir, &ref_file, "查询冲突与调度的深入细节");
+        let vfs: Arc<dyn VirtualFileSystem> = Arc::new(mock);
+
+        let manager = SkillManager::new(vfs);
+        let files = manager.list_attachments("bevy-ecs").await.unwrap();
+        assert_eq!(
+            files,
+            vec![
+                SkillAttachment {
+                    path: "NOTES.md".to_string(),
+                    hint: "散落的备注".to_string(),
+                },
+                SkillAttachment {
+                    path: "references/queries-and-scheduling.md".to_string(),
+                    hint: "查询冲突与调度的深入细节".to_string(),
+                },
+            ],
+            "入口 SKILL.md 不应出现在附件里，分组目录应下探一层"
+        );
+    }
+
+    /// 旧形态技能没有子条目 → 附件清单为空（不报错、不影响 call_skill）。
+    #[tokio::test]
+    async fn test_list_attachments_empty_for_legacy_skill() {
+        let dir = uri(&["legacy-skill"]);
+        let mock = MockVfs::new();
+        mock.set_content(&dir, ContentLevel::Detail, "# 节点正文");
+        let vfs: Arc<dyn VirtualFileSystem> = Arc::new(mock);
+
+        let manager = SkillManager::new(vfs);
+        assert!(manager
+            .list_attachments("legacy-skill")
+            .await
+            .unwrap()
+            .is_empty());
+        // 技能根本不存在时同样返回空表
+        assert!(manager.list_attachments("nope").await.unwrap().is_empty());
     }
 
     /// 回归测试：**文件形态**技能（`skill/{id}` 是文件）同样要被列出。

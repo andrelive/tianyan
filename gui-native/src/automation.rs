@@ -239,10 +239,12 @@ impl ClientApp {
                     ws,
                     meta,
                     tasks,
+                    awaiting,
                     selected,
                 } => serde_json::json!({
                     "kind": "session", "id": id, "title": title,
                     "ws": ws, "meta": meta, "tasks": tasks, "selected": selected,
+                    "awaiting": awaiting,
                 }),
                 SessionListRow::More { hidden } => serde_json::json!({
                     "kind": "more", "hidden": hidden,
@@ -377,16 +379,25 @@ impl ClientApp {
                     // 只能靠它区分「一直连着」与「断过又接上」。
                     "epoch": self.stream_epoch,
                 },
-                // 顶部会话 Tab（浏览器式）：断言「点 × 有没有真的关掉」只能看这里
-                // —— 实测的 bug 正是「close_tab 删掉、冒泡又把 id 加回来」。
+                // 打开的会话集合。1.3.1 删掉了顶部 Tab 条，它不再有渲染消费者，
+                // 只服务内部 LRU（parked 快照上限）与 `close_tab`；保留字段是为了
+                // 「关闭会话」这条自动化路径仍可断言。
                 "tabs": self.open_tabs.clone(),
+                // 左栏顶部的「＋ 新会话 · 目录」行（原虚拟 Tab）：`active` = 当前就
+                // 停在它上面（高亮）。判据与渲染同源（`new_session_workspace`）。
+                "pending_session": self.new_session_workspace.as_ref().map(|ws| {
+                    serde_json::json!({
+                        "workspace": ws,
+                        "active": self.current_session.is_none(),
+                    })
+                }),
                 // 虚拟 tab（未开始的新会话）是否显示。它与渲染用**同一个判据**
                 // （`new_session_workspace.is_some()`）——这张 tab 的全部身份就是这个
                 // 字段，不进 `open_tabs`（服务端还没有这条会话记录）。
                 "pending_tab_visible": self.new_session_workspace.is_some(),
-                // Tab 上的活跃标（对齐 vite `SessionTabBar`）：运行中 / 等待回答 /
-                // 名下后台任务数。与左栏绿点**同源**（`running_sessions`）——
-                // 「顶部没有活跃提示」那条只能靠这里断言。
+                // 活跃标（运行中 / 等待回答 / 名下后台任务数）：左栏行的问号与绿点、
+                // 以及原顶部 Tab 用的是**同一份**判据（`running_sessions` +
+                // `session_awaiting_answer`）。
                 "tab_marks": self
                     .open_tabs
                     .iter()
@@ -890,6 +901,11 @@ impl ClientApp {
                     "is_embedding": m.is_embedding,
                     "is_vision": m.is_vision,
                     "caps": &m.caps,
+                    // 生效规格（后端 model_specs 解析结果）：ctx/out/in 三项，
+                    // 拿不到时是 null（此时行内展示回退到显式 context）
+                    "spec": m.spec.map(|s| serde_json::json!({
+                        "context": s.context, "output": s.output, "input": s.input,
+                    })),
                 })).collect::<Vec<_>>(),
                 "providers": self.providers.iter().map(|p| serde_json::json!({
                     "name": &p.name, "endpoint": &p.endpoint,
@@ -903,7 +919,17 @@ impl ClientApp {
                     "provider": &self.model_form_provider,
                     "name": self.model_form_name.read(cx).value().to_string(),
                     "caps": &self.model_form_caps,
+                    "context": self.model_form_context.read(cx).value().to_string(),
+                    "output": self.model_form_output.read(cx).value().to_string(),
+                    "input": self.model_form_input.read(cx).value().to_string(),
                 },
+                // 规格编辑器（单实例）：打开时给出目标模型与三个输入框的当前文本
+                "spec_editor": self.editing_model_spec.as_ref().map(|(p, m)| serde_json::json!({
+                    "provider": p, "model": m,
+                    "context": self.edit_spec_context.read(cx).value().to_string(),
+                    "output": self.edit_spec_output.read(cx).value().to_string(),
+                    "input": self.edit_spec_input.read(cx).value().to_string(),
+                })),
                 "prov_form_open": self.prov_form_open,
                 "delete_confirm": self.delete_confirm.as_ref().map(|(k, p, m)| serde_json::json!({
                     "kind": k, "provider": p, "model": m,
@@ -1659,9 +1685,44 @@ impl ClientApp {
                         }
                         cx.notify();
                     }
-                    other => return Err(format!("field 只能是 name / provider / cap：{other}")),
+                    "context" => {
+                        let entity = self.model_form_context.clone();
+                        self.set_input_text(entity, value, cx)?;
+                    }
+                    "output" => {
+                        let entity = self.model_form_output.clone();
+                        self.set_input_text(entity, value, cx)?;
+                    }
+                    "input" => {
+                        let entity = self.model_form_input.clone();
+                        self.set_input_text(entity, value, cx)?;
+                    }
+                    other => {
+                        return Err(format!(
+                            "field 只能是 name / provider / cap / context / output / input：{other}"
+                        ))
+                    }
                 }
             }
+            // ---- 模型规格编辑（上下文窗口 / 输出上限 / 嵌入输入上限）----
+            "model_spec_edit" => {
+                let provider = arg_str(cmd, "provider")?;
+                let model = arg_str(cmd, "model")?;
+                self.open_model_spec_editor(provider, model, cx);
+            }
+            "model_spec_set" => {
+                let field = arg_str(cmd, "field")?;
+                let value = arg_str(cmd, "value")?;
+                let entity = match field.as_str() {
+                    "context" => self.edit_spec_context.clone(),
+                    "output" => self.edit_spec_output.clone(),
+                    "input" => self.edit_spec_input.clone(),
+                    other => return Err(format!("field 只能是 context / output / input：{other}")),
+                };
+                self.set_input_text(entity, value, cx)?;
+            }
+            "model_spec_reset" => self.reset_model_spec(cx),
+            "model_spec_save" => self.save_model_spec(cx),
             "model_add" => self.add_model_to_provider(cx),
             "model_remove" => {
                 let provider = arg_str(cmd, "provider")?;

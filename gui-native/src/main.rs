@@ -93,7 +93,9 @@ pub(crate) const MAX_LOADED_MESSAGES: usize = 600;
 pub(crate) const SESSIONS_INITIAL_VISIBLE: usize = 12;
 /// 「查看更多」单次要展开的条数（`SESSIONS_LOAD_STEP`）
 pub(crate) const SESSIONS_LOAD_STEP: usize = 10;
-/// 顶部会话 Tab 上限（超出丢弃最早打开的；当前会话永不被丢）
+/// 已打开会话集合上限（超出丢弃最早打开的；当前会话永不被丢）。
+///
+/// 1.3.1 删掉顶部 Tab 条后不再渲染，但集合本身仍决定 parked 快照的 LRU 上限。
 pub(crate) const MAX_SESSION_TABS: usize = 8;
 
 /// 逐帧探针快照：`(item_ix, offset_in_item, 消息条数, 列表项数, 视口高, 上滚标志)`。
@@ -672,6 +674,24 @@ struct ClientApp {
     pub(crate) model_form_name: Entity<InputState>,
     /// 新增模型表单：能力标签（kebab-case，可多选）
     pub(crate) model_form_caps: Vec<&'static str>,
+    /// 新增模型表单：上下文窗口（留空 = 不覆盖，走内置规格表/默认值）
+    pub(crate) model_form_context: Entity<InputState>,
+    /// 新增模型表单：单次输出上限（留空 = 不覆盖）
+    pub(crate) model_form_output: Entity<InputState>,
+    /// 新增模型表单：嵌入输入上限（留空 = 不覆盖，仅嵌入模型有意义）
+    pub(crate) model_form_input: Entity<InputState>,
+    /// 正在编辑规格的模型：`(provider, model)`；`None` = 未打开规格编辑器
+    ///
+    /// 与 [`Self::editing_provider`] 同款「单实例编辑器」：GPUI 的编辑态是**实体**，
+    /// 而 render 是 `&self`（不能就地 `cx.new`），所以三个输入框按静态字段建一次，
+    /// 同一时刻只编辑一个模型的规格（打开另一个即换目标并重新预填）。
+    pub(crate) editing_model_spec: Option<(String, String)>,
+    /// 规格编辑器：上下文窗口
+    pub(crate) edit_spec_context: Entity<InputState>,
+    /// 规格编辑器：单次输出上限
+    pub(crate) edit_spec_output: Entity<InputState>,
+    /// 规格编辑器：嵌入输入上限
+    pub(crate) edit_spec_input: Entity<InputState>,
     /// 新增提供商表单是否展开
     pub(crate) prov_form_open: bool,
     /// 新增提供商表单：名称

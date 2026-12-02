@@ -5,6 +5,85 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.1] - 2026-12-02
+
+### Added
+
+- **设置页恢复模型规格编辑**（上下文窗口 / 单次输出上限 / 嵌入输入上限）：每个模型行加
+  「规格」按钮，打开单实例编辑器（与「编辑提供商」同款）。编辑器按**生效值**
+  （`GET /config` 的 `model_specs`）预填三项，下方显示「当前生效：ctx · out · in」；
+  留空 = 该字段不覆盖（回落内置规格表 / 默认值），「恢复自动（清空三项）」一键清空。
+  模型行 meta 也从原始配置值改为显示生效值（`ctx 1M · out 32K`）。
+- **新增模型时可直接填规格**：`POST /api/v1/config/providers/add-model` 现在接收平铺的
+  `context_length` / `max_output_tokens` / `max_input_tokens`（新契约
+  `tianyan::model::spec::SpecOverrides`，三项独立可选，全空 = 不覆盖任何字段）。
+- **自动化端口**：`models_page.models[].spec`、`models_page.spec_editor`；动作
+  `model_spec_edit` / `model_spec_set` / `model_spec_reset` / `model_spec_save`，
+  `model_form_set` 的 `field` 新增 `context` / `output` / `input`。
+
+- **技能包形态**：一个技能可以是**子树**而不再只能是单文档 ——
+  `skill/{id}/SKILL.md`（入口正文）+ `skill/{id}/references/*`（附属文件）+
+  根条目 `skill/{id}`（L0 摘要）。导入用 `tools-ops` 的
+  `skill_import --pack <id>` / `--pack-all`（整包搬运，不再要求源文件预先改写成
+  中间形态；附件摘要取首行标题、正文前 800 字进 overview 向量）。
+- **`call_skill` 返回附件清单**：结果新增 `files: [{path, hint, uri}]` 与一句
+  `hint` 指路（`vfs_read` 那条 uri）。附件正文**不塞进结果**——`bevy-ecs` 的单个
+  references 就 12.5KB，一次 call_skill 全带上会吃掉几十 K token。这是渐进披露的
+  第三层：入口正文 → （模型判断需要细节）→ 按需读附件。
+- **`--verify` 增加真包检索自检**：查询「Bevy 查询冲突与系统调度顺序」必须命中
+  `bevy-ecs/references/queries-and-scheduling.md`（守卫「导了 references 但模型
+  永远搜不到」）。
+
+### Changed
+
+- **删掉右栏顶部的会话 Tab 条**：左栏 1.2.17 起已是一条全局时间线（切换 / 选中高亮 /
+  运行中绿点 / 任务角标都在行内），顶部再排一遍「打开的会话」等于把同一份信息说两次，
+  还白占一行高度。删除后右栏从消息列开始；会话标题与状态一律在左栏那一行读。
+  原 Tab 条独有的两件事各有落点：**待创建的新会话**（已选工作区、还没发首条消息 →
+  服务端此刻没有这条记录，左栏时间线里根本不存在的「虚拟会话」）改为左栏顶部一行
+  「＋ 新会话 · 目录」（点它切回空态、× 丢弃所选目录）；**关闭 tab**（只是从 tab 条
+  移除、不删会话，价值本就低）随栏一起消失。`open_tabs` 集合保留——它现在只服务
+  parked 快照的 LRU 上限与 `close_tab`，不再有渲染消费者。
+- **左栏会话行补上「等待回答」问号**（用户报「原来 `ask_user` 在左侧有问号标识，现在
+  左侧没有了，只有顶部有」）：判据一直是同一份 `session_awaiting_answer`（当前会话看
+  `clarification`，切走过的会话看它自己那份 parked 快照），只是行结构里从来没这个字段。
+  优先级与顶部栏同序：**等待回答 > 运行中**（等待回答要人动手，比"它在跑"更该被看见）。
+
+- `SkillManager` 新增两个读侧入口：`entry_uri`（真包优先 `SKILL.md`，旧形态读
+  节点自身——两种形态并存的**唯一**判据处）与 `list_attachments`（排除入口文件、
+  下探一层分组目录、`hint` 取子条目的 L0 摘要）。
+- `call_skill` 的访问计数记为**技能根**（`skill/{id}`）而不是入口文件：技能面板与
+  演化任务读的都是根条目的 `access_count`，记在入口会让真包技能永远显示「零调用」。
+
+### Fixed
+
+- **模型配置里「上下文长度 / 输入输出限制」在设置页没有任何入口**：Web 端（`gui-vite`）
+  的模型行原本有三个输入框，2026-11 Web 端退役时随目录一起消失，native 重写只保留了
+  「显示 ctx 数字」。后端配置结构、`> 0` 校验、`显式 > 内置规格表 > 默认` 的解析链路、
+  动态 `max_tokens` 与压缩窗口联动全部在位，缺的只是编辑入口。
+- **「只填一项会静默砍掉其余两项」的坑**：`from_entry_fields` 的语义是「任一字段有值 ⇒
+  其余缺失字段取全局默认（32768 / 8192 / 8192）」，所以只改窗口会把输出上限从内置表的
+  32K 砍到 8K。编辑器改为**按生效值预填、保存时三项一起写**，用户改哪项就只改哪项。
+  回归：`pages::settings::models::spec_tests` 8 条（`write_spec_fields` 增删 / 部分规格
+  解析 / 生效值解析跳过不完整条目）、`model::spec` 2 条（`SpecOverrides` 序列化与部分
+  反序列化）、`config::services` 3 条（`build_model_entry` 写入规格 / 空规格保持 None /
+  能力标签映射）。
+
+### Known issues
+
+- 真包技能暂**不支持归档**：`move_entry` 只迁移顶层条目、遇到含子条目的目录直接
+  拒绝（`tianyan://skill/_archive/{id}` 迁移会 conflict）。归档真包需要把它扩展为
+  递归迁移。
+
+### 验证
+
+- 单测：`skills::manager` 4 条（入口优先 / 旧形态回退 / 附件清单 / 空表）+
+  `call_skill` 3 条（附件清单 / 旧形态无 files 字段 / 记账口径）。**注入旧行为后
+  恰好对应测试变红**，其余保持绿。
+- 真机（隔离数据目录）：`bevy-ecs` 真包导入 —— 入口 10,281 字符 + 附件 12,545 字符，
+  落库 4 条（根 / SKILL.md / references 目录 / 附件），语义检索命中附件（score 0.771，
+  技能根 0.660）。
+
 ## [1.3.0] - 2026-12-01
 
 ### Changed

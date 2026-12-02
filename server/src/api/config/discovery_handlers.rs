@@ -107,6 +107,12 @@ pub struct AddProviderModelRequest {
     /// 能力标签（前端回传的扫描结果）。
     #[serde(default)]
     pub capabilities: Vec<String>,
+    /// 规格覆盖（上下文窗口 / 输出上限 / 嵌入输入上限，三项可选）。
+    ///
+    /// 平铺在请求体顶层（`flatten`），缺省或传空对象 = 不覆盖任何字段，
+    /// 规格完全由「内置规格表 → 全局默认值」回退链路决定。
+    #[serde(default, flatten)]
+    pub spec: tianyan::model::spec::SpecOverrides,
 }
 
 /// OpenAI 兼容 `/models` 的响应结构。
@@ -450,6 +456,7 @@ pub async fn add_provider_model(
             &request.endpoint,
             &request.model_name,
             &request.capabilities,
+            request.spec,
         )
         .await
         .map(|_| {

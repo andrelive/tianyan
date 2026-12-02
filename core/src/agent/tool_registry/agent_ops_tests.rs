@@ -489,6 +489,120 @@ async fn test_call_skill_reads_vfs_content() {
     assert!(result["detail"].as_str().unwrap().contains("只读研究"));
 }
 
+/// 技能包：正文读入口 `SKILL.md`，附属文件以**清单**返回（不塞进正文）。
+///
+/// 判别力：若 `execute_call_skill` 退回「只读 `skill/{id}` 节点」，`detail` 会是
+/// 旧形态正文、`files` 为空——本用例两条断言同时红。
+#[tokio::test]
+async fn test_call_skill_pack_returns_attachment_manifest() {
+    let vfs = Arc::new(crate::test_utils::MockVfs::new());
+    let skill_root = TianyanUri::new(ContextNamespace::Skill, vec![]);
+    let root = TianyanUri::new(ContextNamespace::Skill, vec!["bevy-ecs".to_string()]);
+    let entry = TianyanUri::new(
+        ContextNamespace::Skill,
+        vec!["bevy-ecs".to_string(), "SKILL.md".to_string()],
+    );
+    let refs = TianyanUri::new(
+        ContextNamespace::Skill,
+        vec!["bevy-ecs".to_string(), "references".to_string()],
+    );
+    let ref_file = TianyanUri::new(
+        ContextNamespace::Skill,
+        vec![
+            "bevy-ecs".to_string(),
+            "references".to_string(),
+            "queries-and-scheduling.md".to_string(),
+        ],
+    );
+    vfs.add_directory(&skill_root, &root);
+    vfs.add_directory(&root, &refs);
+    vfs.add_entry(&root, &entry);
+    vfs.add_entry_with_abstract(&refs, &ref_file, "查询冲突与调度的深入细节");
+    vfs.set_content(
+        &root,
+        ContentLevel::Abstract,
+        "Bevy ECS：组件、Query/Commands、调度",
+    );
+    vfs.set_content(
+        &entry,
+        ContentLevel::Detail,
+        "# Bevy ECS\n\nRead `references/queries-and-scheduling.md` for details",
+    );
+    let registry = ToolRegistry::new(default_strict_policy()).with_vfs(vfs);
+
+    let result = registry
+        .execute_call_skill(r#"{"skill_id":"bevy-ecs"}"#)
+        .await
+        .unwrap();
+    assert!(result["detail"].as_str().unwrap().contains("# Bevy ECS"));
+    // 入口没写自己的 L0 → 回退技能根摘要（与 L0 清单同一口径）
+    assert!(result["abstract"].as_str().unwrap().contains("Bevy ECS"));
+    let files = result["files"].as_array().expect("真包必须带回附件清单");
+    assert_eq!(files.len(), 1, "入口本身不得算附件");
+    assert_eq!(
+        files[0]["path"].as_str().unwrap(),
+        "references/queries-and-scheduling.md"
+    );
+    assert_eq!(
+        files[0]["hint"].as_str().unwrap(),
+        "查询冲突与调度的深入细节"
+    );
+    assert_eq!(
+        files[0]["uri"].as_str().unwrap(),
+        "tianyan://skill/bevy-ecs/references/queries-and-scheduling.md"
+    );
+    assert!(
+        result["hint"].as_str().unwrap().contains("vfs_read"),
+        "必须指路怎么读附件"
+    );
+}
+
+/// 旧形态技能（无子条目）不产生 `files` / `hint` 字段：结果形状保持向后兼容。
+#[tokio::test]
+async fn test_call_skill_legacy_skill_has_no_files_field() {
+    let vfs = Arc::new(crate::test_utils::MockVfs::new());
+    let skill_uri = TianyanUri::new(ContextNamespace::Skill, vec!["planning".to_string()]);
+    vfs.set_content(&skill_uri, ContentLevel::Abstract, "计划阶段软约束");
+    vfs.set_content(&skill_uri, ContentLevel::Detail, "# 计划阶段\n\n只读研究");
+    let registry = ToolRegistry::new(default_strict_policy()).with_vfs(vfs);
+
+    let result = registry
+        .execute_call_skill(r#"{"skill_id":"planning"}"#)
+        .await
+        .unwrap();
+    assert!(result.get("files").is_none(), "旧形态不应出现 files 字段");
+    assert!(result.get("hint").is_none(), "旧形态不应出现 hint 字段");
+}
+
+/// 记账口径：真包的访问计数记在**技能根**上（不是 `SKILL.md`）。
+///
+/// 判别力：若记在入口文件，技能面板/演化读根的 `access_count` 永远是 0，
+/// 真包技能会被当成「零调用」——这正是统计层最怕的误判。
+#[tokio::test]
+async fn test_call_skill_pack_records_access_on_skill_root() {
+    let vfs = Arc::new(crate::test_utils::MockVfs::new());
+    let skill_root = TianyanUri::new(ContextNamespace::Skill, vec![]);
+    let root = TianyanUri::new(ContextNamespace::Skill, vec!["bevy-ecs".to_string()]);
+    let entry = TianyanUri::new(
+        ContextNamespace::Skill,
+        vec!["bevy-ecs".to_string(), "SKILL.md".to_string()],
+    );
+    vfs.add_directory(&skill_root, &root);
+    vfs.add_entry(&root, &entry);
+    vfs.set_content(&entry, ContentLevel::Detail, "# 入口正文");
+    let registry = ToolRegistry::new(default_strict_policy()).with_vfs(vfs.clone());
+
+    registry
+        .execute_call_skill(r#"{"skill_id":"bevy-ecs"}"#)
+        .await
+        .unwrap();
+    assert_eq!(
+        vfs.touch_calls(),
+        vec!["tianyan://skill/bevy-ecs".to_string()],
+        "访问计数必须记在技能根，与 vfs_read 读技能时同一 uri 口径"
+    );
+}
+
 #[tokio::test]
 async fn test_call_skill_missing_skill_errors() {
     let vfs = Arc::new(crate::test_utils::MockVfs::new());

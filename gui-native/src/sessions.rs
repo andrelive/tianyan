@@ -185,6 +185,7 @@ impl ClientApp {
                 },
                 meta: format_relative(&s.updated_at),
                 tasks: self.running_tasks_of(&s.id),
+                awaiting: self.session_awaiting_answer(&s.id),
                 selected: self.current_session.as_deref() == Some(s.id.as_str()),
             });
         }
@@ -211,7 +212,7 @@ impl ClientApp {
     ///
     /// 两处来源：当前会话看 `self.clarification`；**切走过**的会话看它自己那份
     /// 快照（`parked`）—— 追问态随 `SessionSnapshot` 走，所以切回来还在，
-    /// 顶部 Tab 上那个「等待你的回答」问号也要能看见（vite `SessionTabBar`
+    /// 左栏那一行上那个「等待你的回答」问号也要能看见（vite `SessionTabBar`
     /// 的 `pendingAsk` 同语义）。
     pub(crate) fn session_awaiting_answer(&self, id: &str) -> bool {
         if self.current_session.as_deref() == Some(id) {
@@ -222,7 +223,10 @@ impl ClientApp {
             .any(|(k, s)| k.as_deref() == Some(id) && s.clarification.is_some())
     }
 
-    /// 把这个会话放进顶部 Tab 条（去重 + 超上限丢最早的**非当前**项）。
+    /// 把这个会话记进「已打开集合」（去重 + 超上限丢最早的**非当前**项）。
+    ///
+    /// 1.3.1 删掉顶部 Tab 条后它不再被渲染，但仍是 parked 快照 LRU 与
+    /// `close_tab` 的判据：集合里没有的会话，其视图状态就没有保留的上限约束。
     ///
     /// 两个调用点必须共用这一份逻辑：`open_session`（点会话）与 `send_text`
     /// （**新会话首轮直接发消息**——它没走过 `open_session`）。早先漏了后者，
@@ -1180,6 +1184,7 @@ impl ClientApp {
                 ws,
                 meta,
                 tasks,
+                awaiting,
                 selected,
             } => {
                 // 行内操作按钮要带走 id / 标题（`title` 随后会被 move 进标题节点）
@@ -1191,9 +1196,22 @@ impl ClientApp {
                 // 避免鼠标进出时标题区反复变宽变窄
                 let is_hovered = self.hovered_session.as_deref() == Some(id.as_str());
                 // 运行中：呼吸绿点（vite `SessionList` 的 `session-running-<id>` 同位置）。
-                // 与顶部 Tab 用**同一份** `running_sessions`：两处显示不一致比都不显示更糟。
+                // 与「运行中」的唯一真相源 `running_sessions` 同源：两处显示不一致比
+                // 都不显示更糟（顶部栏删除前，两处也共用它）。
                 let mut head = div().flex().flex_row().items_center().gap_2();
-                if self.running_sessions.contains(&id) {
+                // 活跃标优先级：**等待回答 > 运行中**（等待回答是要人动手的，
+                // 比"它在跑"更需要被看见）。判据也是同一份 `session_awaiting_answer`，
+                // 切走过的会话读它自己的 parked 快照——后台会话在等你答题时，
+                // 左栏这一行同样会出现琥珀问号。
+                if awaiting {
+                    head = head.child(
+                        svg()
+                            .path(IconName::CircleQuestionMark.path())
+                            .size(px(12.))
+                            .flex_shrink_0()
+                            .text_color(rgb(colors::WARNING())),
+                    );
+                } else if self.running_sessions.contains(&id) {
                     head = head.child(pulse_dot(
                         format!("session-row-pulse-{id}"),
                         colors::SUCCESS(),
@@ -1423,226 +1441,6 @@ impl ClientApp {
                 }))
                 .into_any_element(),
         }
-    }
-
-    /// 顶部会话 Tab 条（对齐 vite `SessionTabBar`）：打开的会话横向排列、当前项高亮、
-    /// 每项带关闭按钮；没有任何 tab 时退回原来的单行标题（不占额外高度）。
-    ///
-    /// 单独成方法：`render_chat` 的栈帧已经很紧（GPUI 递归 prepaint，
-    /// 单帧过大会 `has overflowed its stack`），这里不再往它体内塞嵌套。
-    pub(crate) fn render_session_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
-        // 没有真实 tab 也**可能**有虚拟 tab（新建会话、尚未发首条消息）——两者都空
-        // 才退回单行标题。
-        if self.open_tabs.is_empty() && self.new_session_workspace.is_none() {
-            return div()
-                .px_3()
-                .py_2()
-                .text_sm()
-                .border_b_1()
-                .border_color(rgb(colors::BORDER()))
-                .child(self.current_title.clone())
-                .into_any_element();
-        }
-        let mut row = div()
-            .w_full()
-            .min_w_0()
-            .px_2()
-            .py_1()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_1()
-            .border_b_1()
-            .border_color(rgb(colors::BORDER()))
-            .overflow_hidden();
-        // 虚拟 tab 的渲染结果先存这里，**等真实 tab 都排完再追加**（见函数末尾）。
-        // 否则它永远在最左；而发首条消息后真实 tab 由 `ensure_tab` push 到
-        // `open_tabs` 末尾 —— 同一个会话的 tab 就从最左「跳」到最右（实测）。
-        let mut pending_tab: Option<AnyElement> = None;
-        // ── 虚拟 tab：新建会话尚未发首条消息 ────────────────────────────────
-        //
-        // 此刻服务端**还没有**这条记录（会话在首条消息时才创建），所以它没有
-        // `session_id`，也不进 `open_tabs`——它的**全部身份就是
-        // `new_session_workspace`**：
-        // - 点「+」选完目录 → 这个字段有值 → 本 tab 出现；
-        // - 切到别的会话 → 本 tab 变灰但仍在（可点回，目录不丢）；
-        // - 点 × → 字段清空 → 本 tab 消失；
-        // - 发首条消息 → `send_text` 里 `take()` 掉 → 本 tab 消失、真实 tab 由
-        //   `ensure_tab` 顶上。
-        //
-        // 标题带所处目录（用户要求）：否则用户分不清这个「新会话」准备建在哪个
-        // 工作区。只取末段目录名，全路径太长会把 tab 撑爆。
-        if let Some(ws) = self.new_session_workspace.clone() {
-            let is_cur = self.current_session.is_none();
-            pending_tab = Some(
-                div()
-                    .id("session-tab-pending")
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .whitespace_nowrap()
-                    .bg(rgb(if is_cur {
-                        colors::BG_TERTIARY()
-                    } else {
-                        colors::BG_SECONDARY()
-                    }))
-                    .text_size(px(12.))
-                    .text_color(rgb(if is_cur {
-                        colors::TEXT_PRIMARY()
-                    } else {
-                        colors::TEXT_SECONDARY()
-                    }))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_color(rgb(colors::TEXT_TERTIARY()))
-                            .child("＋"),
-                    )
-                    .child(format!("新会话 · {}", group_label(&ws)))
-                    .child(
-                        div()
-                            .id("session-tab-pending-x")
-                            .px_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .child(
-                                svg()
-                                    .path(IconName::X.path())
-                                    .size(px(10.))
-                                    .text_color(rgb(colors::TEXT_TERTIARY())),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                // 同真实 tab 那条坑：不吞冒泡会顺带触发外层「激活」
-                                cx.stop_propagation();
-                                this.dismiss_pending_session(cx);
-                            })),
-                    )
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.activate_pending_session(Some(window), cx);
-                    }))
-                    .into_any_element(),
-            );
-        }
-
-        for id in &self.open_tabs {
-            let is_cur = self.current_session.as_deref() == Some(id.as_str());
-            let title = self
-                .sessions_data
-                .iter()
-                .find(|s| &s.id == id)
-                .map(|s| ellipsis(&s.title, 12))
-                .unwrap_or_else(|| "会话".to_string());
-            let id_open = id.clone();
-            let id_close = id.clone();
-            // 活跃标（对齐 vite `SessionTabBar`）：等待回答 > 运行中；任务角标在标题后。
-            // 为什么放在这里而不是每帧从别处推导：`running_sessions` 是跨会话的权威集合
-            // （`turn_state` 事件 + 发送时插入 + 快照帧记账），Tab 只是它的一个读取点。
-            let running = self.running_sessions.contains(id);
-            let awaiting = self.session_awaiting_answer(id);
-            let tasks = self.running_tasks_of(id);
-            row = row.child(
-                div()
-                    .id(format!("session-tab-{id}"))
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_1()
-                    .whitespace_nowrap()
-                    .bg(rgb(if is_cur {
-                        colors::BG_TERTIARY()
-                    } else {
-                        colors::BG_SECONDARY()
-                    }))
-                    .text_size(px(12.))
-                    .text_color(rgb(if is_cur {
-                        colors::TEXT_PRIMARY()
-                    } else {
-                        colors::TEXT_SECONDARY()
-                    }))
-                    .child({
-                        // 状态标排在标题**前**（vite 同序：等待回答 → 运行中 → 标题 → 任务角标），
-                        // 所以先建空行再加标、最后补标题；标题必须最后 move 进去。
-                        let mut head = div().flex().flex_row().items_center().gap_1().min_w_0();
-                        if awaiting {
-                            // 等待你的回答：琥珀问号（vite `HelpCircle` + amber）
-                            head = head.child(
-                                svg()
-                                    .path(IconName::CircleQuestionMark.path())
-                                    .size(px(11.))
-                                    .flex_shrink_0()
-                                    .text_color(rgb(colors::WARNING())),
-                            );
-                        } else if running {
-                            // 运行中：呼吸绿点（vite `animate-pulse` + emerald）
-                            head = head.child(pulse_dot(
-                                format!("session-tab-pulse-{id}"),
-                                colors::SUCCESS(),
-                                6.0,
-                            ));
-                        }
-                        head = head.child(title);
-                        // 该会话名下还在跑的后台任务数（vite 红色角标）
-                        if tasks > 0 {
-                            head = head.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .min_w(px(14.))
-                                    .px_1()
-                                    .rounded_full()
-                                    .bg(rgb(colors::ERROR()))
-                                    .text_size(px(9.))
-                                    .text_color(rgb(0xffffff))
-                                    .child(if tasks > 99 {
-                                        "99+".to_string()
-                                    } else {
-                                        format!("{tasks}")
-                                    }),
-                            );
-                        }
-                        head
-                    })
-                    .child(
-                        div()
-                            .id(format!("session-tab-x-{id}"))
-                            .px_1()
-                            .rounded_md()
-                            .cursor_pointer()
-                            .child(
-                                svg()
-                                    .path(IconName::X.path())
-                                    .size(px(10.))
-                                    .text_color(rgb(colors::TEXT_TERTIARY())),
-                            )
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                // ⚠️ 必须吞掉冒泡：外层 tab 的 on_click 是「打开会话」，
-                                // 它会把这个 id 重新 push 回 `open_tabs` —— 于是 close_tab
-                                // 删掉、紧接着又被加回来，表现就是「点 × 关不掉」（实测）。
-                                cx.stop_propagation();
-                                this.close_tab(id_close.clone(), Some(window), cx);
-                            })),
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        if this.current_session.as_deref() != Some(id_open.as_str()) {
-                            this.open_session(id_open.clone(), Some(window), cx);
-                        }
-                    })),
-            );
-        }
-        // 虚拟 tab 排在**真实 tab 之后**（位置与 `ensure_tab` 的 push 一致）：
-        // 发首条消息后虚拟 tab 消失、真实 tab 出现在同一位置，不跳位。
-        if let Some(tab) = pending_tab {
-            row = row.child(tab);
-        }
-        row.into_any_element()
     }
 
     /// 激活「未开始的新会话」这张虚拟 tab：从别的会话切回来。

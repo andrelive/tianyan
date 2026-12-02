@@ -321,6 +321,40 @@ pub fn from_entry_fields(
     })
 }
 
+/// 模型规格的**可选覆盖**（配置写入侧）。
+///
+/// 三项独立可选：`None` = 不覆盖该字段（回退链路继续生效）。与
+/// [`from_entry_fields`] 是同一组字段的两个方向——本结构用于**写入**配置条目，
+/// `from_entry_fields` 用于从条目**读取**。
+///
+/// 零值校验不在本结构：`ProviderConfig::validate` 已覆盖三个字段的 `> 0`
+/// （`core/src/config/model.rs`），保存链路（`persist_and_reload`）必经它。
+///
+/// ⚠️ 写侧语义提醒：只填其中一项时，其余两项按 `from_entry_fields` 语义回落
+/// **全局默认值**（32768 / 8192 / 8192），**不是**内置规格表。UI 保存"只改一项"
+/// 时必须把未填项补成当前生效值，否则「只想调大窗口」会把输出上限静默砍到 8192。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpecOverrides {
+    /// 上下文总窗口（token 数，输入+输出共享；`None` = 不覆盖）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<usize>,
+    /// 单次生成最大输出 token 数（`None` = 不覆盖）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_output_tokens: Option<usize>,
+    /// 单次嵌入输入上限（`None` = 不覆盖）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_input_tokens: Option<usize>,
+}
+
+impl SpecOverrides {
+    /// 三项是否全为 `None`（= 不覆盖任何字段，规格完全由回退链路决定）。
+    pub fn is_empty(&self) -> bool {
+        self.context_length.is_none()
+            && self.max_output_tokens.is_none()
+            && self.max_input_tokens.is_none()
+    }
+}
+
 /// 返回不大于 `v` 的最大 2 的幂；`v = 0` 时返回 0。
 pub fn pow2_floor(v: usize) -> usize {
     if v == 0 {
@@ -623,6 +657,38 @@ mod tests {
         assert_eq!(pow2_floor(3), 2);
         assert_eq!(pow2_floor(1000), 512);
         assert_eq!(pow2_floor(1 << 18), 1 << 18);
+    }
+
+    #[test]
+    fn test_spec_overrides_is_empty_and_serialize() {
+        // 全 None：is_empty 为真，序列化后是空对象（skip_serializing_if）
+        let empty = SpecOverrides::default();
+        assert!(empty.is_empty());
+        assert_eq!(serde_json::to_string(&empty).unwrap(), "{}");
+
+        // 任一有值即非空；序列化只出现填了的字段
+        let one = SpecOverrides {
+            context_length: Some(200_000),
+            ..Default::default()
+        };
+        assert!(!one.is_empty());
+        assert_eq!(
+            serde_json::to_string(&one).unwrap(),
+            "{\"context_length\":200000}"
+        );
+    }
+
+    #[test]
+    fn test_spec_overrides_deserialize_partial() {
+        // 前端只传一项时，其余两项保持 None（不覆盖），由 from_entry_fields 决定语义
+        let got: SpecOverrides = serde_json::from_str("{\"max_output_tokens\": 8000}").unwrap();
+        assert_eq!(got.max_output_tokens, Some(8_000));
+        assert_eq!(got.context_length, None);
+        assert_eq!(got.max_input_tokens, None);
+        // 空对象 = 不覆盖
+        assert!(serde_json::from_str::<SpecOverrides>("{}")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
