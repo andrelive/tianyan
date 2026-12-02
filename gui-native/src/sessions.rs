@@ -320,8 +320,8 @@ impl ClientApp {
         // 完全空的会话不值得占 LRU 槽位（空白会话之间来回切时别把有用的挤掉）
         let empty = self.messages.is_empty()
             && self.message_total == 0
-            && self.todos.is_empty()
-            && self.goals.is_empty()
+            && self.data().todos.is_empty()
+            && self.data().goals.is_empty()
             && self.pending_approvals.is_empty()
             && self.ws_root.is_empty();
         if empty {
@@ -365,15 +365,6 @@ impl ClientApp {
             session_model: self.session_model.take(),
             thinking: self.thinking.take(),
             thinking_loaded: self.thinking_loaded,
-            turn_artifacts: std::mem::take(&mut self.turn_artifacts),
-            artifacts_workdir: self.artifacts_workdir.take(),
-            todos: std::mem::take(&mut self.todos),
-            goals: std::mem::take(&mut self.goals),
-            todo_bar_collapsed: std::mem::take(&mut self.todo_bar_collapsed),
-            tasks: std::mem::take(&mut self.tasks),
-            tasks_collapsed: std::mem::take(&mut self.tasks_collapsed),
-            expanded_task: self.expanded_task.take(),
-            task_messages: std::mem::take(&mut self.task_messages),
             pending_approvals: std::mem::take(&mut self.pending_approvals),
             clarification: self.clarification.take(),
             clarify_answers: std::mem::take(&mut self.clarify_answers),
@@ -416,16 +407,8 @@ impl ClientApp {
         // 没有快照 = 没有可信值：先按「未知」渲染（显示「…」），
         // 由 `open_session` 里的 `load_session_model` 回来后再落到 default 或具体档位
         self.thinking_loaded = false;
-        // 产出物属于会话：切到新会话必须清，否则块的 key 挂着上个会话的消息 id
-        self.turn_artifacts.clear();
-        self.artifacts_workdir = None;
-        self.todos.clear();
-        self.goals.clear();
-        self.todo_bar_collapsed = false;
-        self.tasks.clear();
-        self.tasks_collapsed = false;
-        self.expanded_task = None;
-        self.task_messages.clear();
+        // 产出物 / 待办 / 任务面板已随 `SessionData` 分区：这里只清**视图态**，
+        // 数据由 `data()` 按会话 id 取（无槽 = 空）
         self.pending_approvals.clear();
         self.clarification = None;
         self.clarify_answers.clear();
@@ -663,15 +646,6 @@ impl ClientApp {
         self.thinking_loaded = snap.thinking_loaded;
         // 恢复是「换了一份权威值」，不接上一个会话的动画中间帧
         self.data_mut().usage_shown = None;
-        self.turn_artifacts = snap.turn_artifacts;
-        self.artifacts_workdir = snap.artifacts_workdir;
-        self.todos = snap.todos;
-        self.goals = snap.goals;
-        self.todo_bar_collapsed = snap.todo_bar_collapsed;
-        self.tasks = snap.tasks;
-        self.tasks_collapsed = snap.tasks_collapsed;
-        self.expanded_task = snap.expanded_task;
-        self.task_messages = snap.task_messages;
         self.pending_approvals = snap.pending_approvals;
         self.clarification = snap.clarification;
         self.clarify_answers = snap.clarify_answers;
@@ -1074,8 +1048,8 @@ impl ClientApp {
                             );
                             this.message_total = 0;
                             this.current_title = "选择左侧会话查看消息".to_string();
-                            this.todos.clear();
-                            this.goals.clear();
+                            // 数据槽在上面已随 `session_state.remove(&id)` 一起清掉，
+                            // 这里只清视图态（当前会话指针已置 None）
                         }
                         this.rebuild_session_rows(cx);
                     });

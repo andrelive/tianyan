@@ -115,13 +115,15 @@ impl ClientApp {
                     if this.current_session != session {
                         return;
                     }
-                    this.tasks = rows;
+                    this.data_mut().tasks = rows;
                     this.all_tasks = all;
                     // 子代理活动流缓存按 task_id 存：任务从列表消失（3 天 TTL / 会话
                     // 删除）后就该丢掉，否则缓存只增不减（长跑客户端缓涨）
                     let alive: std::collections::HashSet<String> =
                         this.all_tasks.iter().map(|t| t.id.clone()).collect();
-                    this.task_messages.retain(|k, _| alive.contains(k));
+                    this.data_mut()
+                        .task_messages
+                        .retain(|k, _| alive.contains(k));
                     this.rebuild_session_rows(cx);
                 });
             }
@@ -134,10 +136,15 @@ impl ClientApp {
     /// 对齐 Tauri 版 `AgentTasksPanel`：无任务时可折叠成竖条；活跃任务在上
     /// （顺序由后端返回决定）、终态保留展示。**取消按钮暂未接**（`POST /tasks/{id}/cancel`）。
     pub(crate) fn render_tasks_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.tasks_collapsed {
+        if self.data().tasks_collapsed {
             // 折叠态：只留一条 36px 竖条。**必须带图标 + 运行中计数**——早先只写
             // 「任务」两个字，用户根本认不出那是任务面板（实测反馈「看不到后台任务」）。
-            let running = self.tasks.iter().filter(|t| task_active(&t.status)).count();
+            let running = self
+                .data()
+                .tasks
+                .iter()
+                .filter(|t| task_active(&t.status))
+                .count();
             let mut bar = div()
                 .id("tasks-expand")
                 .w(px(36.))
@@ -152,7 +159,7 @@ impl ClientApp {
                 .bg(rgb(colors::BG_SECONDARY()))
                 .cursor_pointer()
                 .on_click(cx.listener(|this, _, _window, cx| {
-                    this.tasks_collapsed = false;
+                    this.data_mut().tasks_collapsed = false;
                     cx.notify();
                 }))
                 .child(
@@ -181,11 +188,12 @@ impl ClientApp {
         }
         // 活跃 / 已结束分组（与 Web 版同口径：活跃在上、已结束沉底，头部给两组计数）
         let active_ids: Vec<&TaskRow> = self
+            .data()
             .tasks
             .iter()
             .filter(|t| task_active(&t.status))
             .collect();
-        let done_count = self.tasks.len() - active_ids.len();
+        let done_count = self.data().tasks.len() - active_ids.len();
         // 头部：标题 + 两组计数（与 Web 版 `AgentTasksPanel` 同信息，但空组不占位——
         // 只有一项任务时也不出现「已结束 0」这种噪声）
         let mut title = div()
@@ -239,12 +247,12 @@ impl ClientApp {
                             .text_color(rgb(colors::TEXT_TERTIARY()))
                             .child("⟩")
                             .on_click(cx.listener(|this, _, _window, cx| {
-                                this.tasks_collapsed = true;
+                                this.data_mut().tasks_collapsed = true;
                                 cx.notify();
                             })),
                     ),
             );
-        if self.tasks.is_empty() {
+        if self.data().tasks.is_empty() {
             // 两种「空」要说清：没选会话（面板不知道该显示谁的任务）vs 会话没任务。
             // 前者提示去点会话，否则用户会以为面板坏了（实测反馈）。
             let hint = if self.current_session.is_none() {
@@ -265,8 +273,8 @@ impl ClientApp {
         // 描述 + 状态文案 + 取消；展开体 = 终端输出尾部 / 子代理消息流。
         let mut active_cards: Vec<AnyElement> = Vec::new();
         let mut done_cards: Vec<AnyElement> = Vec::new();
-        for (ix, t) in self.tasks.iter().enumerate() {
-            let open = self.expanded_task.as_deref() == Some(t.id.as_str());
+        for (ix, t) in self.data().tasks.iter().enumerate() {
+            let open = self.data().expanded_task.as_deref() == Some(t.id.as_str());
             let terminal = matches!(
                 t.status.as_str(),
                 "completed" | "success" | "failed" | "cancelled" | "canceled"
@@ -372,12 +380,12 @@ impl ClientApp {
             let open_id = t.id.clone();
             let head = head.on_click(cx.listener(move |this, _, _, cx| {
                 let id = open_id.clone();
-                if this.expanded_task.as_deref() == Some(id.as_str()) {
-                    this.expanded_task = None;
+                if this.data().expanded_task.as_deref() == Some(id.as_str()) {
+                    this.data_mut().expanded_task = None;
                 } else {
-                    this.expanded_task = Some(id.clone());
+                    this.data_mut().expanded_task = Some(id.clone());
                     // 委托任务的子代理消息按需拉一次并缓存（task_id 即子会话 id）
-                    if !this.task_messages.contains_key(&id) {
+                    if !this.data().task_messages.contains_key(&id) {
                         this.load_task_messages(id.clone(), cx);
                     }
                 }
@@ -516,7 +524,7 @@ impl ClientApp {
                     .map(crate::app::parse_msg_row)
                     .collect();
                 let _ = this.update(cx, |this, cx| {
-                    this.task_messages.insert(task_id, rows);
+                    this.data_mut().task_messages.insert(task_id, rows);
                     cx.notify();
                 });
             }
@@ -1317,8 +1325,8 @@ impl ClientApp {
                 if this.is_stale_for(&sid) {
                     return;
                 }
-                this.todos = todos;
-                this.goals = goals;
+                this.data_mut().todos = todos;
+                this.data_mut().goals = goals;
                 cx.notify();
             });
         })
@@ -1340,22 +1348,24 @@ impl ClientApp {
     /// 有 `line_through()` / `underline()` / `text_decoration_color()`，见 gpui-pre
     /// `src/styled.rs`，产出物 chip 的删除项就在用它。）
     pub(crate) fn render_todo_bar(&self, cx: &mut Context<Self>) -> AnyElement {
-        if self.todos.is_empty() && self.goals.is_empty() {
+        if self.data().todos.is_empty() && self.data().goals.is_empty() {
             return div().into_any_element();
         }
-        let collapsed = self.todo_bar_collapsed;
+        let collapsed = self.data().todo_bar_collapsed;
         let in_progress = self
+            .data()
             .todos
             .iter()
             .filter(|(status, _)| status == "in_progress")
             .count();
         let done_count = self
+            .data()
             .todos
             .iter()
             .filter(|(status, _)| status == "completed")
             .count();
         // header 计数文案对齐 vite：`待办 N 项（进行中 N）· 完成 N`
-        let mut count_text = format!("{} 项", self.todos.len());
+        let mut count_text = format!("{} 项", self.data().todos.len());
         if in_progress > 0 {
             count_text.push_str(&format!("（进行中 {in_progress}）"));
         }
@@ -1402,14 +1412,14 @@ impl ClientApp {
                         .text_color(rgb(colors::TEXT_TERTIARY())),
                 )
                 .on_click(cx.listener(|this, _, _window, cx| {
-                    this.todo_bar_collapsed = !this.todo_bar_collapsed;
+                    this.data_mut().todo_bar_collapsed = !this.data().todo_bar_collapsed;
                     cx.notify();
                 })),
         );
         if !collapsed {
             // 列表落在**卡片内**（对应 vite 的 `{expanded && (...)}`）
             let mut list = div().flex().flex_col().gap_1().pt(px(2.));
-            for g in &self.goals {
+            for g in &self.data().goals {
                 let (icon, color) = match g.status.as_str() {
                     "completed" => (IconName::CircleCheck, colors::SUCCESS()),
                     "archived" => (IconName::Circle, colors::TEXT_TERTIARY()),
@@ -1445,7 +1455,7 @@ impl ClientApp {
                         ),
                 );
             }
-            for (status, title) in &self.todos {
+            for (status, title) in &self.data().todos {
                 let (icon, color) = match status.as_str() {
                     "completed" => (IconName::CircleCheck, colors::SUCCESS()),
                     "in_progress" => (IconName::LoaderCircle, colors::ACCENT()),
@@ -1523,7 +1533,7 @@ impl ClientApp {
         live: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(messages) = self.task_messages.get(task_id) else {
+        let Some(messages) = self.data().task_messages.get(task_id) else {
             return div()
                 .px_1()
                 .py_1()

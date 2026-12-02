@@ -124,10 +124,6 @@ struct ClientApp {
     pub(crate) hovered_session: Option<String>,
     /// 全量后台任务（会话角标聚合用；面板展示的是按当前会话过滤后的 `tasks`）
     pub(crate) all_tasks: Vec<TaskRow>,
-    /// 任务面板里展开的任务 id（同时只展开一个，与 Tauri 版 `openId` 同口径）
-    pub(crate) expanded_task: Option<String>,
-    /// 子代理任务的消息缓存（`task_id` = 子会话 id → 结构化消息，供活动流渲染）
-    pub(crate) task_messages: std::collections::HashMap<String, Vec<MsgRow>>,
     /// 消息区折叠状态（思考块 / 工具参数 / 工具结果）
     pub(crate) expand: ExpandRef,
     /// 子智能体（角色）列表 / 统计 / 详情
@@ -539,29 +535,11 @@ struct ClientApp {
     pub(crate) ctx_compressing: bool,
     /// 统计行动画世代号：新值到达时 +1，旧动画任务见世代不符即自行退出（顶掉而不是叠加）。
     pub(crate) usage_anim_epoch: u64,
-    /// 本会话各轮的产出物：`本轮用户消息 id → 变更文件列表`。
-    ///
-    /// 两个来源写同一张表：轮末 `turn_artifacts` 事件（实时）、打开会话时分页响应
-    /// 的 `artifacts` 字段（历史重算）。渲染时按「该轮末条消息」查表，块挂在消息流
-    /// 里，不占列表 item（`seq` 不变式不碰）。
-    pub(crate) turn_artifacts: std::collections::HashMap<String, Vec<ArtifactRow>>,
-    /// 产出物所属工作目录（绝对路径；「打开文件夹 / 默认应用打开」要拼绝对路径）。
-    pub(crate) artifacts_workdir: Option<String>,
     /// 首开正在等快照帧的会话（首屏由订阅帧喂，见 `open_session` 的 Miss 分支）。
     ///
     /// 收到该会话的快照帧就移出集合；超过 `SNAPSHOT_FIRST_FRAME_TIMEOUT_MS` 还在
     /// 集合里，说明订阅这条链路有问题，由兜底任务回退到 HTTP 拉一页。
     pub(crate) awaiting_snapshot: std::collections::HashSet<String>,
-    /// 本会话的后台任务（`GET /api/v1/tasks` 按 `parent_session_id` 过滤）
-    pub(crate) tasks: Vec<TaskRow>,
-    /// 任务面板是否折叠（折叠成 36px 竖条，对齐 Tauri 版 dock 的收起态）
-    pub(crate) tasks_collapsed: bool,
-    /// 会话待办（`(status, title)`，来自 `GET /todos?session_id=`）
-    pub(crate) todos: Vec<(String, String)>,
-    /// 会话目标（`GET /goals?session_id=`，元素是 `{goal, progress, todo_total, todo_done}`）
-    pub(crate) goals: Vec<GoalRow>,
-    /// 待办/目标窄条是否折叠
-    pub(crate) todo_bar_collapsed: bool,
     /// 本会话的待审批操作（`GET /api/v1/approval/status` 按 `session_id` 过滤）
     pub(crate) pending_approvals: Vec<ApprovalRow>,
     /// 待回答的追问（`ask_user` 同步工具挂起时）：`(问题, 选项)`
@@ -752,6 +730,24 @@ pub(crate) struct SessionData {
     pub(crate) usage_shown: Option<(u64, u64, u64)>,
     /// 最近一次请求性能：`(ttft_ms, duration_ms, completion_tokens)`
     pub(crate) request_perf: Option<(Option<i64>, i64, u64)>,
+    /// 本会话各轮的产出物：`本轮用户消息 id → 变更文件列表`
+    pub(crate) turn_artifacts: std::collections::HashMap<String, Vec<ArtifactRow>>,
+    /// 产出物所属工作目录（「打开文件夹 / 默认应用打开」要拼绝对路径）
+    pub(crate) artifacts_workdir: Option<String>,
+    /// 会话待办（`(status, title)`）
+    pub(crate) todos: Vec<(String, String)>,
+    /// 会话目标
+    pub(crate) goals: Vec<GoalRow>,
+    /// 待办/目标窄条是否折叠
+    pub(crate) todo_bar_collapsed: bool,
+    /// 本会话的后台任务（按 `parent_session_id` 过滤）
+    pub(crate) tasks: Vec<TaskRow>,
+    /// 任务面板是否折叠（折叠成 36px 竖条）
+    pub(crate) tasks_collapsed: bool,
+    /// 任务面板里展开的任务 id（同时只展开一个）
+    pub(crate) expanded_task: Option<String>,
+    /// 子代理任务的消息缓存（`task_id` → 结构化消息，供活动流渲染）
+    pub(crate) task_messages: std::collections::HashMap<String, Vec<MsgRow>>,
 }
 
 /// 一个会话的**视图状态快照**（切走时 park、切回时 restore）。
@@ -827,18 +823,9 @@ pub(crate) struct SessionSnapshot {
     /// max（实测反馈：「偶尔会变化，不知道是丢了还是没变」）。未知就必须显示未知，
     /// 不能替用户断言「你选的是 default」。
     pub(crate) thinking_loaded: bool,
-    // 上下文环 / 统计行 / 请求性能已迁入 `SessionData`（按会话分区，见 `session_state`）
-    /// 各轮产出物（`本轮用户消息 id → 文件列表`）与所属工作目录。
-    pub(crate) turn_artifacts: std::collections::HashMap<String, Vec<ArtifactRow>>,
-    pub(crate) artifacts_workdir: Option<String>,
-    // ── 会话绑定面板 ──
-    pub(crate) todos: Vec<(String, String)>,
-    pub(crate) goals: Vec<GoalRow>,
-    pub(crate) todo_bar_collapsed: bool,
-    pub(crate) tasks: Vec<TaskRow>,
-    pub(crate) tasks_collapsed: bool,
-    pub(crate) expanded_task: Option<String>,
-    pub(crate) task_messages: std::collections::HashMap<String, Vec<MsgRow>>,
+    // 上下文环 / 统计行 / 请求性能 / 产出物 / 待办目标 / 任务面板
+    // 均已迁入 `SessionData`（按会话分区，见 `session_state`）
+    // ── 交互态（追问 / 审批）──
     pub(crate) pending_approvals: Vec<ApprovalRow>,
     pub(crate) clarification: Option<Vec<(String, Vec<String>)>>,
     pub(crate) clarify_answers: Vec<String>,

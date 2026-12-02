@@ -147,8 +147,6 @@ impl ClientApp {
             session_search,
             hovered_session: None,
             all_tasks: Vec::new(),
-            expanded_task: None,
-            task_messages: std::collections::HashMap::new(),
             expand,
             app_ref: app_ref.clone(),
             roles: Vec::new(),
@@ -298,14 +296,7 @@ impl ClientApp {
             popover_trigger_pressed: false,
             ctx_compressing: false,
             usage_anim_epoch: 0,
-            turn_artifacts: std::collections::HashMap::new(),
-            artifacts_workdir: None,
             awaiting_snapshot: std::collections::HashSet::new(),
-            tasks: Vec::new(),
-            tasks_collapsed: false,
-            todos: Vec::new(),
-            goals: Vec::new(),
-            todo_bar_collapsed: false,
             pending_approvals: Vec::new(),
             clarification: None,
             clarify_answers: Vec::new(),
@@ -751,9 +742,9 @@ impl ClientApp {
         if map.is_empty() {
             return;
         }
-        self.turn_artifacts = map;
+        self.data_mut().turn_artifacts = map;
         if workdir.is_some() {
-            self.artifacts_workdir = workdir;
+            self.data_mut().artifacts_workdir = workdir;
         }
     }
 
@@ -974,13 +965,15 @@ impl ClientApp {
             // 记上代际让切回直接命中投影（否则断线重连后每个后台会话都被判 `Stale`
             // 白拉一次，而这批快照正是重连时 `on_event_stream_connected` 强制重放产生的）。
             snap.epoch = self.stream_epoch;
-            // 后台会话的产物也写回它自己的快照（切回时随快照恢复）
+            // 后台会话的产物写它**自己的**数据槽（不再写快照：产物是服务端事实，
+            // 分区后按会话 id 存，切回直接读）
             if !artifacts_json.is_empty() {
                 let (map, wd) = Self::parse_artifacts_json(&artifacts_json);
                 if !map.is_empty() {
-                    snap.turn_artifacts = map;
+                    let d = self.data_mut_of(&sid);
+                    d.turn_artifacts = map;
                     if wd.is_some() {
-                        snap.artifacts_workdir = wd;
+                        d.artifacts_workdir = wd;
                     }
                 }
             }
@@ -1157,31 +1150,27 @@ impl ClientApp {
             .get("workdir")
             .and_then(|v| v.as_str())
             .map(str::to_string);
-        if self.current_session.as_deref() == Some(sid) {
-            self.turn_artifacts.insert(anchor.to_string(), files);
+        // 数据只有一条写路径：写**事件所属会话**的槽（当前会话也一样），不再分
+        // 「写当前 / 写快照」两套 —— 分区改造前这里是 if/else 双写，漏一处就串台。
+        {
+            let d = self.data_mut_of(sid);
+            d.turn_artifacts.insert(anchor.to_string(), files);
             if workdir.is_some() {
-                self.artifacts_workdir = workdir;
+                d.artifacts_workdir = workdir;
             }
-            // 块改变了该轮末条消息的高度。不重测的话列表仍按旧高度布局：块被画在
-            // 「预留高度」之外，表现为正文与块之间凭空多出一段空白，且块里的元信息
-            // 与按钮要等下一次重绘才补齐（用户实测的「间距过大」「元素后到」）。
-            if let Some(ix) = self.turn_end_ix(anchor) {
-                self.msg_list_state.remeasure_items(ix..ix + 1);
-            }
-            self.sync_list_count();
-            cx.notify();
+        }
+        // 视图侧动作只作用于当前会话（块高度重测 / 列表条数）。
+        if self.current_session.as_deref() != Some(sid) {
             return;
         }
-        if let Some((_, snap)) = self
-            .parked
-            .iter_mut()
-            .find(|(k, _)| k.as_deref() == Some(sid))
-        {
-            snap.turn_artifacts.insert(anchor.to_string(), files);
-            if workdir.is_some() {
-                snap.artifacts_workdir = workdir;
-            }
+        // 块改变了该轮末条消息的高度。不重测的话列表仍按旧高度布局：块被画在
+        // 「预留高度」之外，表现为正文与块之间凭空多出一段空白，且块里的元信息
+        // 与按钮要等下一次重绘才补齐（用户实测的「间距过大」「元素后到」）。
+        if let Some(ix) = self.turn_end_ix(anchor) {
+            self.msg_list_state.remeasure_items(ix..ix + 1);
         }
+        self.sync_list_count();
+        cx.notify();
     }
 
     /// 某轮锚点对应的「该轮末条消息」索引（产出物块挂在那一项下面）。

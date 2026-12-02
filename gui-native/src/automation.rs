@@ -550,28 +550,28 @@ impl ClientApp {
                 },
             },
             "tasks": {
-                "collapsed": self.tasks_collapsed,
-                "expanded": &self.expanded_task,
-                "visible": self.tasks.len(),
+                "collapsed": self.data().tasks_collapsed,
+                "expanded": &self.data().expanded_task,
+                "visible": self.data().tasks.len(),
                 "all": self.all_tasks.len(),
-                "items": self.tasks.iter().map(|t| serde_json::json!({
+                "items": self.data().tasks.iter().map(|t| serde_json::json!({
                     "id": &t.id, "kind": &t.kind, "status": &t.status,
                     "description": &t.description,
                     "parent_session_id": &t.parent_session_id,
                     "output_tail_chars": t.output_tail.chars().count(),
                     "error": &t.error,
                     // 已加载的子会话消息条数（活动流是否拉到，看这个）
-                    "activity": self.task_messages.get(&t.id).map(|m| m.len()),
+                    "activity": self.data().task_messages.get(&t.id).map(|m| m.len()),
                 })).collect::<Vec<_>>(),
             },
-            "todos": self.todos.iter().map(|(s, t)| serde_json::json!({
+            "todos": self.data().todos.iter().map(|(s, t)| serde_json::json!({
                 "status": s, "title": t,
             })).collect::<Vec<_>>(),
-            "goals": self.goals.iter().map(|g| serde_json::json!({
+            "goals": self.data().goals.iter().map(|g| serde_json::json!({
                 "title": &g.title, "status": &g.status, "progress": g.progress,
                 "todo_total": g.todo_total, "todo_done": g.todo_done,
             })).collect::<Vec<_>>(),
-            "todo_bar_collapsed": self.todo_bar_collapsed,
+            "todo_bar_collapsed": self.data().todo_bar_collapsed,
             "approvals": self.pending_approvals.iter().map(|a| serde_json::json!({
                 "request_id": &a.request_id,
                 "description": &a.description,
@@ -1223,14 +1223,14 @@ impl ClientApp {
             // ---- 任务面板 ----
             "expand_task" => {
                 let id = arg_opt(cmd, "id");
-                self.expanded_task = id.clone();
+                self.data_mut().expanded_task = id.clone();
                 if let Some(id) = id {
                     self.load_task_messages(id, cx);
                 }
                 cx.notify();
             }
             "tasks_collapse" => {
-                self.tasks_collapsed = cmd
+                self.data_mut().tasks_collapsed = cmd
                     .get("collapsed")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(true);
@@ -1240,10 +1240,10 @@ impl ClientApp {
             // ---- 待办 / 审批 / 追问 ----
             // 同上：`collapsed` 显式指定，不带才取反
             "todo_bar" | "toggle_todo_bar" => {
-                self.todo_bar_collapsed = cmd
+                self.data_mut().todo_bar_collapsed = cmd
                     .get("collapsed")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(!self.todo_bar_collapsed);
+                    .unwrap_or(!self.data().todo_bar_collapsed);
                 cx.notify();
             }
             // 上下文详情面板：`open` 显式指定，不带才取反（同上面两处的口径）

@@ -859,8 +859,8 @@ impl ClientApp {
                 // 判据（`tool` 的 role 也不是 assistant，会把中间步误判成轮末）。
                 let ts_flags = std::rc::Rc::new(ts_anchor_flags(&items));
                 // 产出物：整表 Rc 一次（闭包要 'static），按轮锚点查表
-                let artifacts_map = std::rc::Rc::new(self.turn_artifacts.clone());
-                let artifacts_workdir = std::rc::Rc::new(self.artifacts_workdir.clone());
+                let artifacts_map = std::rc::Rc::new(self.data().turn_artifacts.clone());
+                let artifacts_workdir = std::rc::Rc::new(self.data().artifacts_workdir.clone());
                 gpui_list(self.msg_list_state.clone(), move |ix, _window, _cx| {
                     let Some(m) = items.get(ix) else {
                         return div().into_any_element();
