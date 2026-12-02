@@ -83,11 +83,16 @@ pub struct SkillDetail {
     #[serde(skip_serializing_if = "Option::is_none")]
     /// 完整内容（markdown；仅 VFS 存储的技能有）
     pub content: Option<String>,
-    /// 附件清单（技能包里的 `references/`、`scripts/`、`assets/` 等）。
+    /// 文件清单：**入口 `SKILL.md` 在最前**，其后是附件（`references/`、`scripts/`、
+    /// `assets/` 等，递归到叶子）。
+    ///
+    /// 为什么含入口：技能页的文件树就是「这个包里有哪几个文件」，少了入口那一行，
+    /// 用户看到的就是「这个技能包没有本体」（实测反馈：「附件树下看不到 skills 本身」）。
+    /// 注意与列表项的 `files_count` **不同口径**：那里只数附件（胶囊文案是「附件 N」）。
     ///
     /// 只给路径 + 一句说明 + 大小，**正文不随详情返回**（单个 references 就 12KB，
     /// 30 个文件全带上会把详情响应撑到几百 KB）；点开某个文件走
-    /// [`SkillFileContent`] 那条端点按需取。旧形态技能没有附件 → 空数组。
+    /// [`SkillFileContent`] 那条端点按需取。旧形态技能没有包内文件 → 空数组。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<SkillFileInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]

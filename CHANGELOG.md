@@ -34,7 +34,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `bevy-ecs/references/queries-and-scheduling.md`（守卫「导了 references 但模型
   永远搜不到」）。
 - **技能页三栏：列表 ｜ 文件树 ｜ 正文·文件**：选中的技能是技能包时，中间出现文件树
-  （按 `references/` / `scripts/` / `assets/` 分组，每行显示大小），点一行在右栏读它的
+  （**入口 `SKILL.md` 在最前**，其后按 `references/` / `scripts/` / `assets/` 分组、
+  递归到叶子，每行显示大小；点入口行 = 回到正文态），点一行在右栏读它的
   正文，顶部横条给出「面包屑 + 返回入口正文」。旧形态技能（无附件）中间栏不渲染，
   **退化为两栏**——是同一个组件按附件数分支，不是两套页面。非 markdown 附件
   （源码 / 配置 / 纯文本）按扩展名分流包围栏代码块——直接交给 markdown 渲染器的话，
@@ -101,6 +102,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **点开目录行返回 500**：「读目录」在 VFS 层是错误，冒到 HTTP 就是 500。现在
   `read_attachment` 按 `is_directory` 短路成「没有这个附件」（404），目录本身也不再
   出现在清单里。
+- **文件树里看不到技能本体**（用户装上首版后实测：「附件树下看不到 skills 本身」）：
+  `list_attachments` 只列附件、把入口排除在外，于是树里只有 `references/` 那几行。
+  现在详情接口改用 `list_package_files`（**入口 `SKILL.md` 在最前**，其后是附件），
+  点入口行直接回到正文态；列表项的 `files_count` 与 `call_skill` 的 `files` 仍只数
+  **附件**（入口正文已经在结果里，再列一遍会让模型重复读）。
 - **回退（删消息）在切走会话后串台**：在会话 A 点「回退到此处」并确认，请求飞行期间切到
   会话 B，会出现三件事——① 被回退的那条用户输入出现在 **B 的输入框**里（输入框是**每会话
   一个实体**，回填却写的是「当前」那个）；② 切回 A 仍然看得见已删除的那条消息（A 的

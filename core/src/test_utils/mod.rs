@@ -163,6 +163,21 @@ impl MockVfs {
         let mut entry = ContextEntry::new_file(entry_uri.clone());
         entry.abstract_content = Some(abstract_text.to_string());
         entry.detail_content = Some(detail_text.to_string());
+        // 同时写 content 表：真实后端里 `detail_content` 与 `read_content` 读的是
+        // **同一份数据**，替身若把两者分开，"判定入口是否存在"（走 read）与
+        // "列目录"（走 entries）就会给出不一致的答案 —— 实测就是这么红过一次：
+        // 入口判定说没有 SKILL.md，因为测试数据只进了 entries。
+        {
+            let mut content = self.content.write().unwrap();
+            content.insert(
+                (entry_uri.to_string(), ContentLevel::Detail),
+                detail_text.to_string(),
+            );
+            content.insert(
+                (entry_uri.to_string(), ContentLevel::Abstract),
+                abstract_text.to_string(),
+            );
+        }
         self.entries
             .write()
             .unwrap()

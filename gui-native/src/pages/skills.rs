@@ -748,6 +748,14 @@ impl ClientApp {
         let Some(skill_id) = self.skills_selected.clone() else {
             return;
         };
+        // 点入口那一行 = 回正文态：入口文件就是右栏当前显示的正文，再走一遍
+        // 「文件读取」只会让面包屑多一层同名文件、正文却是同一份。
+        if path == tianyan::skills::SKILL_ENTRY_FILE {
+            self.skill_open_file = None;
+            self.skill_file_body = None;
+            cx.notify();
+            return;
+        }
         self.skill_open_file = Some(path.clone());
         self.skill_file_body = None;
         self.skills_status = format!("正在加载 {path}…");

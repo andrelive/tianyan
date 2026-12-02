@@ -83,10 +83,12 @@ impl SkillService {
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))?;
         let (created_at, updated_at) = self.skill_timestamps(skill_id).await;
-        // 附件清单：技能包才有（旧形态返回空）。只给 path/hint/size，正文按需取。
+        // 文件清单：技能包才有（旧形态返回空）。**入口文件排在最前**，其后是附件
+        // ——文件树少那一行，用户看到的就是「这个技能包没有本体」。列表接口的
+        // `files_count` 仍然只数附件（胶囊文案是「附件 N」）。
         let files = self
             .manager
-            .list_attachments(skill_id)
+            .list_package_files(skill_id)
             .await
             .map_err(|e| ApiError::Internal(e.to_string()))?
             .into_iter()

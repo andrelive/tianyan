@@ -202,6 +202,51 @@ impl SkillManager {
         Ok(Some(content))
     }
 
+    /// 入口文件的元信息（**真包才有**）。
+    ///
+    /// 旧形态的「入口」就是技能节点自身的正文，包内没有对应文件 —— 文件树里不该
+    /// 凭空多一行，所以那种情况返回 `None`。
+    pub async fn entry_attachment(&self, skill_id: &str) -> Result<Option<SkillAttachment>> {
+        let Some(uri) = self.entry_uri(skill_id).await? else {
+            return Ok(None);
+        };
+        // `entry_uri` 对旧形态回的是技能根节点（路径只有 `{id}` 一段）
+        let is_entry_file = uri
+            .path()
+            .last()
+            .map(|n| n == crate::skills::SKILL_ENTRY_FILE)
+            .unwrap_or(false);
+        if !is_entry_file {
+            return Ok(None);
+        }
+        let entry = match self.vfs.get_entry(&uri).await {
+            Ok(entry) => entry,
+            Err(e) if e.is_not_found() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        Ok(Some(SkillAttachment {
+            path: crate::skills::SKILL_ENTRY_FILE.to_string(),
+            hint: entry.abstract_content.clone().unwrap_or_default(),
+            size_bytes: entry.detail_content.as_deref().map(str::len).unwrap_or(0),
+        }))
+    }
+
+    /// 技能包的**全部文件**（入口在最前，其后是附件）—— 技能页文件树用这个。
+    ///
+    /// 与 [`Self::list_attachments`] 只差入口那一行，但两处语义不同、不能合并：
+    /// - `call_skill` 的 `files` 用**附件**（入口正文已经在结果里，再列一遍会让模型
+    ///   重复读同一个文件）；
+    /// - 技能页文件树用**全部文件**（少入口那一行，用户看到的就是「这个技能包没有
+    ///   本体」，实测用户直接问「附件树下看不到 skills 本身」）。
+    pub async fn list_package_files(&self, skill_id: &str) -> Result<Vec<SkillAttachment>> {
+        let mut out = Vec::new();
+        if let Some(entry) = self.entry_attachment(skill_id).await? {
+            out.push(entry);
+        }
+        out.extend(self.list_attachments(skill_id).await?);
+        Ok(out)
+    }
+
     /// 读取技能完整内容（L2 详情）。
     ///
     /// **入口解析顺序**（真包优先，旧形态兜底）：
@@ -460,6 +505,49 @@ mod tests {
         assert_eq!(
             manager.read_skill("legacy-skill").await.unwrap().as_deref(),
             Some("# 节点正文")
+        );
+    }
+
+    /// 文件树要**含入口**（用户实测：「附件树下看不到 skills 本身」）。
+    ///
+    /// 判别力：把 `list_package_files` 改回只调 `list_attachments`，第一条断言必红。
+    #[tokio::test]
+    async fn test_list_package_files_puts_entry_first() {
+        let dir = uri(&["pkg"]);
+        let entry = uri(&["pkg", crate::skills::SKILL_ENTRY_FILE]);
+        let refs_dir = uri(&["pkg", "references"]);
+        let ref_file = uri(&["pkg", "references", "a.md"]);
+        let mock = MockVfs::new();
+        mock.set_content(&dir, ContentLevel::Detail, "# 入口");
+        mock.add_directory(&dir, &refs_dir);
+        mock.add_entry_with_content(&dir, &entry, "入口摘要", "# 入口正文");
+        mock.add_entry_with_content(&refs_dir, &ref_file, "参考资料", "正文");
+        let vfs: Arc<dyn VirtualFileSystem> = Arc::new(mock);
+
+        let manager = SkillManager::new(vfs);
+        let files = manager.list_package_files("pkg").await.unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![crate::skills::SKILL_ENTRY_FILE, "references/a.md"],
+            "入口必须在最前，其后是附件"
+        );
+        assert_eq!(files[0].size_bytes, "# 入口正文".len(), "大小取自入口正文");
+        assert_eq!(files[0].hint, "入口摘要");
+    }
+
+    /// 旧形态（入口就是节点自身）→ 文件树里不该凭空多一行 `SKILL.md`。
+    #[tokio::test]
+    async fn test_entry_attachment_none_for_legacy_skill() {
+        let dir = uri(&["legacy"]);
+        let mock = MockVfs::new();
+        mock.set_content(&dir, ContentLevel::Detail, "# 旧形态正文");
+        let vfs: Arc<dyn VirtualFileSystem> = Arc::new(mock);
+
+        let manager = SkillManager::new(vfs);
+        assert!(
+            manager.entry_attachment("legacy").await.unwrap().is_none(),
+            "旧形态没有包内入口文件"
         );
     }
 
