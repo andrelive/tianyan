@@ -96,7 +96,7 @@ impl ClientApp {
     /// 估算压缩后占用。
     pub(crate) fn ctx_usage(&self) -> Option<MsgUsage> {
         // 流式实时值优先：它比库里最后一条更「当轮」（本轮 tool 循环的最后一跳）
-        if let Some(u) = self.ctx_live {
+        if let Some(u) = self.data().ctx_live {
             return Some(u);
         }
         for m in self.messages.iter().rev() {
@@ -131,7 +131,8 @@ impl ClientApp {
     /// 上下文窗口（分母）：优先当前 chat 模型声明的 `context_length`（vite 同口径
     /// `chatModels.context_length`），否则用流式上报的窗口兜底。
     pub(crate) fn ctx_window(&self) -> u64 {
-        self.current_model_context().unwrap_or(self.ctx_window_live)
+        self.current_model_context()
+            .unwrap_or(self.data().ctx_window_live)
     }
 
     /// 当前 chat 模型的声明上下文窗口：会话级模型优先，回退 `preferences.chat`
@@ -197,7 +198,7 @@ impl ClientApp {
             return;
         }
         self.ctx_compressing = true;
-        self.ctx_compress = None;
+        self.data_mut().ctx_compress = None;
         cx.notify();
         let port = self.port;
         cx.spawn(async move |this, cx| {
@@ -211,7 +212,7 @@ impl ClientApp {
                             .get("compressed")
                             .and_then(|v| v.as_bool())
                             .unwrap_or(false);
-                        this.ctx_compress = Some((
+                        this.data_mut().ctx_compress = Some((
                             true,
                             if compressed {
                                 "已压缩".to_string()
@@ -224,7 +225,9 @@ impl ClientApp {
                         this.load_session_usage(cx);
                         this.load_sessions(cx);
                     }
-                    Err(e) => this.ctx_compress = Some((false, format!("压缩失败：{e}"))),
+                    Err(e) => {
+                        this.data_mut().ctx_compress = Some((false, format!("压缩失败：{e}")))
+                    }
                 }
                 cx.notify();
             });
@@ -394,7 +397,7 @@ impl ClientApp {
     ) {
         self.model_menu_open = false;
         self.thinking_menu_open = false;
-        self.ctx_panel_open = false;
+        self.data_mut().ctx_panel_open = false;
         self.session_model = Some((provider.clone(), model.clone()));
         // 新模型没声明当前档位 → 复位 default（与 vite `ThinkingSelect` 的
         // useEffect 兜底同逻辑；否则会把一个该模型不认识的档位发给后端）
@@ -1226,7 +1229,7 @@ impl ClientApp {
                                             .on_click(cx.listener(|this, _, _window, cx| {
                                                 this.model_menu_open = !this.model_menu_open;
                                                 this.thinking_menu_open = false;
-                                                this.ctx_panel_open = false;
+                                                this.data_mut().ctx_panel_open = false;
                                                 cx.notify();
                                             }))
                                             .children(if self.model_menu_open {
@@ -1272,16 +1275,17 @@ impl ClientApp {
                                                     ),
                                             )
                                             .on_click(cx.listener(|this, _, _window, cx| {
-                                                this.ctx_panel_open = !this.ctx_panel_open;
+                                                this.data_mut().ctx_panel_open =
+                                                    !this.data().ctx_panel_open;
                                                 // 三个浮层互斥：开一个收另外两个
                                                 this.model_menu_open = false;
                                                 this.thinking_menu_open = false;
-                                                if !this.ctx_panel_open {
-                                                    this.ctx_compress = None;
+                                                if !this.data().ctx_panel_open {
+                                                    this.data_mut().ctx_compress = None;
                                                 }
                                                 cx.notify();
                                             }))
-                                            .children(if self.ctx_panel_open {
+                                            .children(if self.data().ctx_panel_open {
                                                 Some(deferred(self.render_ctx_panel(cx)))
                                             } else {
                                                 None
@@ -1383,8 +1387,8 @@ impl ClientApp {
             .text_color(rgb(colors::TEXT_TERTIARY()));
         // 显示值优先取**动画中间帧**（`usage_shown`）：它只在数值刚变的那 260ms 里
         // 非空，其余时刻回落到权威值 `session_usage`。两者都是 `(未命中, 命中, 输出)`。
-        let shown = self.usage_shown.or(self.session_usage);
-        if shown.is_none() && self.request_perf.is_none() {
+        let shown = self.data().usage_shown.or(self.data().session_usage);
+        if shown.is_none() && self.data().request_perf.is_none() {
             // 空内容但**等高**：占位不留白条，也不让布局跳
             return div().px_4().child(inner).into_any_element();
         }
@@ -1405,7 +1409,7 @@ impl ClientApp {
                 .child(dot())
                 .child(div().child(format!("缓存命中率 {hit_rate}%")));
         }
-        if let Some((ttft, duration, completion)) = self.request_perf {
+        if let Some((ttft, duration, completion)) = self.data().request_perf {
             right = right.child(div().child(format!(
                 "TTFT {}",
                 ttft.map(format_ms).unwrap_or_else(|| "—".to_string())
@@ -1442,11 +1446,11 @@ impl ClientApp {
     ///
     /// 关面板时连 `ctx_compress`（压缩结果提示）一起清，与点圆环关闭时的口径一致。
     pub(crate) fn close_composer_popovers(&mut self) -> bool {
-        let had = self.model_menu_open || self.thinking_menu_open || self.ctx_panel_open;
+        let had = self.model_menu_open || self.thinking_menu_open || self.data().ctx_panel_open;
         self.model_menu_open = false;
         self.thinking_menu_open = false;
-        self.ctx_panel_open = false;
-        self.ctx_compress = None;
+        self.data_mut().ctx_panel_open = false;
+        self.data_mut().ctx_compress = None;
         had
     }
 
@@ -1579,7 +1583,7 @@ impl ClientApp {
                             item_ix: first,
                             offset_in_item: px(0.),
                         });
-                        this.ctx_panel_open = false;
+                        this.data_mut().ctx_panel_open = false;
                         cx.notify();
                     })),
             );
@@ -1629,7 +1633,7 @@ impl ClientApp {
                 .on_click(cx.listener(|this, _, _window, cx| this.compress_session(cx)));
         }
         ctx_panel = ctx_panel.child(compress_btn);
-        if let Some((ok, msg)) = &self.ctx_compress {
+        if let Some((ok, msg)) = &self.data().ctx_compress {
             ctx_panel = ctx_panel.child(
                 div()
                     .text_color(rgb(if *ok {
@@ -1750,7 +1754,7 @@ impl ClientApp {
                         this.thinking_menu_open = !this.thinking_menu_open;
                         // 三个浮层互斥：开一个收另外两个
                         this.model_menu_open = false;
-                        this.ctx_panel_open = false;
+                        this.data_mut().ctx_panel_open = false;
                         cx.notify();
                     }))
                     .children(if thinking_open {

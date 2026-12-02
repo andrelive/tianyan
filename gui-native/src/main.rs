@@ -386,6 +386,17 @@ struct ClientApp {
     /// 上限 [`MAX_PARKED_SESSIONS`]，超出丢最久未用的（丢了只是退回「重拉 + 滚到底」
     /// 的旧行为，不会错）。
     pub(crate) parked: Vec<(Option<String>, SessionSnapshot)>,
+    /// 每会话的**服务端事实**（key = 会话 id；空串 = 还没落库的新会话）。
+    ///
+    /// 与 `parked`（视图态快照）的分工：数据留在这里、切会话**不搬**；切走存 / 切回取
+    /// 的只有滚动位置与测量缓存这些视图态。
+    ///
+    /// key 用 `String` 而不是 `Option<String>`：读路径（渲染每帧）要能零分配地查
+    /// `data()`，`HashMap<String, _>::get(&str)` 直接可用。
+    pub(crate) session_state: std::collections::HashMap<String, SessionData>,
+    /// [`Self::data`] 在槽位缺失时的只读兜底 —— 渲染路径不能因为一个缺失的槽位
+    /// 整体空白，也不该在渲染里 unwrap。
+    pub(crate) empty_data: SessionData,
     /// 上滚游标（`GET /sessions/{id}/messages` 的 `next_before_seq`）：
     /// 指向当前窗口**最早一条**的 seq；`None` = 已到链首，没有更早的了。
     pub(crate) oldest_seq: Option<i64>,
@@ -513,13 +524,6 @@ struct ClientApp {
     pub(crate) thinking_loaded: bool,
     /// 思考强度下拉是否展开
     pub(crate) thinking_menu_open: bool,
-    /// 最近一轮请求的**实时**用量（流式 `usage` 上报写入，切会话即清）。
-    /// 上下文占用优先取它，其次回落到消息链自带的 `usage`（见 `ctx_usage`）
-    pub(crate) ctx_live: Option<MsgUsage>,
-    /// 流式上报的上下文窗口：模型没声明 `context_length` 时的兜底分母
-    pub(crate) ctx_window_live: u64,
-    /// 上下文详情面板是否展开（点圆环打开：占用 / 缓存命中 / 输出 + 压缩入口）
-    pub(crate) ctx_panel_open: bool,
     /// 「本次按下的起点落在某个浮层触发按钮上」——**只服务于浮层的点外关闭**。
     ///
     /// 时序：根上的一次捕获监听先把它清零（每次按下都重置），触发按钮的捕获监听在
@@ -533,16 +537,6 @@ struct ClientApp {
     pub(crate) popover_trigger_pressed: bool,
     /// 压缩进行中（按钮禁点 + 文案「压缩中…」）
     pub(crate) ctx_compressing: bool,
-    /// 压缩结果提示：`(是否成功, 文案)`
-    pub(crate) ctx_compress: Option<(bool, String)>,
-    /// 会话 token 汇总（`GET /usage/stats?days=0&session_id=`）：
-    /// `(未命中输入, 缓存命中输入, 输出)`；全零时 `None`（不显示统计行）
-    pub(crate) session_usage: Option<(u64, u64, u64)>,
-    /// 统计行**动画中间帧**的累计值：`None` = 直接显示 `session_usage`（权威值）。
-    ///
-    /// 只在「数值变了」的那 260ms 里非空——数字滚动比直接跳变好读（每步都刷新一次，
-    /// 跳变看起来像数据在闪）。动画不改变权威值，也不参与 `/state` 断言。
-    pub(crate) usage_shown: Option<(u64, u64, u64)>,
     /// 统计行动画世代号：新值到达时 +1，旧动画任务见世代不符即自行退出（顶掉而不是叠加）。
     pub(crate) usage_anim_epoch: u64,
     /// 本会话各轮的产出物：`本轮用户消息 id → 变更文件列表`。
@@ -558,9 +552,6 @@ struct ClientApp {
     /// 收到该会话的快照帧就移出集合；超过 `SNAPSHOT_FIRST_FRAME_TIMEOUT_MS` 还在
     /// 集合里，说明订阅这条链路有问题，由兜底任务回退到 HTTP 拉一页。
     pub(crate) awaiting_snapshot: std::collections::HashSet<String>,
-    /// 最近一次请求性能（`GET /usage/recent?limit=1`）：
-    /// `(ttft_ms, duration_ms, completion_tokens)`；`duration_ms < 0` 时 `None`
-    pub(crate) request_perf: Option<(Option<i64>, i64, u64)>,
     /// 本会话的后台任务（`GET /api/v1/tasks` 按 `parent_session_id` 过滤）
     pub(crate) tasks: Vec<TaskRow>,
     /// 任务面板是否折叠（折叠成 36px 竖条，对齐 Tauri 版 dock 的收起态）
@@ -733,6 +724,36 @@ struct ClientApp {
 /// 不会出错。
 pub(crate) const MAX_PARKED_SESSIONS: usize = 12;
 
+/// 一个会话的**服务端事实**（上下文占用 / 用量 / 请求性能…）。
+///
+/// 与 [`SessionSnapshot`] 的分工：这里是**数据**（服务端给的、或从服务端算出来的），
+/// 快照里只留**视图态**（滚动位置 / 测量缓存 / 面板开合这类「用户此刻怎么看」）。
+///
+/// 为什么要分区：数据只有「当前一份」时，每个异步结果落地都得自己判断「我在写谁」，
+/// 漏一个就串台（实测漏了 5 处：回退输入框与快照、追问卡、任务列表、工作区文件页、
+/// 绑定目录后的文件树重建）。分区之后写路径一律带 `sid`，**「写当前」这个动作不存在**。
+///
+/// 逐步迁移：字段按族搬（先用量与上下文、再任务、再交互态、再工作区、最后消息）。
+/// 每搬一族就删掉 `ClientApp` 上对应的单字段 —— 留两个副本只会让「写哪一份」重新
+/// 变成判断题。
+#[derive(Default)]
+pub(crate) struct SessionData {
+    /// 最近一轮请求的**实时**用量（流式 `usage` 上报写入）
+    pub(crate) ctx_live: Option<MsgUsage>,
+    /// 流式上报的上下文窗口：模型没声明 `context_length` 时的兜底分母
+    pub(crate) ctx_window_live: u64,
+    /// 上下文详情面板是否展开（按会话记：切回来仍是展开的）
+    pub(crate) ctx_panel_open: bool,
+    /// 压缩结果提示：`(是否成功, 文案)`
+    pub(crate) ctx_compress: Option<(bool, String)>,
+    /// 会话 token 汇总：`(未命中输入, 缓存命中输入, 输出)`；全零时 `None`
+    pub(crate) session_usage: Option<(u64, u64, u64)>,
+    /// 统计行**动画中间帧**的累计值：`None` = 直接显示 `session_usage`（权威值）
+    pub(crate) usage_shown: Option<(u64, u64, u64)>,
+    /// 最近一次请求性能：`(ttft_ms, duration_ms, completion_tokens)`
+    pub(crate) request_perf: Option<(Option<i64>, i64, u64)>,
+}
+
 /// 一个会话的**视图状态快照**（切走时 park、切回时 restore）。
 ///
 /// ## 为什么需要它
@@ -806,14 +827,7 @@ pub(crate) struct SessionSnapshot {
     /// max（实测反馈：「偶尔会变化，不知道是丢了还是没变」）。未知就必须显示未知，
     /// 不能替用户断言「你选的是 default」。
     pub(crate) thinking_loaded: bool,
-    // ── 上下文环 ──
-    pub(crate) ctx_live: Option<MsgUsage>,
-    pub(crate) ctx_window_live: u64,
-    pub(crate) ctx_panel_open: bool,
-    pub(crate) ctx_compress: Option<(bool, String)>,
-    // ── 输入卡片下方统计行（restore 后 `load_session_usage` 会刷新为权威值）──
-    pub(crate) session_usage: Option<(u64, u64, u64)>,
-    pub(crate) request_perf: Option<(Option<i64>, i64, u64)>,
+    // 上下文环 / 统计行 / 请求性能已迁入 `SessionData`（按会话分区，见 `session_state`）
     /// 各轮产出物（`本轮用户消息 id → 文件列表`）与所属工作目录。
     pub(crate) turn_artifacts: std::collections::HashMap<String, Vec<ArtifactRow>>,
     pub(crate) artifacts_workdir: Option<String>,

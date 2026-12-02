@@ -953,7 +953,7 @@ impl ClientApp {
                 "ctx_pct": self.ctx_pct(),
                 "ctx_cache_read": self.ctx_usage().map(|u| u.cache_read),
                 "ctx_completion": self.ctx_usage().map(|u| u.completion_tokens),
-                "ctx_panel_open": self.ctx_panel_open,
+                "ctx_panel_open": self.data().ctx_panel_open,
                 "ctx_compressing": self.ctx_compressing,
                 // 图片放大遮罩是否打开（点击用户消息图片）
                 "zoomed_image": self.zoomed_image.is_some(),
@@ -1007,7 +1007,7 @@ impl ClientApp {
                 "composer_rows": self.input.read(cx).rows_cache.get(),
                 // 输入的选区（字节区间；断言「按住拖动能不能选中」）
                 "composer_selection": input_selection_json(&self.input, cx),
-                "ctx_compress": self.ctx_compress.as_ref().map(|(ok, m)| serde_json::json!({
+                "ctx_compress": self.data().ctx_compress.as_ref().map(|(ok, m)| serde_json::json!({
                     "ok": ok, "message": m,
                 })),
                 // 思考强度：档位集来自当前模型声明；`options` 为 None = 该模型不支持思考
@@ -1018,16 +1018,16 @@ impl ClientApp {
                 "thinking_label": self.thinking_label(),
                 "thinking_options": self.thinking_options(),
                 "thinking_menu_open": self.thinking_menu_open,
-                "session": self.session_usage.map(|(i, c, o)| serde_json::json!({
+                "session": self.data().session_usage.map(|(i, c, o)| serde_json::json!({
                     "input_uncached": i, "input_cached": c, "output": o,
                 })),
                 // 统计行数字滚动的**中间帧**（None = 静止，直接显示权威值）：
                 // 数值刚变的那 260ms 内非空 —— 断言「不是硬跳」靠它（ADR-052：
                 // state 是断言面）。权威值仍是上面的 `session`。
-                "session_shown": self.usage_shown.map(|(i, c, o)| serde_json::json!({
+                "session_shown": self.data().usage_shown.map(|(i, c, o)| serde_json::json!({
                     "input_uncached": i, "input_cached": c, "output": o,
                 })),
-                "request": self.request_perf.map(|(ttft, dur, completion)| serde_json::json!({
+                "request": self.data().request_perf.map(|(ttft, dur, completion)| serde_json::json!({
                     "ttft_ms": ttft, "duration_ms": dur,
                     "completion_tokens": completion,
                     "tokens_per_sec": tokens_per_sec(ttft, dur, completion),
@@ -1248,12 +1248,12 @@ impl ClientApp {
             }
             // 上下文详情面板：`open` 显式指定，不带才取反（同上面两处的口径）
             "ctx_panel" => {
-                self.ctx_panel_open = cmd
+                self.data_mut().ctx_panel_open = cmd
                     .get("open")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(!self.ctx_panel_open);
-                if !self.ctx_panel_open {
-                    self.ctx_compress = None;
+                    .unwrap_or(!self.data().ctx_panel_open);
+                if !self.data().ctx_panel_open {
+                    self.data_mut().ctx_compress = None;
                 }
                 // 两个浮层同一位置：开一收一
                 self.model_menu_open = false;
@@ -1269,7 +1269,7 @@ impl ClientApp {
                     .unwrap_or(!self.thinking_menu_open);
                 // 三个浮层互斥：开一收二
                 self.model_menu_open = false;
-                self.ctx_panel_open = false;
+                self.data_mut().ctx_panel_open = false;
                 cx.notify();
             }
             // 选择思考强度：`effort` 缺省/`off` = default（不附加思考参数）
@@ -1369,7 +1369,7 @@ impl ClientApp {
                     .and_then(|v| v.as_bool())
                     .unwrap_or(!self.model_menu_open);
                 self.thinking_menu_open = false;
-                self.ctx_panel_open = false;
+                self.data_mut().ctx_panel_open = false;
                 cx.notify();
             }
             "respond_approval" => {

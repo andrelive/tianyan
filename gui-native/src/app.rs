@@ -258,6 +258,8 @@ impl ClientApp {
             stream_epoch: 0,
             draft_restore_path: String::new(),
             parked: Vec::new(),
+            session_state: std::collections::HashMap::new(),
+            empty_data: SessionData::default(),
             oldest_seq: None,
             has_more_history: false,
             loading_older: false,
@@ -293,16 +295,9 @@ impl ClientApp {
             thinking: None,
             thinking_loaded: true,
             thinking_menu_open: false,
-            ctx_live: None,
-            ctx_window_live: 0,
-            ctx_panel_open: false,
             popover_trigger_pressed: false,
             ctx_compressing: false,
-            ctx_compress: None,
-            session_usage: None,
-            usage_shown: None,
             usage_anim_epoch: 0,
-            request_perf: None,
             turn_artifacts: std::collections::HashMap::new(),
             artifacts_workdir: None,
             awaiting_snapshot: std::collections::HashSet::new(),
@@ -1293,7 +1288,7 @@ impl ClientApp {
                 if let Some(u) = ev.get("usage").filter(|_| !self.offline) {
                     let prompt = u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                     if prompt > 0 {
-                        self.ctx_live = Some(MsgUsage {
+                        self.data_mut().ctx_live = Some(MsgUsage {
                             prompt_tokens: prompt,
                             completion_tokens: u
                                 .get("completion_tokens")
@@ -1303,7 +1298,7 @@ impl ClientApp {
                         });
                     }
                     if let Some(win) = u.get("context_window").and_then(|v| v.as_u64()) {
-                        self.ctx_window_live = win;
+                        self.data_mut().ctx_window_live = win;
                     }
                 }
             }
@@ -1477,7 +1472,7 @@ impl ClientApp {
                             .get("perf_completion_tokens")
                             .and_then(|v| v.as_u64())
                             .unwrap_or(0);
-                        self.request_perf = Some((ttft, dur, completion));
+                        self.data_mut().request_perf = Some((ttft, dur, completion));
                         // 会话累计（未命中输入 / 缓存命中 / 输出 / 命中率）**同帧**
                         // 带过来：后端在 `record_usage_log` 落库后用同一事件下发，
                         // 所以这里不再发 `/usage/stats` 请求 —— 少一条刷新链路，
@@ -2638,6 +2633,30 @@ impl ClientApp {
     pub(crate) fn is_stale_for(&self, session: &str) -> bool {
         self.current_session.as_deref() != Some(session)
     }
+
+    /// 当前会话的数据（只读）。槽位缺失时给一份空数据。
+    ///
+    /// 正常流程里 `open_session` / `start_new_session` 已经插好槽位，缺失说明装配漏了；
+    /// 渲染路径不 unwrap（否则整块界面空白），只退化成空值。
+    pub(crate) fn data(&self) -> &SessionData {
+        let key = self.current_session.as_deref().unwrap_or_default();
+        self.session_state.get(key).unwrap_or(&self.empty_data)
+    }
+
+    /// 当前会话的数据（可变；槽位不存在就插入）。
+    pub(crate) fn data_mut(&mut self) -> &mut SessionData {
+        let key = self.current_session.clone().unwrap_or_default();
+        self.session_state.entry(key).or_default()
+    }
+
+    /// **指定会话**的数据（可变；槽位不存在就插入）。
+    ///
+    /// 异步落地必须走这个 —— `sid` 是发起请求时捕获的会话 id。只有「写当前会话」
+    /// 才用 [`Self::data_mut`]；这条约定是本次分区改动的核心：写路径一律带 `sid`，
+    /// 于是「写错会话」在结构上不再可能。
+    pub(crate) fn data_mut_of(&mut self, sid: &str) -> &mut SessionData {
+        self.session_state.entry(sid.to_string()).or_default()
+    }
     /// 当前会话是否「有轮在跑」—— 按钮 / 输入闸门的**唯一**判据。
     ///
     /// 两路**并联**（vite `isStreaming || turnRunning` 同口径）：
@@ -2736,16 +2755,19 @@ impl ClientApp {
     /// `usage_shown` 只是它的插值中间帧（`None` = 直接显示权威值）。世代号
     /// `usage_anim_epoch` 让「后到的新值」顶掉正在跑的动画，不会两个任务同时写。
     pub(crate) fn set_session_usage(&mut self, next: (u64, u64, u64), cx: &mut Context<Self>) {
-        let prev = self.usage_shown.or(self.session_usage).unwrap_or((0, 0, 0));
-        self.session_usage = Some(next);
+        let prev = {
+            let d = self.data();
+            d.usage_shown.or(d.session_usage).unwrap_or((0, 0, 0))
+        };
+        self.data_mut().session_usage = Some(next);
         if prev == next {
             // 数值没变（同一帧重复到达 / 首次回填）：不用动画，直接显示权威值
-            self.usage_shown = None;
+            self.data_mut().usage_shown = None;
             return;
         }
         self.usage_anim_epoch = self.usage_anim_epoch.wrapping_add(1);
         let epoch = self.usage_anim_epoch;
-        self.usage_shown = Some(prev);
+        self.data_mut().usage_shown = Some(prev);
         const DUR_MS: f32 = 260.0;
         cx.spawn(async move |this, cx| {
             let start = std::time::Instant::now();
@@ -2762,9 +2784,9 @@ impl ClientApp {
                             return true; // 被新动画顶掉：这个任务自行退出
                         }
                         if p >= 1.0 {
-                            this.usage_shown = None; // 收尾：回到权威值
+                            this.data_mut().usage_shown = None; // 收尾：回到权威值
                         } else {
-                            this.usage_shown = Some((
+                            this.data_mut().usage_shown = Some((
                                 lerp_u64(prev.0, next.0, e),
                                 lerp_u64(prev.1, next.1, e),
                                 lerp_u64(prev.2, next.2, e),
@@ -2843,11 +2865,11 @@ impl ClientApp {
                 match usage {
                     Some(u) => this.set_session_usage(u, cx),
                     None => {
-                        this.session_usage = None;
-                        this.usage_shown = None;
+                        this.data_mut().session_usage = None;
+                        this.data_mut().usage_shown = None;
                     }
                 }
-                this.request_perf = perf;
+                this.data_mut().request_perf = perf;
                 cx.notify();
             });
         })

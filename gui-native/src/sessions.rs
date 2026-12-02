@@ -365,12 +365,6 @@ impl ClientApp {
             session_model: self.session_model.take(),
             thinking: self.thinking.take(),
             thinking_loaded: self.thinking_loaded,
-            ctx_live: self.ctx_live.take(),
-            ctx_window_live: std::mem::take(&mut self.ctx_window_live),
-            ctx_panel_open: std::mem::take(&mut self.ctx_panel_open),
-            ctx_compress: self.ctx_compress.take(),
-            session_usage: self.session_usage.take(),
-            request_perf: self.request_perf.take(),
             turn_artifacts: std::mem::take(&mut self.turn_artifacts),
             artifacts_workdir: self.artifacts_workdir.take(),
             todos: std::mem::take(&mut self.todos),
@@ -422,13 +416,6 @@ impl ClientApp {
         // 没有快照 = 没有可信值：先按「未知」渲染（显示「…」），
         // 由 `open_session` 里的 `load_session_model` 回来后再落到 default 或具体档位
         self.thinking_loaded = false;
-        self.ctx_live = None;
-        self.ctx_window_live = 0;
-        self.ctx_panel_open = false;
-        self.ctx_compress = None;
-        self.session_usage = None;
-        self.usage_shown = None;
-        self.request_perf = None;
         // 产出物属于会话：切到新会话必须清，否则块的 key 挂着上个会话的消息 id
         self.turn_artifacts.clear();
         self.artifacts_workdir = None;
@@ -674,14 +661,8 @@ impl ClientApp {
         self.session_model = snap.session_model;
         self.thinking = snap.thinking;
         self.thinking_loaded = snap.thinking_loaded;
-        self.ctx_live = snap.ctx_live;
-        self.ctx_window_live = snap.ctx_window_live;
-        self.ctx_panel_open = snap.ctx_panel_open;
-        self.ctx_compress = snap.ctx_compress;
-        self.session_usage = snap.session_usage;
         // 恢复是「换了一份权威值」，不接上一个会话的动画中间帧
-        self.usage_shown = None;
-        self.request_perf = snap.request_perf;
+        self.data_mut().usage_shown = None;
         self.turn_artifacts = snap.turn_artifacts;
         self.artifacts_workdir = snap.artifacts_workdir;
         self.todos = snap.todos;
@@ -822,6 +803,10 @@ impl ClientApp {
         self.park_view_state();
         self.dismiss_session_scoped_dialogs();
         self.current_session = None;
+        // 「新会话」的数据槽要清：视图态（键 `None`）有 park/restore 语义，允许恢复
+        // 上一次「输入到一半的新会话」；但**数据**属于会话事实，不能跟着复用 ——
+        // 否则新建第二个会话时，上一条新会话的用量 / 上下文占用会被当成它的事实读出来。
+        self.session_state.remove("");
         // 「新会话」也有一份自己的视图状态（键 = None）：之前 park 过就恢复，
         // 首次则清默认。这样「新建会话 → 输入 → 切走 → 再点新建」不会带着上一次
         // 新建会话的面板/折叠状态。
@@ -1061,6 +1046,9 @@ impl ClientApp {
                 Ok(()) => {
                     let _ = this.update(cx, |this, cx| {
                         this.sessions_data.retain(|s| s.id != id);
+                        // 会话删了，它的数据槽也一起清：id 若被复用（新建会话拿到同一个 id），
+                        // 残留的用量 / 上下文占用会被当成"这个新会话的事实"读出来
+                        this.session_state.remove(&id);
                         // 该会话的输入草稿随会话一起清掉（否则会话列表里删了、
                         // 草稿还挂在 HashMap 里，长期不退出会缓涨）
                         // 该会话的输入框实体也不能留着（否则删掉的会话还能靠它"复活"输入内容）
@@ -1086,9 +1074,6 @@ impl ClientApp {
                             );
                             this.message_total = 0;
                             this.current_title = "选择左侧会话查看消息".to_string();
-                            this.session_usage = None;
-                            this.usage_shown = None;
-                            this.request_perf = None;
                             this.todos.clear();
                             this.goals.clear();
                         }
