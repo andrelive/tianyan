@@ -545,7 +545,7 @@ impl ClientApp {
     /// 答案取值见 `clarify_answer_of`：**编辑框里有字就用编辑框的**（等价 vite 的
     /// `selected ?? customs.trim()`），否则用点选的选项。
     pub(crate) fn submit_clarification(&mut self, cx: &mut Context<Self>) {
-        let Some(questions) = self.clarification.clone() else {
+        let Some(questions) = self.data().clarification.clone() else {
             return;
         };
         let Some(sid) = self.current_session.clone() else {
@@ -579,9 +579,9 @@ impl ClientApp {
                             return;
                         }
                         this.set_status("回答已提交".to_string());
-                        this.clarification = None;
-                        this.clarify_answers.clear();
-                        this.clarify_tab = 0;
+                        this.data_mut().clarification = None;
+                        this.data_mut().clarify_answers.clear();
+                        this.data_mut().clarify_tab = 0;
                         this.clarify_inputs.clear();
                         this.clarify_inputs_error = None;
                     }
@@ -605,12 +605,21 @@ impl ClientApp {
                 return text;
             }
         }
-        self.clarify_answers.get(i).cloned().unwrap_or_default()
+        self.data()
+            .clarify_answers
+            .get(i)
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// 「补充信息」那一屏的文本（可选；空串 = 没填）。
     pub(crate) fn clarify_extra_of(&self, cx: &gpui_kit::App) -> String {
-        let n = self.clarification.as_ref().map(|q| q.len()).unwrap_or(0);
+        let n = self
+            .data()
+            .clarification
+            .as_ref()
+            .map(|q| q.len())
+            .unwrap_or(0);
         self.clarify_inputs
             .get(n)
             .map(|ed| ed.read(cx).value().trim().to_string())
@@ -649,12 +658,13 @@ impl ClientApp {
         use gpui_kit::component::input::TextareaState;
 
         // 离线会话的事件（`apply_event_offline`）不得碰当前会话的编辑框实体：
-        // 那里 `self.clarification` 装的是**别的会话**的问题，按它建出来的框
+        // 那里 `self.data().clarification` 装的是**别的会话**的问题，按它建出来的框
         // 数量、占位文字都对不上，还会把用户已经写了一半的回答整批换掉。
         if self.offline {
             return;
         }
         let need = self
+            .data()
             .clarification
             .as_ref()
             .map(|q| q.len() + 1)
@@ -721,18 +731,18 @@ impl ClientApp {
         option: String,
         cx: &mut Context<Self>,
     ) {
-        let Some(questions) = self.clarification.as_ref() else {
+        let Some(questions) = self.data().clarification.as_ref() else {
             return;
         };
         let n = questions.len();
         if qi >= n {
             return;
         }
-        if let Some(slot) = self.clarify_answers.get_mut(qi) {
+        if let Some(slot) = self.data_mut().clarify_answers.get_mut(qi) {
             *slot = option;
         }
         // 选完自动进下一屏（最后一题 → 「补充信息」屏）
-        self.clarify_tab = (qi + 1).min(n);
+        self.data_mut().clarify_tab = (qi + 1).min(n);
         cx.notify();
     }
 
@@ -748,12 +758,12 @@ impl ClientApp {
     /// 而是编辑框实体建不起来时渲染层返回了空元素（见
     /// [`Self::render_clarify_editor`] 与 [`Self::ensure_clarify_inputs`]）。
     pub(crate) fn render_clarification(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(questions) = self.clarification.clone() else {
+        let Some(questions) = self.data().clarification.clone() else {
             return div().into_any_element();
         };
         let n = questions.len();
         let extra_tab = n; // 最后一屏 = 补充信息
-        let tab = self.clarify_tab.min(extra_tab);
+        let tab = self.data().clarify_tab.min(extra_tab);
         let is_extra = tab == extra_tab;
         let answered: Vec<bool> = (0..n)
             .map(|i| !self.clarify_answer_of(i, cx).trim().is_empty())
@@ -808,7 +818,7 @@ impl ClientApp {
             tabs = tabs.child(
                 pill.child(label)
                     .on_click(cx.listener(move |this, _, _w, cx| {
-                        this.clarify_tab = i;
+                        this.data_mut().clarify_tab = i;
                         cx.notify();
                     })),
             );
@@ -833,7 +843,7 @@ impl ClientApp {
         };
         tabs = tabs.child(extra_pill.child("补充信息").on_click(cx.listener(
             move |this, _, _w, cx| {
-                this.clarify_tab = extra_tab;
+                this.data_mut().clarify_tab = extra_tab;
                 cx.notify();
             },
         )));
@@ -868,6 +878,7 @@ impl ClientApp {
                 for (oi, option) in options.iter().enumerate() {
                     let selected = custom_empty
                         && self
+                            .data()
                             .clarify_answers
                             .get(tab)
                             .map(|a| a == option)
@@ -958,8 +969,13 @@ impl ClientApp {
                     submit
                         .child("提交回答")
                         .on_click(cx.listener(move |this, _, _w, cx| {
-                            if this.clarification.is_some() {
-                                let n = this.clarification.as_ref().map(|q| q.len()).unwrap_or(0);
+                            if this.data().clarification.is_some() {
+                                let n = this
+                                    .data()
+                                    .clarification
+                                    .as_ref()
+                                    .map(|q| q.len())
+                                    .unwrap_or(0);
                                 let ok = (0..n)
                                     .all(|i| !this.clarify_answer_of(i, cx).trim().is_empty());
                                 if ok {
@@ -1090,7 +1106,7 @@ impl ClientApp {
                     if this.current_session != session {
                         return;
                     }
-                    this.pending_approvals = rows;
+                    this.data_mut().pending_approvals = rows;
                     cx.notify();
                 });
             }
@@ -1135,7 +1151,7 @@ impl ClientApp {
     /// 只显示**第一条**待审批：审批是一个个来的，堆一屏横幅既看不出关系也不知道点哪个；
     /// 处理完一条，下一条自然顶上（轮询刷新）。
     pub(crate) fn render_approval_banner(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(a) = self.pending_approvals.first() else {
+        let Some(a) = self.data().pending_approvals.first() else {
             return div().into_any_element();
         };
         let rid_approve = a.request_id.clone();

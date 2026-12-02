@@ -572,12 +572,12 @@ impl ClientApp {
                 "todo_total": g.todo_total, "todo_done": g.todo_done,
             })).collect::<Vec<_>>(),
             "todo_bar_collapsed": self.data().todo_bar_collapsed,
-            "approvals": self.pending_approvals.iter().map(|a| serde_json::json!({
+            "approvals": self.data().pending_approvals.iter().map(|a| serde_json::json!({
                 "request_id": &a.request_id,
                 "description": &a.description,
                 "risk": &a.risk,
             })).collect::<Vec<_>>(),
-            "clarification": self.clarification.as_ref().map(|qs| {
+            "clarification": self.data().clarification.as_ref().map(|qs| {
                 qs.iter().enumerate().map(|(i, (q, opts))| serde_json::json!({
                     "question": q, "options": opts,
                     // 最终答案口径与提交一致（编辑框优先、其次点选）
@@ -586,7 +586,7 @@ impl ClientApp {
                 })).collect::<Vec<_>>()
             }),
             // 追问分步 tab（0..问题数 = 问题屏；== 问题数 = 「补充信息」屏）
-            "clarify_tab": self.clarify_tab,
+            "clarify_tab": self.data().clarify_tab,
             "clarify_extra": self.clarify_extra_of(cx),
             // 编辑框实体的**实际个数**（应为 `问题数 + 1`：每问一个 + 常驻补充信息框）。
             // 断言面：卡片渲染出「补充其他信息（可选）」这块标题，不等于下面那个
@@ -901,7 +901,7 @@ impl ClientApp {
                 "tabs": SettingsTab::ALL.iter().map(|t| t.key()).collect::<Vec<_>>(),
                 "config_loaded": self.raw_config.is_some(),
                 "menu_open": self.model_menu_open,
-                "session_model": &self.session_model,
+                "session_model": &self.data().session_model,
                 "current_model": self.current_model_label(),
                 "editing_provider": &self.editing_provider,
                 "models": self.models.iter().map(|m| serde_json::json!({
@@ -1011,10 +1011,10 @@ impl ClientApp {
                     "ok": ok, "message": m,
                 })),
                 // 思考强度：档位集来自当前模型声明；`options` 为 None = 该模型不支持思考
-                "thinking": self.thinking.clone(),
+                "thinking": self.data().thinking.clone(),
                 // false = 还没从服务端确认（选择器显示「…」）。断言「未知态会收敛」
                 // 靠它：`select_session` 之后立刻读是 false，settle 之后应变 true。
-                "thinking_loaded": self.thinking_loaded,
+                "thinking_loaded": self.data().thinking_loaded,
                 "thinking_label": self.thinking_label(),
                 "thinking_options": self.thinking_options(),
                 "thinking_menu_open": self.thinking_menu_open,
@@ -1377,6 +1377,7 @@ impl ClientApp {
                 let request_id = match arg_opt(cmd, "request_id") {
                     Some(id) => id,
                     None => self
+                        .data()
                         .pending_approvals
                         .first()
                         .map(|a| a.request_id.clone())
@@ -1394,10 +1395,13 @@ impl ClientApp {
                 let qi: usize = arg_str(cmd, "index")?
                     .parse()
                     .map_err(|_| "index 必须是数字".to_string())?;
-                let Some(questions) = self.clarification.clone() else {
+                let Some(questions) = self.data().clarification.clone() else {
                     return Err("当前没有待回答的追问".to_string());
                 };
-                let tab = self.clarify_tab.min(questions.len().saturating_sub(1));
+                let tab = self
+                    .data()
+                    .clarify_tab
+                    .min(questions.len().saturating_sub(1));
                 let option = questions[tab]
                     .1
                     .get(qi)
@@ -1410,8 +1414,13 @@ impl ClientApp {
                 let tab: usize = arg_str(cmd, "tab")?
                     .parse()
                     .map_err(|_| "tab 必须是数字".to_string())?;
-                let max = self.clarification.as_ref().map(|q| q.len()).unwrap_or(0);
-                self.clarify_tab = tab.min(max);
+                let max = self
+                    .data()
+                    .clarification
+                    .as_ref()
+                    .map(|q| q.len())
+                    .unwrap_or(0);
+                self.data_mut().clarify_tab = tab.min(max);
                 cx.notify();
             }
             // 写追问编辑框正文（多行输入的布局验收用）：与用户键入落到同一个
@@ -1454,14 +1463,19 @@ impl ClientApp {
                             .collect()
                     })
                     .ok_or("缺少参数 answers（字符串数组）")?;
-                let expect = self.clarification.as_ref().map(|q| q.len()).unwrap_or(0);
+                let expect = self
+                    .data()
+                    .clarification
+                    .as_ref()
+                    .map(|q| q.len())
+                    .unwrap_or(0);
                 if expect == 0 {
                     return Err("当前没有待回答的追问".to_string());
                 }
                 if answers.len() != expect {
                     return Err(format!("answers 长度应为 {expect}，实际 {}", answers.len()));
                 }
-                self.clarify_answers = answers;
+                self.data_mut().clarify_answers = answers;
                 self.submit_clarification(cx);
             }
             // ---- 子智能体 ----

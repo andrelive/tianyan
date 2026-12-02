@@ -502,22 +502,9 @@ struct ClientApp {
     /// 会把回归面摊太开。留原始 JSON 是为了「配置里有的字段都能看到」，不必为每个
     /// 字段在 GUI 侧建模。
     pub(crate) raw_config: Option<serde_json::Value>,
-    /// 会话级模型选择（`(provider, model)`）：None = 回落到 `preferences.chat`
-    pub(crate) session_model: Option<(String, String)>,
     /// 模型下拉是否展开
     pub(crate) model_menu_open: bool,
-    /// 会话级思考强度：`None` = default（不附加思考参数，是否思考由模型决定）。
-    /// 档位值来自当前模型声明的 `reasoning_efforts`，**原样展示不翻译**
-    /// （厂商可能给 low / high / max 等任意值）
-    pub(crate) thinking: Option<String>,
-    /// 思考强度是否**已从服务端确认过**——`None` 的两种含义必须分开。
-    ///
-    /// `thinking = None` 有两种来源：① 真的选了 default（不附加思考参数）；
-    /// ② 会话刚打开、`GET /sessions/{id}/model` 还在路上。此前两者都渲染成
-    /// 「default」，冷启动打开一个设了 `max` 的会话会先显示 default 再跳成 max
-    /// （实测反馈：「偶尔会变化，不知道是丢了还是没变」）。未知就显示未知，
-    /// 不替用户断言「你选的是 default」。
-    pub(crate) thinking_loaded: bool,
+    // 会话级模型 / 思考强度已迁入 `SessionData`（会话头的服务端事实，按会话分区）
     /// 思考强度下拉是否展开
     pub(crate) thinking_menu_open: bool,
     /// 「本次按下的起点落在某个浮层触发按钮上」——**只服务于浮层的点外关闭**。
@@ -540,17 +527,7 @@ struct ClientApp {
     /// 收到该会话的快照帧就移出集合；超过 `SNAPSHOT_FIRST_FRAME_TIMEOUT_MS` 还在
     /// 集合里，说明订阅这条链路有问题，由兜底任务回退到 HTTP 拉一页。
     pub(crate) awaiting_snapshot: std::collections::HashSet<String>,
-    /// 本会话的待审批操作（`GET /api/v1/approval/status` 按 `session_id` 过滤）
-    pub(crate) pending_approvals: Vec<ApprovalRow>,
-    /// 待回答的追问（`ask_user` 同步工具挂起时）：`(问题, 选项)`
-    pub(crate) clarification: Option<Vec<(String, Vec<String>)>>,
-    /// 已选答案（与 `clarification` 等长；空串 = 未答）
-    ///
-    /// 只存**点选项**的结果；用户自己打的文本在 `clarify_inputs` 的编辑框里
-    /// （`clarify_answer_of` 负责合并两者，语义与 vite `selected ?? customs` 一致）。
-    pub(crate) clarify_answers: Vec<String>,
-    /// 追问卡片当前的分步 tab（`0..questions.len()`；最后一屏 = 补充信息）
-    pub(crate) clarify_tab: usize,
+    // 待审批 / 追问（问题 + 已选答案 + 分步 tab）已迁入 `SessionData`
     /// 追问的编辑框（**每问题一个** + 末尾一个「补充信息」框）
     ///
     /// 为什么不是一个共享框：切 tab 只是换显示哪一个，共享框会把上一个问题的草稿
@@ -748,6 +725,20 @@ pub(crate) struct SessionData {
     pub(crate) expanded_task: Option<String>,
     /// 子代理任务的消息缓存（`task_id` → 结构化消息，供活动流渲染）
     pub(crate) task_messages: std::collections::HashMap<String, Vec<MsgRow>>,
+    /// 会话级模型 `(provider, model)`（服务端会话头的权威值）
+    pub(crate) session_model: Option<(String, String)>,
+    /// 思考强度（`None` = 未设置，显示未知）
+    pub(crate) thinking: Option<String>,
+    /// 思考强度是否已从服务端确认（`false` = 先显示「…」，不替用户断言 default）
+    pub(crate) thinking_loaded: bool,
+    /// 本会话的待审批操作（按 `session_id` 过滤）
+    pub(crate) pending_approvals: Vec<ApprovalRow>,
+    /// 待回答的追问：`(问题, 选项)`
+    pub(crate) clarification: Option<Vec<(String, Vec<String>)>>,
+    /// 已选答案（与 `clarification` 等长；空串 = 未答）
+    pub(crate) clarify_answers: Vec<String>,
+    /// 追问卡片停在哪一屏（切回时回到同一屏）
+    pub(crate) clarify_tab: usize,
 }
 
 /// 一个会话的**视图状态快照**（切走时 park、切回时 restore）。
@@ -812,25 +803,8 @@ pub(crate) struct SessionSnapshot {
     // ── 输入区 ──
     /// 待发送图片（文本草稿在**每会话一个输入框实体**里，见 `ClientApp::inputs`）
     pub(crate) composer_images: Vec<String>,
-    /// 会话级模型 / 思考强度（服务端权威，restore 后仍会被 `load_session_model` 刷新）
-    pub(crate) session_model: Option<(String, String)>,
-    pub(crate) thinking: Option<String>,
-    /// 思考强度是否**已从服务端确认过**（`None` 的两种含义必须分开）。
-    ///
-    /// `thinking = None` 有两种来源：① 真的选了 default（不附加思考参数）；
-    /// ② 会话刚打开、`GET /sessions/{id}/model` 还在路上。此前两者都渲染成
-    /// 「default」，用户冷启动打开一个设了 `max` 的会话时会先看到 default 再跳成
-    /// max（实测反馈：「偶尔会变化，不知道是丢了还是没变」）。未知就必须显示未知，
-    /// 不能替用户断言「你选的是 default」。
-    pub(crate) thinking_loaded: bool,
-    // 上下文环 / 统计行 / 请求性能 / 产出物 / 待办目标 / 任务面板
-    // 均已迁入 `SessionData`（按会话分区，见 `session_state`）
-    // ── 交互态（追问 / 审批）──
-    pub(crate) pending_approvals: Vec<ApprovalRow>,
-    pub(crate) clarification: Option<Vec<(String, Vec<String>)>>,
-    pub(crate) clarify_answers: Vec<String>,
-    /// 追问卡片停在哪一屏（切回时回到同一屏；编辑框实体不随快照走，restore 后重建）
-    pub(crate) clarify_tab: usize,
+    // 上下文环 / 统计行 / 请求性能 / 产出物 / 待办目标 / 任务面板 / 会话模型 /
+    // 思考强度 / 待审批 / 追问 均已迁入 `SessionData`（按会话分区，见 `session_state`）
     // ── 文件页（按会话绑定的工作目录解析）──
     pub(crate) ws_root: String,
     pub(crate) ws_path: String,

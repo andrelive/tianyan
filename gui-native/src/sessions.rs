@@ -232,17 +232,17 @@ impl ClientApp {
 
     /// 该会话此刻是否在等用户回答追问（`ask_user` 是同步工具，执行会挂起）。
     ///
-    /// 两处来源：当前会话看 `self.clarification`；**切走过**的会话看它自己那份
+    /// 两处来源：当前会话看 `self.data().clarification`；**切走过**的会话看它自己那份
     /// 快照（`parked`）—— 追问态随 `SessionSnapshot` 走，所以切回来还在，
     /// 左栏那一行上那个「等待你的回答」问号也要能看见（vite `SessionTabBar`
     /// 的 `pendingAsk` 同语义）。
     pub(crate) fn session_awaiting_answer(&self, id: &str) -> bool {
-        if self.current_session.as_deref() == Some(id) {
-            return self.clarification.is_some();
-        }
-        self.parked
-            .iter()
-            .any(|(k, s)| k.as_deref() == Some(id) && s.clarification.is_some())
+        // 数据已按会话分区：**不分当前 / 其它**，一律读那个会话自己的槽。
+        // 分区前这里是「当前看 self、切走的看 parked 快照」两套判据——快照不更新时
+        // 问号就消失（1.3.1 用户报的那个）。
+        self.data_of(id)
+            .map(|d| d.clarification.is_some())
+            .unwrap_or(false)
     }
 
     /// 把这个会话记进「已打开集合」（去重 + 超上限丢最早的**非当前**项）。
@@ -322,7 +322,7 @@ impl ClientApp {
             && self.message_total == 0
             && self.data().todos.is_empty()
             && self.data().goals.is_empty()
-            && self.pending_approvals.is_empty()
+            && self.data().pending_approvals.is_empty()
             && self.ws_root.is_empty();
         if empty {
             self.reset_view_state();
@@ -362,13 +362,6 @@ impl ClientApp {
             has_more_history: std::mem::take(&mut self.has_more_history),
             loading_older: std::mem::take(&mut self.loading_older),
             composer_images: std::mem::take(&mut self.composer_images),
-            session_model: self.session_model.take(),
-            thinking: self.thinking.take(),
-            thinking_loaded: self.thinking_loaded,
-            pending_approvals: std::mem::take(&mut self.pending_approvals),
-            clarification: self.clarification.take(),
-            clarify_answers: std::mem::take(&mut self.clarify_answers),
-            clarify_tab: std::mem::take(&mut self.clarify_tab),
             ws_root: std::mem::take(&mut self.ws_root),
             ws_path: std::mem::take(&mut self.ws_path),
             ws_entries: std::mem::take(&mut self.ws_entries),
@@ -402,17 +395,17 @@ impl ClientApp {
         self.has_more_history = false;
         self.loading_older = false;
         self.composer_images.clear();
-        self.session_model = None;
-        self.thinking = None;
+        self.data_mut().session_model = None;
+        self.data_mut().thinking = None;
         // 没有快照 = 没有可信值：先按「未知」渲染（显示「…」），
         // 由 `open_session` 里的 `load_session_model` 回来后再落到 default 或具体档位
-        self.thinking_loaded = false;
+        self.data_mut().thinking_loaded = false;
         // 产出物 / 待办 / 任务面板已随 `SessionData` 分区：这里只清**视图态**，
         // 数据由 `data()` 按会话 id 取（无槽 = 空）
-        self.pending_approvals.clear();
-        self.clarification = None;
-        self.clarify_answers.clear();
-        self.clarify_tab = 0;
+        self.data_mut().pending_approvals.clear();
+        self.data_mut().clarification = None;
+        self.data_mut().clarify_answers.clear();
+        self.data_mut().clarify_tab = 0;
         self.clarify_inputs.clear();
         self.ws_root.clear();
         self.ws_path.clear();
@@ -641,15 +634,8 @@ impl ClientApp {
         self.has_more_history = snap.has_more_history;
         self.loading_older = snap.loading_older;
         self.composer_images = snap.composer_images;
-        self.session_model = snap.session_model;
-        self.thinking = snap.thinking;
-        self.thinking_loaded = snap.thinking_loaded;
         // 恢复是「换了一份权威值」，不接上一个会话的动画中间帧
         self.data_mut().usage_shown = None;
-        self.pending_approvals = snap.pending_approvals;
-        self.clarification = snap.clarification;
-        self.clarify_answers = snap.clarify_answers;
-        self.clarify_tab = snap.clarify_tab;
         // 编辑框实体不进快照（Entity 不是可序列化/可复制的状态）：清空后由调用方
         // 的 `ensure_clarify_inputs(cx)` 按当前问题数重建（它需要 cx，而本函数只有 &mut self）
         self.clarify_inputs.clear();
@@ -797,7 +783,7 @@ impl ClientApp {
         // 不置 true 的话选择器会一直卡在「…」（`start_new_session` 不走
         // `open_session`，没有 `load_session_model` 来收敛它）。
         if self.current_session.is_none() {
-            self.thinking_loaded = true;
+            self.data_mut().thinking_loaded = true;
         }
         // 弹层是 UI 瞬态，不随会话恢复
         self.model_menu_open = false;

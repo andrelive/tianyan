@@ -138,7 +138,7 @@ impl ClientApp {
     /// 当前 chat 模型的声明上下文窗口：会话级模型优先，回退 `preferences.chat`
     /// （`load_models` 已把默认 chat 模型标成 `is_chat`）。
     pub(crate) fn current_model_context(&self) -> Option<u64> {
-        if let Some((provider, model)) = &self.session_model {
+        if let Some((provider, model)) = &self.data().session_model {
             if let Some(row) = self
                 .models
                 .iter()
@@ -248,7 +248,7 @@ impl ClientApp {
 
     /// 当前会话生效的 `(provider, model)`：会话选择优先，回退默认 chat 模型。
     pub(crate) fn current_model_pair(&self) -> Option<(String, String)> {
-        if let Some(pair) = &self.session_model {
+        if let Some(pair) = &self.data().session_model {
             return Some(pair.clone());
         }
         let m = self.models.iter().find(|m| m.is_chat)?;
@@ -257,7 +257,7 @@ impl ClientApp {
 
     /// 当前 chat 模型行（思考档位 / 上下文窗口都从这里取）。
     pub(crate) fn current_chat_model(&self) -> Option<&ModelRow> {
-        if let Some((provider, model)) = &self.session_model {
+        if let Some((provider, model)) = &self.data().session_model {
             if let Some(row) = self
                 .models
                 .iter()
@@ -297,10 +297,11 @@ impl ClientApp {
     /// 把后者显示成 default 等于替用户断言了一个他不一定选过的事实
     /// （实测反馈：冷启动打开设了 `max` 的会话，先显示 default 再跳成 max）。
     pub(crate) fn thinking_label(&self) -> String {
-        if !self.thinking_loaded {
+        if !self.data().thinking_loaded {
             return "…".to_string();
         }
-        self.thinking
+        self.data()
+            .thinking
             .clone()
             .unwrap_or_else(|| "default".to_string())
     }
@@ -311,7 +312,7 @@ impl ClientApp {
     pub(crate) fn select_thinking(&mut self, effort: Option<String>, cx: &mut Context<Self>) {
         self.thinking_menu_open = false;
         self.model_menu_open = false;
-        self.thinking = effort.clone();
+        self.data_mut().thinking = effort.clone();
         let Some(sid) = self.current_session.clone() else {
             cx.notify();
             return;
@@ -372,11 +373,11 @@ impl ClientApp {
                 }
                 // 无论成败都收敛「已确认」：拉失败时显示 default 比一直显示「…」好
                 // （失败已经有状态行错误，不再让选择器卡在未知态）
-                this.thinking_loaded = true;
+                this.data_mut().thinking_loaded = true;
                 if let (Some(p), Some(m)) = (provider, model) {
-                    this.session_model = Some((p, m));
+                    this.data_mut().session_model = Some((p, m));
                 }
-                this.thinking = thinking;
+                this.data_mut().thinking = thinking;
                 cx.notify();
             });
         })
@@ -398,10 +399,10 @@ impl ClientApp {
         self.model_menu_open = false;
         self.thinking_menu_open = false;
         self.data_mut().ctx_panel_open = false;
-        self.session_model = Some((provider.clone(), model.clone()));
+        self.data_mut().session_model = Some((provider.clone(), model.clone()));
         // 新模型没声明当前档位 → 复位 default（与 vite `ThinkingSelect` 的
         // useEffect 兜底同逻辑；否则会把一个该模型不认识的档位发给后端）
-        if let Some(cur) = &self.thinking {
+        if let Some(cur) = &self.data().thinking {
             let supported = self
                 .models
                 .iter()
@@ -409,7 +410,7 @@ impl ClientApp {
                 .map(|m| m.reasoning_efforts.iter().any(|v| v == cur))
                 .unwrap_or(false);
             if !supported {
-                self.thinking = None;
+                self.data_mut().thinking = None;
             }
         }
         let Some(sid) = self.current_session.clone() else {
@@ -417,7 +418,7 @@ impl ClientApp {
             cx.notify();
             return;
         };
-        let thinking = self.thinking.clone();
+        let thinking = self.data().thinking.clone();
         let port = self.port;
         self.set_status(format!("正在为会话切换模型到 {model}…"));
         cx.spawn(async move |this, cx| {
@@ -1086,7 +1087,7 @@ impl ClientApp {
         // 模型在追问时，问询面板**替换输入框**（对齐 vite `ChatInput` 的位置）：
         // 这一刻用户唯一该做的动作是回答问题，两个面板并排会让人不知道该点哪边。
         // 早先它挂在消息列下方当横幅（与 vite 不同形），用户实测指出「不如 vite 好看」。
-        if self.clarification.is_some() {
+        if self.data().clarification.is_some() {
             return div()
                 .border_t_1()
                 .border_color(rgb(colors::BORDER()))
@@ -1692,7 +1693,7 @@ impl ClientApp {
                 } else {
                     opt.clone()
                 };
-                let is_current = value == self.thinking;
+                let is_current = value == self.data().thinking;
                 let mut row = div()
                     .id(("thinking-opt", ix))
                     .px_3()
@@ -1808,6 +1809,7 @@ impl ClientApp {
             let provider = provider.clone();
             let name = name.clone();
             let is_current = self
+                .data()
                 .session_model
                 .as_ref()
                 .map(|(p, m)| p == &provider && m == &name)

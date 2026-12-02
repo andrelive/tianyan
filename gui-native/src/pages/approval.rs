@@ -176,7 +176,7 @@ impl ClientApp {
             .p_3()
             .rounded_lg()
             .border_1()
-            .border_color(rgb(if self.pending_approvals.is_empty() {
+            .border_color(rgb(if self.data().pending_approvals.is_empty() {
                 colors::BORDER()
             } else {
                 colors::WARNING()
@@ -189,9 +189,9 @@ impl ClientApp {
                 div()
                     .text_size(px(12.))
                     .text_color(rgb(colors::TEXT_PRIMARY()))
-                    .child(format!("待审批（{}）", self.pending_approvals.len())),
+                    .child(format!("待审批（{}）", self.data().pending_approvals.len())),
             );
-        if self.pending_approvals.is_empty() {
+        if self.data().pending_approvals.is_empty() {
             pending = pending.child(
                 div()
                     .text_size(px(11.))
@@ -199,7 +199,7 @@ impl ClientApp {
                     .child("没有挂起的审批请求"),
             );
         }
-        for (ix, a) in self.pending_approvals.iter().enumerate() {
+        for (ix, a) in self.data().pending_approvals.iter().enumerate() {
             let rid_a = a.request_id.clone();
             let rid_d = a.request_id.clone();
             let rid_e = a.request_id.clone();

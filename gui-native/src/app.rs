@@ -288,19 +288,12 @@ impl ClientApp {
             settings_error: false,
             settings_tab: SettingsTab::Models,
             raw_config: None,
-            session_model: None,
             model_menu_open: false,
-            thinking: None,
-            thinking_loaded: true,
             thinking_menu_open: false,
             popover_trigger_pressed: false,
             ctx_compressing: false,
             usage_anim_epoch: 0,
             awaiting_snapshot: std::collections::HashSet::new(),
-            pending_approvals: Vec::new(),
-            clarification: None,
-            clarify_answers: Vec::new(),
-            clarify_tab: 0,
             clarify_inputs: Vec::new(),
             clarify_inputs_error: None,
             providers: Vec::new(),
@@ -831,20 +824,20 @@ impl ClientApp {
             // 场景（那一轮挂着等回答，界面却没卡片就是这里漏的）。
             match &pending_questions {
                 Some(qs) => {
-                    if self.clarification.as_ref() != Some(qs) {
-                        self.clarification = Some(qs.clone());
-                        self.clarify_answers = vec![String::new(); qs.len()];
-                        self.clarify_tab = 0;
+                    if self.data().clarification.as_ref() != Some(qs) {
+                        self.data_mut().clarification = Some(qs.clone());
+                        self.data_mut().clarify_answers = vec![String::new(); qs.len()];
+                        self.data_mut().clarify_tab = 0;
                         self.ensure_clarify_inputs(None, cx);
                         println!("[事件] 快照带回挂起追问 {sid}：{} 个问题", qs.len());
                     }
                 }
                 None => {
-                    if self.clarification.is_some() {
+                    if self.data().clarification.is_some() {
                         // 服务端没有在等回答（已提交 / 已取消）→ 卡片不该留着
-                        self.clarification = None;
-                        self.clarify_answers.clear();
-                        self.clarify_tab = 0;
+                        self.data_mut().clarification = None;
+                        self.data_mut().clarify_answers.clear();
+                        self.data_mut().clarify_tab = 0;
                         self.clarify_inputs.clear();
                     }
                 }
@@ -977,19 +970,23 @@ impl ClientApp {
                     }
                 }
             }
-            // 追问态跟着写回该会话自己的快照（切回时 restore 会把它连同编辑框一起恢复）
-            match &pending_questions {
-                Some(qs) => {
-                    if snap.clarification.as_ref() != Some(qs) {
-                        snap.clarification = Some(qs.clone());
-                        snap.clarify_answers = vec![String::new(); qs.len()];
-                        snap.clarify_tab = 0;
+            // 追问态写该会话**自己的数据槽**（不再写快照：分区后按会话 id 存，
+            // 切回直接读，不必等 restore 搬）
+            {
+                let d = self.data_mut_of(&sid);
+                match &pending_questions {
+                    Some(qs) => {
+                        if d.clarification.as_ref() != Some(qs) {
+                            d.clarification = Some(qs.clone());
+                            d.clarify_answers = vec![String::new(); qs.len()];
+                            d.clarify_tab = 0;
+                        }
                     }
-                }
-                None => {
-                    snap.clarification = None;
-                    snap.clarify_answers.clear();
-                    snap.clarify_tab = 0;
+                    None => {
+                        d.clarification = None;
+                        d.clarify_answers.clear();
+                        d.clarify_tab = 0;
+                    }
                 }
             }
             // 条数变了 → 那份列表状态作废（切回 restore 时重建，避免 item_count 越界）
@@ -1224,12 +1221,10 @@ impl ClientApp {
             snap.message_total,
             std::mem::replace(&mut self.oldest_seq, snap.oldest_seq),
             std::mem::replace(&mut self.has_more_history, snap.has_more_history),
-            std::mem::replace(&mut self.clarification, snap.clarification),
-            std::mem::take(&mut self.clarify_answers),
-            // 追问 tab 也属于**被换过去的那份会话态**：漏了它，后台会话收到的
-            // `ask_user` 事件会把当前会话正看的那一屏悄悄改成 0。
-            std::mem::replace(&mut self.clarify_tab, snap.clarify_tab),
         );
+        // 注：追问态已经不在这里交换了 —— 它迁进 `SessionData` 后按 `sid` 写，
+        // `apply_stream_event` 里直接落到那个会话的槽。这段「交换再换回」等消息族
+        // 也分区后整段消失。
         self.offline = true;
         self.apply_stream_event(ev, sid, cx);
         self.offline = false;
@@ -1239,9 +1234,6 @@ impl ClientApp {
         // `self` 同时还原成当前会话的值。
         snap.oldest_seq = std::mem::replace(&mut self.oldest_seq, saved.2);
         snap.has_more_history = std::mem::replace(&mut self.has_more_history, saved.3);
-        snap.clarification = std::mem::replace(&mut self.clarification, saved.4);
-        snap.clarify_answers = std::mem::replace(&mut self.clarify_answers, saved.5);
-        snap.clarify_tab = std::mem::replace(&mut self.clarify_tab, saved.6);
         self.message_total = saved.1;
         // `snap.msg_list_state` **故意保留**：它现在唯一的用途是给
         // `restore_view_state` 提供「阅读位置锚点」（取其中 `logical_scroll_top()
@@ -1343,9 +1335,9 @@ impl ClientApp {
                         };
                         let questions = parse_ask_user(&parsed);
                         if !questions.is_empty() {
-                            self.clarify_answers = vec![String::new(); questions.len()];
-                            self.clarify_tab = 0;
-                            self.clarification = Some(questions);
+                            self.data_mut().clarify_answers = vec![String::new(); questions.len()];
+                            self.data_mut().clarify_tab = 0;
+                            self.data_mut().clarification = Some(questions);
                             // 编辑框按问题数补齐（渲染期是 `&self`，不能在那里造实体）
                             self.ensure_clarify_inputs(None, cx);
                         }
@@ -2132,7 +2124,7 @@ impl ClientApp {
             "max_tokens": 2048
         });
         // 会话级模型：随首条消息一起下发——服务端建会话时就固化，不必等会话 id 生成后再补 PUT
-        if let Some((provider, model)) = &self.session_model {
+        if let Some((provider, model)) = &self.data().session_model {
             body["model"] = serde_json::Value::String(model.clone());
             body["provider"] = serde_json::Value::String(provider.clone());
         }
@@ -2645,6 +2637,13 @@ impl ClientApp {
     /// 于是「写错会话」在结构上不再可能。
     pub(crate) fn data_mut_of(&mut self, sid: &str) -> &mut SessionData {
         self.session_state.entry(sid.to_string()).or_default()
+    }
+
+    /// **指定会话**的数据（只读；没有槽位 → `None`）。
+    ///
+    /// 用于「读别人的会话」（左栏问号 / 后台任务角标这类跨会话说读）。
+    pub(crate) fn data_of(&self, sid: &str) -> Option<&SessionData> {
+        self.session_state.get(sid)
     }
     /// 当前会话是否「有轮在跑」—— 按钮 / 输入闸门的**唯一**判据。
     ///
