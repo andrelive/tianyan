@@ -115,6 +115,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   工作区文件树 / 文件正文（`ws_*` 落到当前视图）。现在统一按「发起请求时的会话」判据：
   对当前会话才动视图，否则丢弃或只作废**那个会话快照**里的文件页
   （新增 `invalidate_parked_workspace`）。
+- **技能页在现网数据上从 2.2 秒降到毫秒级**：`SqliteBackend::list_directory` 原用
+  `substr(uri, 1, length(?1)) = ?1` 做前缀匹配 —— 函数包裹列，SQLite 用不上 `uri`
+  主键索引，**每次列目录都是全表扫描**（现网库 1.1 GB / 1278 条目）。把「技能包附件数」
+  加进列表后代价被放大：150 个技能各列一次附件 → 列表接口 **2,211 ms**、单个 30 附件
+  技能详情 **883 ms**。改为主键范围 `uri >= '{prefix}/' AND uri < '{prefix}0'`
+  （下界之后第一个字符是 `/`=0x2F、上界是 `0`=0x30，区间恰好覆盖该前缀的全部后代；
+  兄弟前缀 `x-y` / `x2` 落在区间外），二级以下后代仍由 Rust 侧按 `/` 过滤。
+- **现网 80 个真包入库**（`skill_import --pack-all`）：80 成功 / 0 失败，73 个技能带
+  附件、162 条附件条目（源 164 个文件，2 个非文本按规则跳过）；领域分布 godot 17 /
+  disciplines 15 / other-engines 12 / genres 9 / unity 9 / unreal 6 / web-engines 6 /
+  workflows 5 / ebitengine 1，自有技能 70 个仍归 `general` 逐条列摘要。
+  **服务运行期间写向量实测可行**：本机 lancedb 的写入是逐次独立 commit，运行中的
+  server 与本工具各持一个连接互不冲突（约 240 次向量写入全成功）。`--no-vectors`
+  因此只保留给「确认此刻有定时任务在写」或「只动内容」的场合。
 
 ### Known issues
 
@@ -143,6 +157,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 回退回归：`sessions::projection_tests` 新增 3 条（锚点在中间 → 截到它之前 / 锚点是首条 →
   截成空 / 锚点不在 → 不动）。**注入「不截断」后恰好这 2 条变红**，其余 97 条绿；
   恢复后 99 条全绿。
+- 目录列举回归：storage-sqlite 新增 1 条（主键范围不误含带 `-` 的兄弟前缀、二级不算
+  一级；把下界退化成不带斜杠的 `prefix` 时该用例红）。storage-sqlite 15 条、core 1306
+  条、gui-native 99 条全绿。
+- 现网导入后检索自检（`skill_import --verify`）：4/4 命中，其中「Bevy 查询冲突与系统
+  调度顺序」命中的是**附件** `skill/bevy-ecs/references/queries-and-scheduling.md`
+  （score 0.771，技能根 0.660）。
 
 ## [1.3.0] - 2026-12-01
 

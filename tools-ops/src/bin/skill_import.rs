@@ -20,9 +20,10 @@
 //! ```
 //!
 //! `--no-vectors`：只写内容与摘要、**不碰 LanceDB**。给「服务正在运行」的现网库补内容用
-//! （同一 dataset 两个 writer 会 commit 冲突乃至丢更新，而停服会掐掉正在用它的会话）。
-//! 跳过之后前端三栏 / `call_skill` 的 files / `read_attachment` 立即可用，只有
-//! `search_vfs` 要等 GC 任务的 `reconcile_vector_index`（每 6h）把缺的向量补齐。
+//! —— **默认不需要**：实测本机 lancedb 写入是逐次独立 commit，服务运行期间补向量
+//! 不冲突（80 包 / 约 240 次写入全成功）。留着它只用于「确认此刻有定时任务在写」
+//! 或运维只想动内容：那时前端三栏 / `call_skill` 的 files / `read_attachment` 照样
+//! 立即可用，`search_vfs` 要等 GC 的 `reconcile_vector_index`（每 6h）补齐向量。
 //!
 //! 幂等：已存在的技能原地更新（content/abstract/向量），可重复运行；
 //! 单条失败不中止整批（失败项修复后重跑即可）。
@@ -77,11 +78,15 @@ async fn run() -> Result<(), tianyan::TianyanError> {
     let verify_only = args.iter().any(|a| a == "--verify");
     // `--no-vectors`：只写内容与摘要，**不碰 LanceDB**。
     //
-    // 用途：给「服务正在跑」的现网库补内容。同一 dataset 两个 writer（运行中的
-    // server + 本工具）会 commit 冲突乃至丢更新，而停服又会掐掉正在用它的会话。
-    // 跳过之后内容/摘要照常落库（前端三栏、`call_skill` 的 files、`read_attachment`
-    // 都不依赖向量），向量由 GC 任务的 `reconcile_vector_index`（每 6h，按
-    // 「内容有、向量缺」重建）补齐。
+    // **默认不用它**（默认带向量）。实测（2026-12-02，现网 1.1 GB 库、server 在跑）：
+    // 本机 lancedb 的写入是逐次独立 commit，运行中的 server 与本工具各持一个连接、
+    // 各写各的并不冲突 —— `--pack-all` 80 个包 / 约 240 次向量写入全成功，
+    // 随后 `--verify` 4/4 命中（Bevy 附件 0.771）。
+    //
+    // 留着它是给「确认此刻有定时任务在写（摘要生成 / 演化 / GC reconcile）」或运维
+    // 只想动内容时用：内容照样落库（技能页三栏 / `call_skill` 的 files /
+    // `read_attachment` 都不依赖向量），向量由 GC 的 `reconcile_vector_index`
+    // （每 6h，按「内容有、向量缺」重建）补齐。
     let no_vectors = args.iter().any(|a| a == "--no-vectors");
     // 真包：`--pack <id>` 可重复；`--pack-all` = 所有存在 references 目录的技能
     let mut pack_ids: Vec<String> = Vec::new();
