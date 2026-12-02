@@ -305,7 +305,7 @@ impl ClientApp {
 
         // 折叠态快照（在宏外先算：`json!` 里不能写 `let` 语句）
         let expanded_json = {
-            let ex = self.expand.borrow();
+            let ex = self.data().expand.borrow();
             serde_json::json!({
                 "thinking": ex.thinking.len(),
                 "tool_args": ex.tool_args.len(),

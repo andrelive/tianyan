@@ -351,11 +351,6 @@ impl ClientApp {
                 ),
             )),
             msg_scrolled_up: msg_scrolled_up_at_park,
-            // 同上：`ExpandRef` 也是 `Rc` 共享语义
-            expand: Some(std::mem::replace(
-                &mut self.expand,
-                Rc::new(std::cell::RefCell::new(crate::msg::ExpandState::default())),
-            )),
             composer_images: std::mem::take(&mut self.composer_images),
         };
         // LRU：同键先丢弃旧快照，最近使用的排到末尾
@@ -363,7 +358,15 @@ impl ClientApp {
             .retain(|(k, _)| k.as_deref() != Some(key.as_str()));
         self.parked.push((Some(key), snap));
         if self.parked.len() > MAX_PARKED_SESSIONS {
-            self.parked.remove(0);
+            // **成对淘汰**：数据槽（`session_state` 里的一整份消息 Rc + 39 个字段）与
+            // 视图快照是同一会话的两半，只丢一半会留下「有滚动锚点没消息」这种半份状态。
+            // 输入框实体（`inputs`）同理 —— 留着只会占一个 Entity。
+            let (evicted, _) = self.parked.remove(0);
+            if let Some(id) = evicted {
+                self.session_state.remove(&id);
+                self.inputs
+                    .retain(|(k, _)| k.as_deref() != Some(id.as_str()));
+            }
         }
         self.streaming = false;
         self.turn_running = false;
@@ -373,7 +376,6 @@ impl ClientApp {
     pub(crate) fn reset_view_state(&mut self) {
         self.msg_list_state =
             crate::app::new_msg_list_state(0, self.msg_scrolled_up.clone(), self.last_viewport_h);
-        self.expand = Rc::new(std::cell::RefCell::new(crate::msg::ExpandState::default()));
         self.composer_images.clear();
         // 消息 / 会话模型 / 思考强度 / 产出物 / 待办 / 任务面板 / 待审批 / 追问 / 文件页
         // 全都是**会话事实**，按 id 存在 `session_state` 里；「首次进入某会话」时
@@ -589,9 +591,6 @@ impl ClientApp {
         // 先后关系」写进了引擎（`test_child_autoscroll_overrides_pending_and_release_
         // fills_viewport`）。先按官方口径跑；若「切回会话位置被拽一下」复现，
         // 再评估重打该 patch。
-        self.expand = snap.expand.unwrap_or_else(|| {
-            Rc::new(std::cell::RefCell::new(crate::msg::ExpandState::default()))
-        });
         self.composer_images = snap.composer_images;
         // 恢复是「换了一份权威值」，不接上一个会话的动画中间帧
         self.data_mut().usage_shown = None;

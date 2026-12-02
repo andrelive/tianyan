@@ -846,7 +846,7 @@ impl ClientApp {
             )
             .child({
                 let items = self.data().messages.clone();
-                let expand = self.expand.clone();
+                let expand = self.data().expand.clone();
                 let app = self.app_ref.clone();
                 // 回退需要会话 id（消息操作按钮用）
                 let sid = self.current_session.clone().unwrap_or_default();

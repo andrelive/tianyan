@@ -124,8 +124,7 @@ struct ClientApp {
     pub(crate) hovered_session: Option<String>,
     /// 全量后台任务（会话角标聚合用；面板展示的是按当前会话过滤后的 `tasks`）
     pub(crate) all_tasks: Vec<TaskRow>,
-    /// 消息区折叠状态（思考块 / 工具参数 / 工具结果）
-    pub(crate) expand: ExpandRef,
+    // 消息区折叠状态已迁入 `SessionData`（每会话一份 `Rc<RefCell<..>>`）
     /// 子智能体（角色）列表 / 统计 / 详情
     pub(crate) roles: Vec<RoleRow>,
     pub(crate) roles_stats: RolesStats,
@@ -305,16 +304,17 @@ struct ClientApp {
     /// 事件本身带 `session_id`，因此在**会话过滤之前**记一份全量集合，切回时
     /// 按 id 恢复即可，不必新增查询端点。
     pub(crate) running_sessions: std::collections::HashSet<String>,
-    /// 是否正在把一个**非当前会话**的事件写回它自己的快照（per-session 消息存储）。
+    /// 是否正在把事件应用到**非当前会话**（`apply_event_offline`）。
     ///
-    /// 这个标志存在的唯一理由是：事件处理逻辑只有**一份**（`apply_stream_event`），
-    /// 离线应用时要把里面所有「改动当前视图」的副作用关掉 —— 列表状态、滚动、
-    /// 测量缓存、状态行、上下文环都属于当前会话这一个视图，别的会话的事件不该动它们。
+    /// 它只承担一件事：把「改动当前视图」的副作用关掉 —— 列表状态、滚动、测量缓存、
+    /// 状态行、上下文环都属于**当前会话这一个视图**，别的会话的事件不该动它们。
     ///
-    /// 为什么要有离线应用：前端只保留「当前会话」一份消息时，切走期间的流式增量
-    /// **没有落点只能丢**，切回只能整页重拉（丢历史、丢位置、丢未落库内容）。
-    /// 对齐 vite 的做法是每会话一份 store，事件按 `session_id` 写进各自那份。
-    pub(crate) offline: bool,
+    /// **数据写入不靠它**：数据按 `sid` 写进各自的 `SessionData` 槽（见 `session_state`），
+    /// 所以这里即使判断错了也只会少一次视觉刷新，不会写错会话。
+    ///
+    /// 名字保留 `offline` 的历史含义会误导（它跟断网无关）——这里已改名为
+    /// `applying_background`。
+    pub(crate) applying_background: bool,
     /// 「Enter 发送」的 `InputEvent::PressEnter` 订阅句柄。
     ///
     /// ⚠️ **必须跟着 `self.input` 走**：输入框是**每会话一个实体**（期 2 实体化），
@@ -373,6 +373,11 @@ struct ClientApp {
     ///
     /// key 用 `String` 而不是 `Option<String>`：读路径（渲染每帧）要能零分配地查
     /// `data()`，`HashMap<String, _>::get(&str)` 直接可用。
+    ///
+    /// **上界** = `MAX_PARKED_SESSIONS` + 当前会话 + 空串槽：淘汰与 `parked` 快照
+    /// 成对进行（见 `park_view_state` 的 LRU 段），所以这里不需要自己的淘汰逻辑。
+    /// 键集合恒 ⊆ {当前, 空串} ∪ parked 的键 —— 只有「已经 park 过的会话」才会
+    /// 被写入（后台事件与快照帧都先判 `parked` 里有没有它）。
     pub(crate) session_state: std::collections::HashMap<String, SessionData>,
     /// [`Self::data`] 在槽位缺失时的只读兜底 —— 渲染路径不能因为一个缺失的槽位
     /// 整体空白，也不该在渲染里 unwrap。
@@ -676,6 +681,11 @@ pub(crate) struct SessionData {
     /// 按会话记（分区前是全局的）：切 A→B→A 之后 A 的世代没变，在飞的旧页仍能
     /// 正确判定「期间没有别的替换」，不会白丢一页。
     pub(crate) messages_epoch: u64,
+    /// 消息内折叠块状态（思考 / 工具参数 / 工具结果 / 子代理活动流 / 压缩点卡片）。
+    ///
+    /// `Rc<RefCell<..>>` 共享句柄 + 每个会话一份：切走切回不必搬，`borrow_mut`
+    /// 直接改（这也是它能在 `&self` 的渲染路径里写入的原因）。
+    pub(crate) expand: ExpandRef,
     /// 最近一轮请求的**实时**用量（流式 `usage` 上报写入）
     pub(crate) ctx_live: Option<MsgUsage>,
     /// 流式上报的上下文窗口：模型没声明 `context_length` 时的兜底分母
@@ -793,8 +803,6 @@ pub(crate) struct SessionSnapshot {
     /// 意图是用户行为的结果（`scroll` handler 里按 `visible_range` 判定），
     /// 存下来才是真的。见 `restore_view_state`。
     pub(crate) msg_scrolled_up: bool,
-    /// 消息内折叠块状态（思考 / 工具参数 / 工具结果）
-    pub(crate) expand: Option<ExpandRef>,
     // ── 输入区 ──
     /// 待发送图片（文本草稿在**每会话一个输入框实体**里，见 `ClientApp::inputs`）
     pub(crate) composer_images: Vec<String>,

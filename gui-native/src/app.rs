@@ -35,7 +35,6 @@ impl ClientApp {
         port: u16,
         tray_rx: tokio::sync::mpsc::UnboundedReceiver<tray::TrayCommand>,
     ) -> Self {
-        let expand: ExpandRef = Rc::new(std::cell::RefCell::new(ExpandState::default()));
         let app_ref: AppRef = Arc::new(Mutex::new(None));
         let messages: Rc<Vec<MsgRow>> = Rc::new(Vec::new());
         let total: usize = 0;
@@ -147,7 +146,6 @@ impl ClientApp {
             session_search,
             hovered_session: None,
             all_tasks: Vec::new(),
-            expand,
             app_ref: app_ref.clone(),
             roles: Vec::new(),
             roles_stats: RolesStats::default(),
@@ -239,7 +237,7 @@ impl ClientApp {
             composer_images: Vec::new(),
             inputs: Vec::new(),
             running_sessions: std::collections::HashSet::new(),
-            offline: false,
+            applying_background: false,
             submit_sub: None,
             submit_for: None,
             subscribed_sessions: std::collections::HashSet::new(),
@@ -1196,7 +1194,7 @@ impl ClientApp {
     ///
     /// 分区之后这里不再需要「把该会话状态换到 `self` 上、跑完再换回」——那是数据
     /// 只有一份时的权宜（历史上还为此踩过「两个会话各拿到对方的游标」的坑）。
-    /// 现在 `apply_stream_event` 自己按 `sid` 写，`offline` 只负责关掉视图副作用。
+    /// 现在 `apply_stream_event` 自己按 `sid` 写，`applying_background` 只负责关掉视图副作用。
     ///
     /// 没有数据槽的会话（从没打开过）直接忽略：它的消息在切回时由 `load_messages` 拉，
     /// 不需要为了它常驻内存。
@@ -1204,14 +1202,14 @@ impl ClientApp {
         if !self.session_state.contains_key(sid) {
             return;
         }
-        self.offline = true;
+        self.applying_background = true;
         self.apply_stream_event(ev, sid, cx);
-        self.offline = false;
+        self.applying_background = false;
     }
 
     /// 把一条事件应用到「当前正在处理的那个会话」的消息上。
     ///
-    /// `offline` 为真时（[`Self::apply_event_offline`] 调用）跳过所有 UI 副作用。
+    /// `applying_background` 为真时（[`Self::apply_event_offline`] 调用）跳过所有 UI 副作用。
     fn apply_stream_event(&mut self, ev: &serde_json::Value, sid: &str, cx: &mut Context<Self>) {
         match ev
             .get("chunk_type")
@@ -1233,7 +1231,7 @@ impl ClientApp {
                 // 分子取 `prompt_tokens`（本轮上下文）——`total_tokens` 含输出，
                 // 当占用会偏高；分母优先用模型声明的窗口，这里只记流式兜底值。
                 // 离线应用（别的会话）时跳过：上下文环属于**当前会话**这一个视图。
-                if let Some(u) = ev.get("usage").filter(|_| !self.offline) {
+                if let Some(u) = ev.get("usage").filter(|_| !self.applying_background) {
                     let prompt = u.get("prompt_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                     if prompt > 0 {
                         self.data_mut().ctx_live = Some(MsgUsage {
@@ -1364,7 +1362,7 @@ impl ClientApp {
                     .get("delta")
                     .and_then(|v| v.as_str())
                     .unwrap_or("未知错误");
-                if !self.offline {
+                if !self.applying_background {
                     // 离线（别的会话）时不动当前会话的轮状态与提示条
                     self.streaming = false;
                     self.turn_running = false;
@@ -1395,7 +1393,7 @@ impl ClientApp {
                     }
                     // 会话**此刻才落库**：首轮 `send_text` 里的订阅必然 404（会话不存在），
                     // 这里补一次。订阅成功 → 服务端推快照 → 断线自愈/权威对齐有兜底。
-                    if !self.offline {
+                    if !self.applying_background {
                         self.subscribe_session(sid.to_string(), false, cx);
                     }
                 }
@@ -1410,7 +1408,7 @@ impl ClientApp {
             "request_perf" => {
                 // 离线会话（切走）不写：`request_perf` 是**当前会话**的展示字段，
                 // 切回时 `open_session` 会从 `/usage/recent` 回填，不会丢。
-                if !self.offline {
+                if !self.applying_background {
                     if let Some(dur) = ev
                         .get("duration_ms")
                         .and_then(|v| v.as_i64())
@@ -1449,7 +1447,7 @@ impl ClientApp {
                     .and_then(|v| v.get("state"))
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
-                if self.offline {
+                if self.applying_background {
                     // 别的会话的轮状态：`running_sessions` 已在 `handle_event` 里记过账，
                     // 这里不碰当前会话的 `streaming` / 状态行 / 统计行
                 } else {
@@ -1511,7 +1509,7 @@ impl ClientApp {
         // 改用 `splice` 在末尾**插入一项**：项数变了、现有锚点保持。
         let n = self.data_or_empty(sid).messages.len();
         self.data_mut_of(sid).message_total = n;
-        if !self.offline {
+        if !self.applying_background {
             // 走 `splice_list`（splice + 重测新末行与邻居）：直接 `splice` 会让
             // **原来那条末行**保留旧高度 —— 它此刻已经变成中间行（多出时间戳 /
             // 下间距），见 `splice_list` 的注释。
@@ -1615,7 +1613,7 @@ impl ClientApp {
             error: None,
         });
         self.data_mut_of(sid).messages = Rc::new(next);
-        if !self.offline {
+        if !self.applying_background {
             // ⚠️ **不清 `streaming`**。这里是「某一步的 assistant 权威消息」落地，
             // 不是「本轮结束」的信号：一轮多步（工具调用）里每一步都会推边界，
             // 清掉本地流状态会让按钮在**轮中间**回成「发送」——实测：切走后长轮
@@ -1657,7 +1655,7 @@ impl ClientApp {
         }
         if let Some(mi) = hit {
             self.data_mut_of(sid).messages = Rc::new(next);
-            if !self.offline {
+            if !self.applying_background {
                 self.msg_list_state.remeasure_items(mi..mi + 1);
             }
         }
@@ -1736,7 +1734,7 @@ impl ClientApp {
         next[idx].text = format!("{}{}", next[idx].text, delta).into();
         push_seg_delta(&mut next[idx].segs, delta, false);
         self.data_mut_of(sid).messages = Rc::new(next);
-        if !self.offline {
+        if !self.applying_background {
             // 这里**不** `remeasure_items`：可见项每帧布局都会重新测量
             // （`layout_items` 对 `visible_height < available_height` 的项逐帧
             // 渲染+测量），显式重测只会把 `summary().height` 打回旧估值态，而
@@ -1761,7 +1759,7 @@ impl ClientApp {
         let idx = next.len() - 1;
         push_seg_delta(&mut next[idx].segs, delta, true);
         self.data_mut_of(sid).messages = Rc::new(next);
-        if !self.offline {
+        if !self.applying_background {
             // 这里**不** `remeasure_items`：可见项每帧布局都会重新测量
             // （`layout_items` 对 `visible_height < available_height` 的项逐帧
             // 渲染+测量），显式重测只会把 `summary().height` 打回旧估值态，而
@@ -1813,7 +1811,7 @@ impl ClientApp {
             next[idx].ts = Some(ts);
         }
         self.data_mut_of(sid).messages = Rc::new(next);
-        if !self.offline {
+        if !self.applying_background {
             // 这里**不** `remeasure_items`：可见项每帧布局都会重新测量
             // （`layout_items` 对 `visible_height < available_height` 的项逐帧
             // 渲染+测量），显式重测只会把 `summary().height` 打回旧估值态，而
@@ -1852,7 +1850,7 @@ impl ClientApp {
         self.trim_loaded_front(&mut next);
         self.data_mut_of(sid).messages = Rc::new(next);
         self.data_mut_of(sid).message_total = self.data_or_empty(sid).messages.len();
-        if !self.offline {
+        if !self.applying_background {
             // ⚠️ 这里**不能**用 `reset_msg_list_state`：它内部是
             // `reset_with_uniform_height` + `scroll_to_end()` + 把「上滚」标志清零，
             // 等于**任何一条边界消息到达都把正在看历史的用户踢回底部**，而且清掉的

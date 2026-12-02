@@ -654,7 +654,7 @@ pub(crate) fn toggle_expand(
     let weak = app.lock().ok().and_then(|g| g.clone());
     if let Some(w) = weak {
         let _ = w.update(cx, |this: &mut ClientApp, cx| {
-            let mut state = this.expand.borrow_mut();
+            let mut state = this.data().expand.borrow_mut();
             let set = which(&mut state);
             if !set.remove(&key) {
                 set.insert(key.clone());

@@ -660,7 +660,7 @@ impl ClientApp {
         // 离线会话的事件（`apply_event_offline`）不得碰当前会话的编辑框实体：
         // 那里 `self.data().clarification` 装的是**别的会话**的问题，按它建出来的框
         // 数量、占位文字都对不上，还会把用户已经写了一半的回答整批换掉。
-        if self.offline {
+        if self.applying_background {
             return;
         }
         let need = self
@@ -1623,7 +1623,7 @@ impl ClientApp {
         }
         let mut list = div().flex().flex_col().gap_1().w_full();
         let row_count = rows.len();
-        let expanded = self.expand.borrow().activity.is_some();
+        let expanded = self.data().expand.borrow().activity.is_some();
         for (ix, row) in rows.into_iter().enumerate() {
             list = list.child(self.render_activity_row(ix, row, cx));
         }
@@ -1662,7 +1662,7 @@ impl ClientApp {
         row: ActivityRow,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let open_key = self.expand.borrow().activity.clone();
+        let open_key = self.data().expand.borrow().activity.clone();
         let (key, is_tool) = match &row {
             ActivityRow::Thinking { key, .. } | ActivityRow::Text { key, .. } => {
                 (key.clone(), false)
@@ -1883,8 +1883,8 @@ impl ClientApp {
         let _ = is_tool;
         let head = head.on_click(cx.listener(move |this, _, _, cx| {
             let key = key.clone();
-            let cur = this.expand.borrow().activity.clone();
-            this.expand.borrow_mut().activity = if cur.as_deref() == Some(key.as_str()) {
+            let cur = this.data().expand.borrow().activity.clone();
+            this.data().expand.borrow_mut().activity = if cur.as_deref() == Some(key.as_str()) {
                 None
             } else {
                 Some(key.clone())
