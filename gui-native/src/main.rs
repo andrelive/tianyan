@@ -589,41 +589,22 @@ struct ClientApp {
     pub(crate) models_msg: String,
     /// 上面那条是否为错误
     pub(crate) models_msg_err: bool,
-    /// 新增模型表单是否展开
-    pub(crate) model_form_open: bool,
-    /// 新增模型表单：目标提供商（点选）
-    pub(crate) model_form_provider: Option<String>,
-    /// 新增模型表单：模型名
-    pub(crate) model_form_name: Entity<InputState>,
-    /// 新增模型表单：能力标签（kebab-case，可多选）
-    pub(crate) model_form_caps: Vec<&'static str>,
-    /// 新增模型表单：上下文窗口（留空 = 不覆盖，走内置规格表/默认值）
-    pub(crate) model_form_context: Entity<InputState>,
-    /// 新增模型表单：单次输出上限（留空 = 不覆盖）
-    pub(crate) model_form_output: Entity<InputState>,
-    /// 新增模型表单：嵌入输入上限（留空 = 不覆盖，仅嵌入模型有意义）
-    pub(crate) model_form_input: Entity<InputState>,
-    /// 正在编辑规格的模型：`(provider, model)`；`None` = 未打开规格编辑器
+    /// 模型编辑器（新增 / 编辑**共用**）：`None` = 未打开。
     ///
-    /// 与 [`Self::editing_provider`] 同款「单实例编辑器」：GPUI 的编辑态是**实体**，
-    /// 而 render 是 `&self`（不能就地 `cx.new`），所以三个输入框按静态字段建一次，
-    /// 同一时刻只编辑一个模型的规格（打开另一个即换目标并重新预填）。
-    pub(crate) editing_model_spec: Option<(String, String)>,
-    /// 规格编辑器：上下文窗口
-    pub(crate) edit_spec_context: Entity<InputState>,
-    /// 规格编辑器：单次输出上限
-    pub(crate) edit_spec_output: Entity<InputState>,
-    /// 规格编辑器：嵌入输入上限
-    pub(crate) edit_spec_input: Entity<InputState>,
-    /// 正在编辑思考强度的模型：`(provider, model)`；`None` = 未打开思考面板
-    ///
-    /// 与 [`Self::editing_model_spec`] 同款「单实例编辑器」，但**互斥显示**在
-    /// 模型卡片里：两个面板不会同时展开（打开一个即收起另一个）。
-    pub(crate) editing_model_thinking: Option<(String, String)>,
-    /// 思考面板：可用档位（逗号 / 空格分隔的文本；空 = 不支持思考）
-    pub(crate) edit_think_efforts: Entity<InputState>,
-    /// 思考面板：下发形态（`None` = 自动按模型名嗅探）
-    pub(crate) edit_think_param: Option<String>,
+    /// 取代了原先的「新增模型内联表单 + 规格编辑器 + 思考强度面板」三套入口：
+    /// 同一模型的全部参数（归属 / 能力 / 用量规格 / 思考强度）在一个模态里改，
+    /// 按族（语言 / 嵌入）显示对应字段。
+    pub(crate) model_editor: Option<ModelEditor>,
+    /// 模型编辑器：模型名（新增可填；编辑只读）
+    pub(crate) edit_model_name: Entity<InputState>,
+    /// 模型编辑器：上下文窗口
+    pub(crate) edit_model_ctx: Entity<InputState>,
+    /// 模型编辑器：单次输出上限（语言族）
+    pub(crate) edit_model_out: Entity<InputState>,
+    /// 模型编辑器：嵌入输入上限（嵌入族）
+    pub(crate) edit_model_input: Entity<InputState>,
+    /// 模型编辑器：可用思考档位（语言族）
+    pub(crate) edit_model_efforts: Entity<InputState>,
     /// 新增提供商表单是否展开
     pub(crate) prov_form_open: bool,
     /// 新增提供商表单：名称
@@ -954,6 +935,12 @@ impl Render for ClientApp {
             }))
             .child(if self.dialog.is_some() {
                 self.render_dialog(cx)
+            } else {
+                div().into_any_element()
+            })
+            // 模型编辑器（新增 / 编辑共用）：与 `render_dialog` 同层，覆盖整窗
+            .child(if self.model_editor.is_some() {
+                self.render_model_editor(cx)
             } else {
                 div().into_any_element()
             });

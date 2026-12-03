@@ -929,27 +929,19 @@ impl ClientApp {
                 // 模型服务的增删改状态（与整页 `settings_status` 分开）
                 "msg": &self.models_msg,
                 "msg_err": self.models_msg_err,
-                "model_form": {
-                    "open": self.model_form_open,
-                    "provider": &self.model_form_provider,
-                    "name": self.model_form_name.read(cx).value().to_string(),
-                    "caps": &self.model_form_caps,
-                    "context": self.model_form_context.read(cx).value().to_string(),
-                    "output": self.model_form_output.read(cx).value().to_string(),
-                    "input": self.model_form_input.read(cx).value().to_string(),
-                },
-                // 规格编辑器（单实例）：打开时给出目标模型与三个输入框的当前文本
-                "spec_editor": self.editing_model_spec.as_ref().map(|(p, m)| serde_json::json!({
-                    "provider": p, "model": m,
-                    "context": self.edit_spec_context.read(cx).value().to_string(),
-                    "output": self.edit_spec_output.read(cx).value().to_string(),
-                    "input": self.edit_spec_input.read(cx).value().to_string(),
-                })),
-                // 思考强度面板（单实例）：打开时给出目标模型 + 档位文本 + 下发形态
-                "thinking_editor": self.editing_model_thinking.as_ref().map(|(p, m)| serde_json::json!({
-                    "provider": p, "model": m,
-                    "efforts": self.edit_think_efforts.read(cx).value().to_string(),
-                    "param": self.edit_think_param,
+                // 模型编辑器（新增 / 编辑共用）：打开时给出目标、族、能力、全部输入框与冲突
+                "model_editor": self.model_editor.as_ref().map(|e| serde_json::json!({
+                    "target": e.target.as_ref().map(|(p, n)| serde_json::json!({ "provider": p, "model": n })),
+                    "provider": &e.provider,
+                    "family": if e.family == crate::types::ModelFamily::Llm { "llm" } else { "emb" },
+                    "caps": &e.caps,
+                    "name": e.name.read(cx).value().to_string(),
+                    "context": e.ctx.read(cx).value().to_string(),
+                    "output": e.out.read(cx).value().to_string(),
+                    "input": e.input.read(cx).value().to_string(),
+                    "efforts": e.efforts.read(cx).value().to_string(),
+                    "param": &e.param,
+                    "conflict": &e.conflict,
                 })),
                 "prov_form_open": self.prov_form_open,
                 "delete_confirm": self.delete_confirm.as_ref().map(|(k, p, m)| serde_json::json!({
@@ -1692,102 +1684,50 @@ impl ClientApp {
                 self.recompute_setup();
                 cx.notify();
             }
-            "model_form" => {
-                self.model_form_open = cmd
-                    .get("open")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(!self.model_form_open);
-                if self.model_form_provider.is_none() {
-                    self.model_form_provider = self.providers.first().map(|p| p.name.clone());
-                }
-                cx.notify();
+            // ---- 模型编辑器（新增 / 编辑共用同一个模态）----
+            "model_editor_open" => {
+                // family = llm / emb（新增必填）；provider + model 同时给出 = 编辑既有模型
+                let fam = match cmd.get("family").and_then(|v| v.as_str()).unwrap_or("llm") {
+                    "emb" => crate::types::ModelFamily::Emb,
+                    _ => crate::types::ModelFamily::Llm,
+                };
+                let target = match (
+                    cmd.get("provider").and_then(|v| v.as_str()),
+                    cmd.get("model").and_then(|v| v.as_str()),
+                ) {
+                    (Some(p), Some(m)) => Some((p.to_string(), m.to_string())),
+                    _ => None,
+                };
+                self.open_model_editor(fam, target, None, cx);
             }
-            "model_form_set" => {
+            "model_editor_set" => {
                 let field = arg_str(cmd, "field")?;
                 let value = arg_str(cmd, "value")?;
                 match field.as_str() {
+                    "provider" => self.set_model_editor_provider(value, cx),
                     "name" => {
-                        let entity = self.model_form_name.clone();
+                        let entity = self.edit_model_name.clone();
                         self.set_input_text(entity, value, cx)?;
-                    }
-                    "provider" => {
-                        self.model_form_provider = Some(value);
-                        cx.notify();
-                    }
-                    "cap" => {
-                        let key = crate::pages::settings::models::CAPS
-                            .iter()
-                            .find(|(k, _)| *k == value.as_str())
-                            .map(|(k, _)| *k)
-                            .ok_or_else(|| {
-                                format!(
-                                    "未知能力：{value}（可选 chat / vision / text-embedding / multimodal-embedding）"
-                                )
-                            })?;
-                        if let Some(pos) = self.model_form_caps.iter().position(|c| *c == key) {
-                            self.model_form_caps.remove(pos);
-                        } else {
-                            self.model_form_caps.push(key);
-                        }
-                        cx.notify();
+                        self.refresh_editor_conflict(cx);
                     }
                     "context" => {
-                        let entity = self.model_form_context.clone();
+                        let entity = self.edit_model_ctx.clone();
                         self.set_input_text(entity, value, cx)?;
                     }
                     "output" => {
-                        let entity = self.model_form_output.clone();
+                        let entity = self.edit_model_out.clone();
                         self.set_input_text(entity, value, cx)?;
                     }
                     "input" => {
-                        let entity = self.model_form_input.clone();
+                        let entity = self.edit_model_input.clone();
                         self.set_input_text(entity, value, cx)?;
                     }
-                    other => {
-                        return Err(format!(
-                            "field 只能是 name / provider / cap / context / output / input：{other}"
-                        ))
-                    }
-                }
-            }
-            // ---- 模型规格编辑（上下文窗口 / 输出上限 / 嵌入输入上限）----
-            "model_spec_edit" => {
-                let provider = arg_str(cmd, "provider")?;
-                let model = arg_str(cmd, "model")?;
-                // 自动化端口没有窗口 → `seed_input` 走 window_handle.update（自动化
-                // 动作不在窗口更新期执行，这条路径是通的）
-                self.open_model_spec_editor(provider, model, None, cx);
-            }
-            "model_spec_set" => {
-                let field = arg_str(cmd, "field")?;
-                let value = arg_str(cmd, "value")?;
-                let entity = match field.as_str() {
-                    "context" => self.edit_spec_context.clone(),
-                    "output" => self.edit_spec_output.clone(),
-                    "input" => self.edit_spec_input.clone(),
-                    other => return Err(format!("field 只能是 context / output / input：{other}")),
-                };
-                self.set_input_text(entity, value, cx)?;
-            }
-            "model_spec_reset" => self.reset_model_spec(None, cx),
-            "model_spec_save" => self.save_model_spec(cx),
-            // ---- 思考强度编辑（可用档位 / 下发形态）----
-            "model_thinking_edit" => {
-                let provider = arg_str(cmd, "provider")?;
-                let model = arg_str(cmd, "model")?;
-                self.open_model_thinking_editor(provider, model, None, cx);
-            }
-            "model_thinking_set" => {
-                let field = arg_str(cmd, "field")?;
-                let value = arg_str(cmd, "value")?;
-                match field.as_str() {
                     "efforts" => {
-                        let entity = self.edit_think_efforts.clone();
+                        let entity = self.edit_model_efforts.clone();
                         self.set_input_text(entity, value, cx)?;
                     }
                     "param" => {
-                        // auto = 不写 thinking_param（按模型名嗅探）
-                        self.edit_think_param = if value.eq_ignore_ascii_case("auto") {
+                        let param = if value.eq_ignore_ascii_case("auto") {
                             None
                         } else if value == "reasoning_effort" || value == "thinking_budget" {
                             Some(value)
@@ -1796,24 +1736,26 @@ impl ClientApp {
                                 "param 只能是 auto / reasoning_effort / thinking_budget：{value}"
                             ));
                         };
-                        cx.notify();
+                        self.set_model_editor_param(param, cx);
                     }
-                    other => return Err(format!("field 只能是 efforts / param：{other}")),
+                    "cap" => self.toggle_model_cap(&value, cx),
+                    other => {
+                        return Err(format!(
+                            "field 只能是 provider / name / context / output / input / efforts / param / cap：{other}"
+                        ))
+                    }
                 }
             }
-            "model_thinking_clear" => self.clear_model_thinking(None, cx),
-            // 快填：与面板上的「快填 / 内置建议」按钮**同一条代码路径**
-            // （`fill_think_efforts`），供自动化验收验证「填值 → state 反映」。
-            "model_thinking_fill" => {
+            // 快填：与界面上的「快填 / 内置建议」按钮同一条代码路径
+            "model_editor_fill" => {
                 let value = arg_str(cmd, "value")?;
-                self.fill_think_efforts(value, None, cx);
+                self.fill_model_efforts(value, None, cx);
             }
-            "model_thinking_save" => self.save_model_thinking(cx),
-            "model_thinking_cancel" => {
-                self.editing_model_thinking = None;
-                cx.notify();
+            "model_editor_reset" => self.reset_model_editor(None, cx),
+            "model_editor_save" => {
+                self.save_model_editor(cx)?;
             }
-            "model_add" => self.add_model_to_provider(cx),
+            "model_editor_close" => self.close_model_editor(cx),
             "model_remove" => {
                 let provider = arg_str(cmd, "provider")?;
                 let model = arg_str(cmd, "model")?;

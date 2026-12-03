@@ -4,6 +4,8 @@
 //! 多一个字段就要多维护一处映射，而这些结构只在 GUI 里活着。
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::InputState;
+use gpui_kit::Entity;
 
 /// 一级导航项（与 `src/components/sidebar/Sidebar.tsx` 的 `NAV_ITEMS` 逐项对齐）。
 ///
@@ -257,6 +259,68 @@ pub(crate) struct ModelRow {
     /// 是否为当前视觉首选模型（`preferences.vision` 命中）
     pub(crate) is_vision: bool,
 }
+/// 模型的**族**：语言模型（对话 / 视觉）与嵌入模型（文本嵌入 / 多模态嵌入）。
+///
+/// 为什么要有这个分类：两族要配的字段不同（语言模型有单次输出上限与思考强度，
+/// 嵌入模型只有输入上限），混在一个列表里既容易配错，也让「新增」不知道该显示
+/// 哪些字段。族由能力标签推导（[`ModelFamily::of_caps`]），不额外存一份配置。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ModelFamily {
+    /// 语言模型：能力含 `chat` / `vision`
+    Llm,
+    /// 嵌入模型：能力含 `text-embedding` / `multimodal-embedding`（且不含对话能力）
+    Emb,
+}
+
+impl ModelFamily {
+    /// 由能力标签推导族：**含对话能力就归语言族**（混合能力的存量模型不硬拆，
+    /// 拆开会让会话/知识库里对它的引用失效）。
+    pub(crate) fn of_caps(caps: &[String]) -> Self {
+        let chat = caps.iter().any(|c| c == "chat" || c == "vision");
+        let embed = caps
+            .iter()
+            .any(|c| c == "text-embedding" || c == "multimodal-embedding");
+        if embed && !chat {
+            Self::Emb
+        } else {
+            Self::Llm
+        }
+    }
+}
+
+/// 模型编辑器的编辑态（新增与编辑**共用一套**）。
+///
+/// 为什么合成一个而不是「规格编辑器 + 思考强度面板」两个单实例：它们是同一个模型的
+/// 参数，拆成两个入口后「新增」与「编辑」的字段集合会各自漂移 —— 历史真发生过：
+/// 新增表单有规格没有思考强度、编辑面板有思考强度却改不了能力标签（text/vision）。
+///
+/// 输入框实体在这里持有：GPUI 的渲染是 `&self`，不能就地 `cx.new`，所以这些实体
+/// 在 `ClientApp::new` 建一次，打开时按目标模型预填。
+pub(crate) struct ModelEditor {
+    /// `None` = 新增；`Some((provider, name))` = 编辑既有模型（模型名不可改）
+    pub(crate) target: Option<(String, String)>,
+    /// 归属提供商：新增时可选；编辑时可改（= 把该模型移到另一家，同名冲突会拦下）
+    pub(crate) provider: String,
+    /// 归属族：新增时由入口决定；编辑时由能力推导，**禁止跨族**
+    pub(crate) family: ModelFamily,
+    /// 能力标签（族内多选；至少保留一个）
+    pub(crate) caps: Vec<String>,
+    /// 模型名输入框（编辑态只读展示，但实体仍在，避免两套渲染）
+    pub(crate) name: Entity<InputState>,
+    /// 上下文窗口
+    pub(crate) ctx: Entity<InputState>,
+    /// 单次输出上限（仅语言族）
+    pub(crate) out: Entity<InputState>,
+    /// 嵌入输入上限（仅嵌入族）
+    pub(crate) input: Entity<InputState>,
+    /// 可用思考档位（仅语言族）
+    pub(crate) efforts: Entity<InputState>,
+    /// 下发形态：`None` = 自动（按模型名嗅探）
+    pub(crate) param: Option<String>,
+    /// 冲突提示（目标提供商下已有同名模型；非空时保存按钮禁用）
+    pub(crate) conflict: Option<String>,
+}
+
 /// 模型规格的**生效值**（后端 `ModelSpec` 的前端投影）。
 ///
 /// 三个数字就是请求真正会用的预算：`context` 决定压缩阈值与占用百分比分母，

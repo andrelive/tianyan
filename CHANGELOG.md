@@ -115,6 +115,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `model_thinking_set`（`field = efforts | param`，param 取 `auto` /
   `reasoning_effort` / `thinking_budget`）/ `model_thinking_clear` /
   `model_thinking_save` / `model_thinking_cancel`。
+- **模型管理重构：语言模型 / 嵌入模型两族分开，新增与编辑共用一个编辑器模态**。
+  - 列表拆成两张卡（`语言模型` = 文本 / 视觉；`嵌入模型` = 文本嵌入 / 多模态嵌入），
+    各带自己的「＋ 新增」。族由能力标签推导（含对话能力即归语言族，存量混合能力模型
+    不硬拆），列表只是按它分组，不额外存配置。
+  - 模型行的「规格」+「思考 …」两个按钮合成一个**「配置」**，打开同一个编辑器模态：
+    归属（提供商可切换、模型名只读）、能力（族内多选；勾视觉自动带文本、不允许全空）、
+    用量规格（语言族 = 上下文窗口 + 单次输出上限；嵌入族 = 上下文窗口 + 嵌入输入上限）、
+    思考强度（仅语言族：可用档位 + 快填 + 下发形态）。
+  - 编辑时**允许换提供商**（= 把条目移到另一家）：同名冲突即时红字提示并禁用保存；
+    **跨族改禁止**（语言 ⇄ 嵌入等于换一个模型，提示删除重建）。
+  - 嵌入族保存时**清掉** `max_output_tokens` / `reasoning_efforts` / `thinking_param` ——
+    这些字段对嵌入模型无意义，留着会让配置看起来「配了但不生效」。
+  - 三套旧入口（新增模型内联表单、规格编辑器、思考强度面板）一并移除；
+    自动化动作替换为 `model_editor_open` / `model_editor_set`（`field = provider /
+    name / context / output / input / efforts / param / cap`）/ `model_editor_fill` /
+    `model_editor_reset` / `model_editor_save` / `model_editor_close`，state 为
+    `models_page.model_editor`（含 `target` / `family` / `caps` / 各输入框 / `conflict`）。
 
 ### Fixed
 
@@ -237,6 +254,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   回读一致；`model_specs`（9 条生效规格）**逐 key** 比对前后一致（整份 PUT 不破坏
   其它字段）；清空两项后字段消失、规格仍一致。（首版拿 JSON 字符串比 `model_specs`，
   因 `HashMap` 序列化 key 顺序不定而误报「被破坏」，已改为逐 key 比对。）
+- 模型编辑器回归：`pages::settings::model_editor::tests` 12 条（同名冲突只在目标提供商
+  命中 / 编辑自己不算冲突 / 空名字无冲突 / 能力必须族内且非空 / 族内能力顺序 /
+  新增追加 / 编辑原地更新且保留其它字段 / 换提供商 = 移动 / 重复名拒绝 / 嵌入族清掉
+  语言族字段）。
+- 模型编辑器端到端（隔离实例 + 自动化端口 3097）**26 项断言 0 失败**：新增语言模型
+  （能力 `chat+vision`、ctx 131072 / out 8192、档位 `low·high`、形态
+  `reasoning_effort`）→ 保存后列表回读全对；编辑态预填正确 → 换提供商 → 原提供商下
+  移除、新提供商下出现；同名冲突 → 红字提示出现且保存被拦（`ok=false` + 明确错误）；
+  嵌入族保存后无思考档位与 `thinking_param`。gui-native 120 条全绿。
 
 ## [1.3.0] - 2026-12-01
 

@@ -6,6 +6,7 @@ use crate::*;
 pub(crate) mod agent;
 pub(crate) mod fields;
 pub(crate) mod mcp;
+pub(crate) mod model_editor;
 pub(crate) mod models;
 pub(crate) mod soul;
 pub(crate) mod storage;

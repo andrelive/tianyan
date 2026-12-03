@@ -20,7 +20,7 @@ use gpui_kit::component::input::Input;
 /// `.occlude()` 是滚轮不穿透的唯一保证（机制见 `render_dialog` 的文档）。收敛成
 /// 一个构造函数而不是在每处弹窗里重复那串 `absolute/size_full/bg`，是为了让
 /// 「新增弹窗忘了 occlude」在结构上不可能发生。
-fn modal_overlay() -> Div {
+pub(crate) fn modal_overlay() -> Div {
     div()
         .absolute()
         .top(px(0.))

@@ -329,34 +329,15 @@ impl ClientApp {
             executor_shell_msg: String::new(),
             models_msg: String::new(),
             models_msg_err: false,
-            model_form_open: false,
-            model_form_provider: None,
-            model_form_name: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("模型名（与上游一致，如 gpt-4o）")
-            }),
-            model_form_caps: Vec::new(),
-            model_form_context: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("上下文窗口（留空=自动，如 128000）")
-            }),
-            model_form_output: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("单次输出上限（留空=自动，如 16000）")
-            }),
-            model_form_input: cx.new(|cx| {
-                InputState::new(window, cx).placeholder("嵌入输入上限（留空=自动，仅嵌入模型）")
-            }),
-            editing_model_spec: None,
-            edit_spec_context: cx
-                .new(|cx| InputState::new(window, cx).placeholder("上下文窗口（如 128000）")),
-            edit_spec_output: cx
-                .new(|cx| InputState::new(window, cx).placeholder("单次输出上限（如 16000）")),
-            edit_spec_input: cx
-                .new(|cx| InputState::new(window, cx).placeholder("嵌入输入上限（仅嵌入模型）")),
-            editing_model_thinking: None,
-            edit_think_efforts: cx.new(|cx| {
-                InputState::new(window, cx)
-                    .placeholder("档位值，逗号或空格分隔（如 low, high, max）")
-            }),
-            edit_think_param: None,
+            // 模型编辑器（新增 / 编辑共用）：输入框实体只建一次，打开时按目标预填
+            model_editor: None,
+            edit_model_name: cx
+                .new(|cx| InputState::new(window, cx).placeholder("模型名（与上游一致）")),
+            edit_model_ctx: cx.new(|cx| InputState::new(window, cx).placeholder("留空 = 自动")),
+            edit_model_out: cx.new(|cx| InputState::new(window, cx).placeholder("留空 = 自动")),
+            edit_model_input: cx.new(|cx| InputState::new(window, cx).placeholder("留空 = 自动")),
+            edit_model_efforts: cx
+                .new(|cx| InputState::new(window, cx).placeholder("如 low, high, max")),
             prov_form_open: false,
             prov_form_name: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("提供商名称（如 openai / ollama）")
