@@ -98,6 +98,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `SessionSnapshot` 只剩「滚动位置 + 测量缓存 + 上滚意图 + 待发图片」；`offline` 改名
   `applying_background`（它只表示「跳过视图副作用」，与断网无关）；数据槽与视图快照
   **成对淘汰**（上界 = `MAX_PARKED_SESSIONS` + 当前 + 空串，避免「有滚动锚点没消息」）。
+- **模型管理新增「思考强度」入口**（每个模型配「可用档位 + 下发形态」）：模型行在
+  「规格」旁边多一个摘要按钮 —— `思考 low·high·max` / `思考 关`。空档位直接显示
+  「关」而不是把按钮藏起来：档位是**显式配置**才生效的（会话右上「思考」选择器就是
+  按 `reasoning_efforts` 渲染），藏起来的结果是用户以为天演没有这个设置。
+  面板内容：可用档位（逗号 / 空格分隔，接受全角逗号与顿号；`off` 恒可用、不进配置）、
+  三档快填（`low·high` / `low·high·max` / `minimal·low·medium·high`）、内置目录建议
+  一键填入（advisory，不生效，仅作参考）、下发形态三选（自动按模型名嗅探 /
+  `reasoning_effort` / `thinking_budget`）。保存走与「规格」同一条 read-modify-write
+  整份 PUT，**只改这两个字段**；清空 = 删字段（回到「未配置」）。
+  说明：`reasoning_efforts` / `thinking_param` 后端一直存在（配置结构、嗅探、请求层
+  `apply_thinking_params` 都在），缺的是编辑入口；本次仅把 `thinking_param` 暴露到
+  `GET /config/models`（`catalog` 一并带上内置建议档位）并补前端，**不新增配置字段**。
+- **自动化端口**：`models_page.models[].reasoning_efforts / thinking_param /
+  catalog_efforts`、`models_page.thinking_editor`；动作 `model_thinking_edit` /
+  `model_thinking_set`（`field = efforts | param`，param 取 `auto` /
+  `reasoning_effort` / `thinking_budget`）/ `model_thinking_clear` /
+  `model_thinking_save` / `model_thinking_cancel`。
 
 ### Fixed
 
@@ -209,6 +226,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `no_pending`、一律当成功」后恰好那 1 条红。core 新增
   `agent::user_questions::tests`（并发两个 `ask` 不互抢通道）：**去掉串行门后必红**。
   gui-native 108 条、core 1309 条全绿，`clippy --all-targets` 干净。
+- 思考强度入口回归：`pages::settings::models::thinking_tests` 9 条（档位解析接受半角 /
+  全角逗号、顿号、空格；剔除 `off` 与空项；大小写不敏感去重；非法字符与超长拒绝；
+  按钮摘要与 4 个以上省略；效果预览文案；写回只动两项且保留其它字段；清空 = 删字段；
+  缺模型报错）。**注入旧行为各自必红**：空档位改回「写空数组」→ 1 条红；不剔除
+  `off` → 1 条红。gui-native 117 条全绿。
+- 端到端（**隔离实例**：`TIANYAN_CONFIG` 指临时配置、`storage.data_dir` 指临时目录、
+  端口 3098，全程不碰现网数据）8 项断言 0 失败：`/config/models` 暴露
+  `reasoning_efforts` / `thinking_param`；写入 `low·high·max` + `reasoning_effort` 后
+  回读一致；`model_specs`（9 条生效规格）**逐 key** 比对前后一致（整份 PUT 不破坏
+  其它字段）；清空两项后字段消失、规格仍一致。（首版拿 JSON 字符串比 `model_specs`，
+  因 `HashMap` 序列化 key 顺序不定而误报「被破坏」，已改为逐 key 比对。）
 
 ## [1.3.0] - 2026-12-01
 

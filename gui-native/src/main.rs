@@ -615,6 +615,15 @@ struct ClientApp {
     pub(crate) edit_spec_output: Entity<InputState>,
     /// 规格编辑器：嵌入输入上限
     pub(crate) edit_spec_input: Entity<InputState>,
+    /// 正在编辑思考强度的模型：`(provider, model)`；`None` = 未打开思考面板
+    ///
+    /// 与 [`Self::editing_model_spec`] 同款「单实例编辑器」，但**互斥显示**在
+    /// 模型卡片里：两个面板不会同时展开（打开一个即收起另一个）。
+    pub(crate) editing_model_thinking: Option<(String, String)>,
+    /// 思考面板：可用档位（逗号 / 空格分隔的文本；空 = 不支持思考）
+    pub(crate) edit_think_efforts: Entity<InputState>,
+    /// 思考面板：下发形态（`None` = 自动按模型名嗅探）
+    pub(crate) edit_think_param: Option<String>,
     /// 新增提供商表单是否展开
     pub(crate) prov_form_open: bool,
     /// 新增提供商表单：名称

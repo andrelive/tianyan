@@ -33,6 +33,12 @@ pub struct ModelInfo {
     /// None = 不支持思考）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_efforts: Option<Vec<String>>,
+    /// 思考参数的 wire 形态（`reasoning_effort` / `thinking_budget`）。
+    ///
+    /// None = 未显式配置，由模型名嗅探决定（qwen 思考族 → `thinking_budget`，
+    /// 其余 → `reasoning_effort`）。配置页据此预填「下发形态」选择器。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_param: Option<String>,
     /// 上下文窗口长度（token）。配置了该字段时下发，供前端计算上下文占用百分比。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context_length: Option<usize>,

@@ -194,6 +194,9 @@ impl ConfigService {
                         provider: p.name.clone(),
                         capabilities: m.capabilities.clone(),
                         reasoning_efforts: m.reasoning_efforts.clone(),
+                        // 显式配置的 wire 形态（None = 按模型名嗅探）：
+                        // 配置页「下发形态」选择器据此预填，不引入任何新配置字段。
+                        thinking_param: m.thinking_param.map(|p| p.wire_name().to_string()),
                         context_length: m.context_length,
                         max_output_tokens: m.max_output_tokens,
                         catalog,

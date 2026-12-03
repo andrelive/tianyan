@@ -242,6 +242,14 @@ pub(crate) struct ModelRow {
     /// 该模型自己声明的思考强度档位（`/config/models` 的 `reasoning_efforts`）。
     /// 空 = 不支持思考 → 输入区的「思考」选择器整体隐藏（对齐 vite `ThinkingSelect`）
     pub(crate) reasoning_efforts: Vec<String>,
+    /// **显式配置**的思考参数形态（`reasoning_effort` / `thinking_budget`）。
+    /// `None` = 未配置，由模型名嗅探（qwen 思考族 → `thinking_budget`，其余 → `reasoning_effort`）。
+    pub(crate) thinking_param: Option<String>,
+    /// 内置目录**建议**的档位（`catalog.reasoning_efforts`；advisory）。
+    ///
+    /// 只用于「思考强度」面板里的一键填入：它**不生效**（会话里按
+    /// [`ModelRow::reasoning_efforts`] 渲染），所以行上按钮不拿它冒充已配置。
+    pub(crate) catalog_efforts: Vec<String>,
     /// 是否为当前 chat 首选模型（`preferences.chat` 命中）
     pub(crate) is_chat: bool,
     /// 是否为当前嵌入首选模型（`preferences.embedding` 命中）

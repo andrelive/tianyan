@@ -351,6 +351,12 @@ impl ClientApp {
                 .new(|cx| InputState::new(window, cx).placeholder("单次输出上限（如 16000）")),
             edit_spec_input: cx
                 .new(|cx| InputState::new(window, cx).placeholder("嵌入输入上限（仅嵌入模型）")),
+            editing_model_thinking: None,
+            edit_think_efforts: cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("档位值，逗号或空格分隔（如 low, high, max）")
+            }),
+            edit_think_param: None,
             prov_form_open: false,
             prov_form_name: cx.new(|cx| {
                 InputState::new(window, cx).placeholder("提供商名称（如 openai / ollama）")

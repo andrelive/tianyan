@@ -44,6 +44,69 @@ pub(crate) const SPEC_FIELDS: [(&str, &str); 3] = [
 /// Option<u64>, Option<u64>), String>` 也会被 clippy 判为类型过于复杂。
 pub(crate) type SpecFields = (Option<u64>, Option<u64>, Option<u64>);
 
+/// 「思考」按钮的文案：把已配置档位压成一行摘要（`思考 low·high` / `思考 关`）。
+///
+/// 为什么空档位要显示「思考 关」而不是不显示按钮：档位是**显式配置**才生效的
+/// （会话右侧选择器按 `reasoning_efforts` 渲染，内置目录只是建议），所以「这个
+/// 模型没有档位」就是一条要让人看见的事实 —— 藏起来的结果是用户以为「天演没有
+/// 思考强度这个设置」。
+pub(crate) fn thinking_button_label(efforts: &[String]) -> String {
+    if efforts.is_empty() {
+        return "思考 关".to_string();
+    }
+    const MAX_SHOWN: usize = 4;
+    let shown: Vec<&str> = efforts.iter().take(MAX_SHOWN).map(|s| s.as_str()).collect();
+    let mut label = format!("思考 {}", shown.join("·"));
+    if efforts.len() > MAX_SHOWN {
+        label.push('…');
+    }
+    label
+}
+
+/// 把档位输入框的文本解析成档位列表。
+///
+/// 分隔符接受逗号（半角 / 全角）、顿号与空白（用户抄厂商文档时形态各异）；
+/// 空项与 `off` 被剔除 —— `off`（会话里显示 default）是**恒可用**的，不该靠配置
+/// 提供，写进去也会被会话选择器过滤掉。
+///
+/// 非法值直接报错：档位会原样进请求（`reasoning_effort: <值>`）或映射预算
+/// （`thinking_budget`），写错是**静默失效**（上游忽略未知值、请求照常成功）。
+pub(crate) fn parse_efforts_input(text: &str) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for raw in text.split(|c: char| c == ',' || c == '，' || c == '、' || c.is_whitespace()) {
+        let value = raw.trim();
+        if value.is_empty() || value.eq_ignore_ascii_case("off") {
+            continue;
+        }
+        if value.chars().count() > 32 {
+            return Err(format!("档位值过长（≤32 字符）：{value}"));
+        }
+        if !value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            return Err(format!("档位值只能含字母 / 数字 / _ / -：{value}"));
+        }
+        if !out.iter().any(|x| x.eq_ignore_ascii_case(value)) {
+            out.push(value.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// 会话里的「思考」选择器会长什么样（面板底部的效果预览）。
+///
+/// `off` 固定在最前并显示成 `default`，与 [`ClientApp::thinking_options`] /
+/// [`ClientApp::thinking_label`] 同一口径 —— 面板上看到的就是会话里会出现的。
+pub(crate) fn efforts_preview_text(efforts: &[String]) -> String {
+    if efforts.is_empty() {
+        return "档位为空 → 会话里不显示思考选择器".to_string();
+    }
+    let mut parts = vec!["default".to_string()];
+    parts.extend(efforts.iter().cloned());
+    format!("会话里将显示：{}", parts.join(" · "))
+}
+
 impl ClientApp {
     /// 渲染「模型服务」栏目。
     pub(crate) fn render_settings_models(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -490,6 +553,21 @@ impl ClientApp {
                     }
                 }),
             ));
+            // 「思考」入口：摘要直接写在按钮上（空 = `思考 关`），点了开独立面板。
+            // 与「规格」并列而不是并进去：数字预算与枚举档位是两种语义，且档位
+            // 要能一眼看到「这个模型到底配没配」。
+            pref_actions = pref_actions.child(button_small_text(
+                ("model-think", ix),
+                thinking_button_label(&m.reasoning_efforts),
+                !m.reasoning_efforts.is_empty(),
+                cx.listener({
+                    let p = provider.clone();
+                    let n = name.clone();
+                    move |this, _, _w, cx| {
+                        this.open_model_thinking_editor(p.clone(), n.clone(), cx);
+                    }
+                }),
+            ));
             if confirming {
                 pref_actions = pref_actions
                     .child(button_danger(
@@ -573,6 +651,195 @@ impl ClientApp {
                 .child(badges)
                 .child(div().flex_1())
                 .child(pref_actions),
+            );
+        }
+        // ── 思考强度面板（单实例；与规格编辑器互斥，同一位置渲染）──
+        //
+        // 为什么是独立面板而不是并进「规格」：数字预算与枚举档位是两种语义、
+        // 两种改动频率；且档位要能在模型行上「一眼看出配没配」（按钮自带摘要）。
+        if let Some((think_provider, think_model)) = self.editing_model_thinking.clone() {
+            let row = self
+                .models
+                .iter()
+                .find(|m| m.provider == think_provider && m.name == think_model)
+                .cloned();
+            let declared = row
+                .as_ref()
+                .map(|m| m.reasoning_efforts.clone())
+                .unwrap_or_default();
+            let catalog_efforts = row
+                .as_ref()
+                .map(|m| m.catalog_efforts.clone())
+                .unwrap_or_default();
+            let current_line = if declared.is_empty() {
+                "当前配置：未配置 —— 会话里不显示思考选择器".to_string()
+            } else {
+                format!(
+                    "当前配置：{}（{}）",
+                    declared.join(" · "),
+                    efforts_preview_text(&declared)
+                )
+            };
+            let mut param_chips = div().flex().flex_row().items_center().gap_1();
+            for (value, label) in [
+                (None, "自动（按模型名嗅探）"),
+                (Some("reasoning_effort"), "reasoning_effort"),
+                (Some("thinking_budget"), "thinking_budget"),
+            ] {
+                let selected = self.edit_think_param.as_deref() == value;
+                param_chips = param_chips.child(
+                    div()
+                        .id(format!("think-param-{label}"))
+                        .px_2()
+                        .py_1()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(rgb(if selected {
+                            colors::ACCENT()
+                        } else {
+                            colors::BORDER()
+                        }))
+                        .cursor_pointer()
+                        .text_size(px(9.))
+                        .text_color(rgb(if selected {
+                            colors::ACCENT()
+                        } else {
+                            colors::TEXT_SECONDARY()
+                        }))
+                        .child(label.to_string())
+                        .on_click(cx.listener(move |this, _, _w, cx| {
+                            this.edit_think_param = value.map(|v| v.to_string());
+                            cx.notify();
+                        })),
+                );
+            }
+            let mut fast_fill = div().flex().flex_row().items_center().gap_1();
+            for text in ["low, high", "low, high, max", "minimal, low, medium, high"] {
+                fast_fill = fast_fill.child(button_small(
+                    format!("think-fill-{text}"),
+                    text,
+                    cx.listener(move |this, _, _w, cx| {
+                        this.fill_think_efforts(text.to_string(), cx);
+                    }),
+                ));
+            }
+            if !catalog_efforts.is_empty() {
+                let joined = catalog_efforts.join(", ");
+                fast_fill = fast_fill.child(button_small_text(
+                    "think-fill-catalog",
+                    format!("内置建议 {}", catalog_efforts.join("·")),
+                    false,
+                    cx.listener(move |this, _, _w, cx| {
+                        this.fill_think_efforts(joined.clone(), cx);
+                    }),
+                ));
+            }
+            model_card = model_card.child(
+                div()
+                    .mt_2()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(rgb(colors::BORDER()))
+                    .bg(rgb(colors::BG_PRIMARY()))
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(colors::TEXT_SECONDARY()))
+                            .child(format!("思考强度 · {think_provider}/{think_model}")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(rgb(colors::TEXT_TERTIARY()))
+                            .child(current_line),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(rgb(colors::TEXT_TERTIARY()))
+                            .child(
+                                "off（会话里显示 default）恒可用；下面只填该模型支持的档位，\
+                                 值原样下发（厂商怎么写就怎么填）",
+                            ),
+                    )
+                    .child(spec_field_row(
+                        "可用档位",
+                        "逗号或空格分隔；留空 = 不支持思考",
+                        &self.edit_think_efforts,
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .text_size(px(9.))
+                                    .text_color(rgb(colors::TEXT_TERTIARY()))
+                                    .child("快填："),
+                            )
+                            .child(fast_fill),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .w(px(92.))
+                                    .flex_shrink_0()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(colors::TEXT_SECONDARY()))
+                                    .child("下发形态"),
+                            )
+                            .child(param_chips)
+                            .child(div().flex_1()),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(9.))
+                            .text_color(rgb(colors::TEXT_TERTIARY()))
+                            .child(
+                                "自动 = 按模型名嗅探（qwen 思考族 → thinking_budget，\
+                                 其余 → reasoning_effort）",
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(button_accent(
+                                "think-save",
+                                "保存",
+                                cx.listener(|this, _, _w, cx| {
+                                    this.save_model_thinking(cx);
+                                }),
+                            ))
+                            .child(button_small(
+                                "think-clear",
+                                "清空（= 不支持思考）",
+                                cx.listener(|this, _, _w, cx| {
+                                    this.clear_model_thinking(cx);
+                                }),
+                            ))
+                            .child(button_small(
+                                "think-cancel",
+                                "取消",
+                                cx.listener(|this, _, _w, cx| {
+                                    this.editing_model_thinking = None;
+                                    cx.notify();
+                                }),
+                            )),
+                    ),
             );
         }
         // ── 规格编辑器（单实例：同一时刻只编辑一个模型）──
@@ -997,6 +1264,8 @@ impl ClientApp {
             }
         });
         self.editing_model_spec = Some((provider, model));
+        // 与思考强度面板互斥：两者渲染在同一位置
+        self.editing_model_thinking = None;
         self.models_msg = "编辑规格：改完点「保存」（会先重读配置再写）".to_string();
         self.models_msg_err = false;
         cx.notify();
@@ -1083,6 +1352,117 @@ impl ClientApp {
             parse_spec_field(SPEC_FIELDS[1].1, output.read(cx).value().as_ref())?,
             parse_spec_field(SPEC_FIELDS[2].1, input.read(cx).value().as_ref())?,
         ))
+    }
+
+    /// 打开「思考强度」面板：预填**显式配置**的档位与下发形态。
+    ///
+    /// 为什么不预填「内置目录建议」：那一份是 advisory（不生效），预填进去会让人
+    /// 以为已经配好了 —— 而会话里恰恰什么都不会出现。建议只在面板里做「一键填入」。
+    pub(crate) fn open_model_thinking_editor(
+        &mut self,
+        provider: String,
+        model: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(row) = self
+            .models
+            .iter()
+            .find(|m| m.provider == provider && m.name == model)
+            .cloned()
+        else {
+            return;
+        };
+        let seed = row.reasoning_efforts.join(", ");
+        let param = row.thinking_param.clone();
+        let handle = self.window_handle;
+        let editor = self.edit_think_efforts.clone();
+        let _ = handle.update(cx, move |_, window, cx| {
+            editor.update(cx, |state, cx| state.set_value(seed, window, cx));
+        });
+        self.edit_think_param = param;
+        self.editing_model_thinking = Some((provider, model));
+        // 与规格编辑器互斥：两者渲染在同一位置，同时展开只会互相挤
+        self.editing_model_spec = None;
+        self.models_msg = "编辑思考强度：改完点「保存」（会先重读配置再写）".to_string();
+        self.models_msg_err = false;
+        cx.notify();
+    }
+
+    /// 把一段档位文本填进输入框（快填 / 内置建议共用）。
+    pub(crate) fn fill_think_efforts(&mut self, text: String, cx: &mut Context<Self>) {
+        let handle = self.window_handle;
+        let editor = self.edit_think_efforts.clone();
+        let _ = handle.update(cx, move |_, window, cx| {
+            editor.update(cx, |state, cx| state.set_value(text, window, cx));
+        });
+        self.models_msg = "已填入档位：点「保存」生效".to_string();
+        self.models_msg_err = false;
+        cx.notify();
+    }
+
+    /// 清空档位（= 该模型不支持思考）：只清输入框与形态，落库由「保存」承担。
+    pub(crate) fn clear_model_thinking(&mut self, cx: &mut Context<Self>) {
+        let handle = self.window_handle;
+        let editor = self.edit_think_efforts.clone();
+        let _ = handle.update(cx, move |_, window, cx| {
+            editor.update(cx, |state, cx| state.set_value(String::new(), window, cx));
+        });
+        self.edit_think_param = None;
+        self.models_msg = "已清空：点「保存」后该模型不支持思考（会话里不显示选择器）".to_string();
+        self.models_msg_err = false;
+        cx.notify();
+    }
+
+    /// 保存思考强度（读最新配置 → 只改该模型两项 → 整份 PUT）。
+    pub(crate) fn save_model_thinking(&mut self, cx: &mut Context<Self>) {
+        let Some((provider, model)) = self.editing_model_thinking.clone() else {
+            return;
+        };
+        let efforts = match parse_efforts_input(self.edit_think_efforts.read(cx).value().as_ref()) {
+            Ok(v) => v,
+            Err(e) => {
+                self.models_msg = e;
+                self.models_msg_err = true;
+                cx.notify();
+                return;
+            }
+        };
+        let param = self.edit_think_param.clone();
+        let port = self.port;
+        self.models_msg = format!("正在保存 {provider}/{model} 的思考强度…");
+        self.models_msg_err = false;
+        cx.spawn(async move |this, cx| {
+            let base = format!("http://{SERVER_HOST}:{port}/api/v1");
+            let p2 = provider.clone();
+            let m2 = model.clone();
+            let efforts2 = efforts.clone();
+            let param2 = param.clone();
+            let res = read_modify_write(&base, move |cfg| {
+                write_thinking_fields(cfg, &p2, &m2, &efforts2, param2.as_deref())
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(()) => {
+                        this.models_msg = if efforts.is_empty() {
+                            format!("{provider}/{model} 已保存：未配置档位（不支持思考）")
+                        } else {
+                            format!("{provider}/{model} 思考强度已保存：{}", efforts.join(" · "))
+                        };
+                        this.models_msg_err = false;
+                        this.editing_model_thinking = None;
+                        // 重拉列表：行上的「思考」摘要按新配置重算
+                        this.load_models(cx);
+                    }
+                    Err(e) => {
+                        this.models_msg = format!("保存思考强度失败：{e}");
+                        this.models_msg_err = true;
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// 删除模型：从配置里移除该 provider 下的这个模型。
@@ -1459,6 +1839,23 @@ impl ClientApp {
                                             .collect()
                                     })
                                     .unwrap_or_default();
+                                // 「下发形态」的显式配置（None = 按模型名嗅探）
+                                let thinking_param = m
+                                    .get("thinking_param")
+                                    .and_then(|v| v.as_str())
+                                    .map(str::to_string);
+                                // 内置目录建议档位（advisory，只给面板「一键填入」用）
+                                let catalog_efforts = m
+                                    .get("catalog")
+                                    .and_then(|c| c.get("reasoning_efforts"))
+                                    .and_then(|v| v.as_array())
+                                    .map(|a| {
+                                        a.iter()
+                                            .filter_map(|x| x.as_str())
+                                            .map(|x| x.to_string())
+                                            .collect()
+                                    })
+                                    .unwrap_or_default();
                                 rows.push(ModelRow {
                                     is_chat: hit(&name, &provider, &chat_model, &chat_provider),
                                     is_embedding: hit(&name, &provider, &emb_model, &emb_provider),
@@ -1468,6 +1865,8 @@ impl ClientApp {
                                     context,
                                     spec: specs.get(&spec_key(&provider, &name)).copied(),
                                     reasoning_efforts,
+                                    thinking_param,
+                                    catalog_efforts,
                                     name,
                                     provider,
                                 });
@@ -1664,6 +2063,55 @@ pub(crate) fn write_spec_fields(
     Ok(())
 }
 
+/// 把「思考强度」两项写进整份配置的该模型条目（读-改-写闭包里调用）。
+///
+/// 语义与 [`write_spec_fields`] 一致（空 = 删字段、非空 = 写显式值）：
+/// - `efforts` 为空 → **删除** `reasoning_efforts`（回落「未配置」，会话里不显示
+///   思考选择器）；非空 → 写成显式数组。
+/// - `param` 为 `None` → **删除** `thinking_param`（回落按模型名嗅探）；
+///   `Some` → 显式写入形态。
+///
+/// 只碰这两个字段：规格三项与其它字段原样保留。
+pub(crate) fn write_thinking_fields(
+    cfg: &mut serde_json::Value,
+    provider: &str,
+    model: &str,
+    efforts: &[String],
+    param: Option<&str>,
+) -> Result<(), String> {
+    let target = cfg
+        .get_mut("models")
+        .and_then(|m| m.get_mut("providers"))
+        .and_then(|p| p.as_array_mut())
+        .ok_or_else(|| "配置里没有 models.providers".to_string())?
+        .iter_mut()
+        .find(|p| p.get("name").and_then(|v| v.as_str()) == Some(provider))
+        .ok_or_else(|| format!("配置里没有提供商 {provider}"))?
+        .get_mut("models")
+        .and_then(|m| m.as_array_mut())
+        .ok_or_else(|| format!("提供商 {provider} 缺少 models 数组"))?
+        .iter_mut()
+        .find(|m| m.get("name").and_then(|v| v.as_str()) == Some(model))
+        .ok_or_else(|| format!("提供商 {provider} 下没有模型 {model}"))?;
+    let object = target
+        .as_object_mut()
+        .ok_or_else(|| format!("模型 {model} 的配置不是对象"))?;
+    if efforts.is_empty() {
+        object.remove("reasoning_efforts");
+    } else {
+        object.insert("reasoning_efforts".to_string(), serde_json::json!(efforts));
+    }
+    match param {
+        Some(value) => {
+            object.insert("thinking_param".to_string(), serde_json::json!(value));
+        }
+        None => {
+            object.remove("thinking_param");
+        }
+    }
+    Ok(())
+}
+
 /// 把 token 数折成紧凑写法（`1000000` → `1M`、`128000` → `128K`、`8192` → `8192`）。
 ///
 /// 只在**行内展示**用（编辑器里始终是精确数字）：一行 meta 塞 "ctx 1000000 · out 32000"
@@ -1741,6 +2189,37 @@ fn button(
         .cursor_pointer()
         .text_size(px(10.))
         .text_color(rgb(colors::TEXT_PRIMARY()))
+        .child(label)
+        .on_click(on_click)
+        .into_any_element()
+}
+
+/// 行内小按钮（**可变文案** + 可高亮）。
+///
+/// 与 [`button_small`] 的差别只有两点，都是「思考」入口需要的：
+/// 文案随配置变化（`思考 low·high` / `思考 关`），有档位时用强调色（让人一眼看出
+/// 这个模型配了思考、那个没配）。
+fn button_small_text(
+    id: impl Into<gpui_kit::ElementId>,
+    label: String,
+    active: bool,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut gpui_kit::App) + 'static,
+) -> AnyElement {
+    let text_color = if active {
+        colors::ACCENT()
+    } else {
+        colors::TEXT_SECONDARY()
+    };
+    div()
+        .id(id)
+        .px_2()
+        .py_1()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(colors::BORDER()))
+        .cursor_pointer()
+        .text_size(px(9.))
+        .text_color(rgb(text_color))
         .child(label)
         .on_click(on_click)
         .into_any_element()
@@ -1941,5 +2420,146 @@ mod spec_tests {
             spec_key("deepseek", "deepseek-v4-flash"),
             "deepseek/deepseek-v4-flash"
         );
+    }
+}
+
+#[cfg(test)]
+mod thinking_tests {
+    //! 「思考强度」入口的纯逻辑回归：档位解析 / 按钮摘要 / 写回字段。
+    //!
+    //! 为什么这些要单测：档位是**静默失效**字段 —— 写错值时上游直接忽略参数、
+    //! 请求照常成功（没有任何报错），用户只会觉得「设了思考强度但没效果」。
+    //!
+    //! 不用 `use super::*`：bin crate 里它会把模块树与巨大泛型拉进 `#[test]`
+    //! 宏展开（实测 STATUS_STACK_OVERFLOW，见 gui-native/README.md 陷阱 22）。
+    use crate::pages::settings::models::{
+        efforts_preview_text, parse_efforts_input, thinking_button_label, write_thinking_fields,
+    };
+
+    fn cfg() -> serde_json::Value {
+        serde_json::json!({
+            "models": { "providers": [ {
+                "name": "deepseek",
+                "endpoint": "https://api.deepseek.com/v1",
+                "models": [ {
+                    "name": "deepseek-v4-flash",
+                    "capabilities": ["chat"],
+                    "context_length": 1000000
+                } ]
+            } ] }
+        })
+    }
+
+    #[test]
+    fn parses_comma_space_and_cjk_separators() {
+        assert_eq!(
+            parse_efforts_input("low, high  max").unwrap(),
+            vec!["low", "high", "max"]
+        );
+        assert_eq!(
+            parse_efforts_input("low，high、max").unwrap(),
+            vec!["low", "high", "max"],
+            "全角逗号 / 顿号也要认（用户抄文档形态各异）"
+        );
+    }
+
+    #[test]
+    fn drops_off_and_blank_entries() {
+        // `off`（会话里显示 default）恒可用，不该靠配置提供
+        assert_eq!(
+            parse_efforts_input("off, low, , high, ").unwrap(),
+            vec!["low", "high"]
+        );
+        assert!(parse_efforts_input("   ").unwrap().is_empty());
+    }
+
+    #[test]
+    fn deduplicates_case_insensitively() {
+        assert_eq!(
+            parse_efforts_input("low, LOW, high").unwrap(),
+            vec!["low", "high"]
+        );
+    }
+
+    #[test]
+    fn rejects_illegal_values() {
+        // 档位会原样进请求参数（reasoning_effort: <值>），写错是静默失效 → 必须拦住
+        assert!(parse_efforts_input("low;high").is_err());
+        assert!(
+            parse_efforts_input("hi gh").is_ok(),
+            "空格是分隔符，不是非法字符"
+        );
+        assert!(parse_efforts_input(&"x".repeat(33)).is_err());
+    }
+
+    #[test]
+    fn button_label_shows_state() {
+        assert_eq!(thinking_button_label(&[]), "思考 关");
+        assert_eq!(
+            thinking_button_label(&["low".to_string(), "high".to_string()]),
+            "思考 low·high"
+        );
+        let many: Vec<String> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(thinking_button_label(&many), "思考 a·b·c·d…");
+    }
+
+    #[test]
+    fn preview_matches_session_selector_shape() {
+        assert!(efforts_preview_text(&[]).contains("不显示思考选择器"));
+        assert_eq!(
+            efforts_preview_text(&["low".to_string(), "high".to_string()]),
+            "会话里将显示：default · low · high"
+        );
+    }
+
+    #[test]
+    fn writes_efforts_and_param_keeping_other_fields() {
+        let mut cfg = cfg();
+        write_thinking_fields(
+            &mut cfg,
+            "deepseek",
+            "deepseek-v4-flash",
+            &["low".to_string(), "high".to_string(), "max".to_string()],
+            Some("reasoning_effort"),
+        )
+        .expect("写回应成功");
+        let m = &cfg["models"]["providers"][0]["models"][0];
+        assert_eq!(
+            m["reasoning_efforts"],
+            serde_json::json!(["low", "high", "max"])
+        );
+        assert_eq!(m["thinking_param"], serde_json::json!("reasoning_effort"));
+        // 其它字段原样保留
+        assert_eq!(m["context_length"], serde_json::json!(1000000));
+        assert_eq!(m["capabilities"], serde_json::json!(["chat"]));
+    }
+
+    #[test]
+    fn empty_efforts_and_auto_param_remove_fields() {
+        // 清空 = 回到「未配置」：字段必须删掉而不是写空数组 —— 空数组
+        // 与「没有这个字段」在会话选择器的判据里等价，但删掉更干净
+        let mut cfg = cfg();
+        write_thinking_fields(&mut cfg, "deepseek", "deepseek-v4-flash", &[], None)
+            .expect("写回应成功");
+        let m = &cfg["models"]["providers"][0]["models"][0];
+        assert!(m.get("reasoning_efforts").is_none());
+        assert!(m.get("thinking_param").is_none());
+    }
+
+    #[test]
+    fn missing_model_is_reported() {
+        let mut cfg = cfg();
+        let err = write_thinking_fields(
+            &mut cfg,
+            "deepseek",
+            "no-such-model",
+            &["low".to_string()],
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("no-such-model"), "{err}");
     }
 }

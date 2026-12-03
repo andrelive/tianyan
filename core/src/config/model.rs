@@ -156,6 +156,18 @@ pub enum ThinkingParam {
 }
 
 impl ThinkingParam {
+    /// 配置面 / API 面的稳定标识（与 serde rename 一致）。
+    ///
+    /// 为什么单独给方法：前端「下发形态」选择器与配置页回填都要这个字符串，
+    /// 而 serde 的 rename 只能经序列化取到 —— 让调用方各自 `to_value` 一遍
+    /// 既啰嗦又可能被某个 `skip_serializing_if` 悄悄改成另一个结果。
+    pub fn wire_name(self) -> &'static str {
+        match self {
+            Self::ReasoningEffort => "reasoning_effort",
+            Self::ThinkingBudget => "thinking_budget",
+        }
+    }
+
     /// 缺省嗅探：Qwen 思考族（模型名含 `qwen`，大小写不敏感）用 DashScope 原生
     /// `thinking_budget`，其余 OpenAI 兼容族用 `reasoning_effort`。
     ///

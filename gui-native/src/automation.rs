@@ -917,6 +917,10 @@ impl ClientApp {
                     "spec": m.spec.map(|s| serde_json::json!({
                         "context": s.context, "output": s.output, "input": s.input,
                     })),
+                    // 思考强度（显式配置；空 = 会话里不显示选择器）+ 内置目录建议
+                    "reasoning_efforts": &m.reasoning_efforts,
+                    "thinking_param": &m.thinking_param,
+                    "catalog_efforts": &m.catalog_efforts,
                 })).collect::<Vec<_>>(),
                 "providers": self.providers.iter().map(|p| serde_json::json!({
                     "name": &p.name, "endpoint": &p.endpoint,
@@ -940,6 +944,12 @@ impl ClientApp {
                     "context": self.edit_spec_context.read(cx).value().to_string(),
                     "output": self.edit_spec_output.read(cx).value().to_string(),
                     "input": self.edit_spec_input.read(cx).value().to_string(),
+                })),
+                // 思考强度面板（单实例）：打开时给出目标模型 + 档位文本 + 下发形态
+                "thinking_editor": self.editing_model_thinking.as_ref().map(|(p, m)| serde_json::json!({
+                    "provider": p, "model": m,
+                    "efforts": self.edit_think_efforts.read(cx).value().to_string(),
+                    "param": self.edit_think_param,
                 })),
                 "prov_form_open": self.prov_form_open,
                 "delete_confirm": self.delete_confirm.as_ref().map(|(k, p, m)| serde_json::json!({
@@ -1759,6 +1769,42 @@ impl ClientApp {
             }
             "model_spec_reset" => self.reset_model_spec(cx),
             "model_spec_save" => self.save_model_spec(cx),
+            // ---- 思考强度编辑（可用档位 / 下发形态）----
+            "model_thinking_edit" => {
+                let provider = arg_str(cmd, "provider")?;
+                let model = arg_str(cmd, "model")?;
+                self.open_model_thinking_editor(provider, model, cx);
+            }
+            "model_thinking_set" => {
+                let field = arg_str(cmd, "field")?;
+                let value = arg_str(cmd, "value")?;
+                match field.as_str() {
+                    "efforts" => {
+                        let entity = self.edit_think_efforts.clone();
+                        self.set_input_text(entity, value, cx)?;
+                    }
+                    "param" => {
+                        // auto = 不写 thinking_param（按模型名嗅探）
+                        self.edit_think_param = if value.eq_ignore_ascii_case("auto") {
+                            None
+                        } else if value == "reasoning_effort" || value == "thinking_budget" {
+                            Some(value)
+                        } else {
+                            return Err(format!(
+                                "param 只能是 auto / reasoning_effort / thinking_budget：{value}"
+                            ));
+                        };
+                        cx.notify();
+                    }
+                    other => return Err(format!("field 只能是 efforts / param：{other}")),
+                }
+            }
+            "model_thinking_clear" => self.clear_model_thinking(cx),
+            "model_thinking_save" => self.save_model_thinking(cx),
+            "model_thinking_cancel" => {
+                self.editing_model_thinking = None;
+                cx.notify();
+            }
             "model_add" => self.add_model_to_provider(cx),
             "model_remove" => {
                 let provider = arg_str(cmd, "provider")?;
