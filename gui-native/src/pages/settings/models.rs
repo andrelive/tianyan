@@ -548,8 +548,8 @@ impl ClientApp {
                 cx.listener({
                     let p = provider.clone();
                     let n = name.clone();
-                    move |this, _, _w, cx| {
-                        this.open_model_spec_editor(p.clone(), n.clone(), cx);
+                    move |this, _, w, cx| {
+                        this.open_model_spec_editor(p.clone(), n.clone(), Some(w), cx);
                     }
                 }),
             ));
@@ -563,8 +563,8 @@ impl ClientApp {
                 cx.listener({
                     let p = provider.clone();
                     let n = name.clone();
-                    move |this, _, _w, cx| {
-                        this.open_model_thinking_editor(p.clone(), n.clone(), cx);
+                    move |this, _, w, cx| {
+                        this.open_model_thinking_editor(p.clone(), n.clone(), Some(w), cx);
                     }
                 }),
             ));
@@ -718,8 +718,8 @@ impl ClientApp {
                 fast_fill = fast_fill.child(button_small(
                     format!("think-fill-{text}"),
                     text,
-                    cx.listener(move |this, _, _w, cx| {
-                        this.fill_think_efforts(text.to_string(), cx);
+                    cx.listener(move |this, _, w, cx| {
+                        this.fill_think_efforts(text.to_string(), Some(w), cx);
                     }),
                 ));
             }
@@ -729,8 +729,8 @@ impl ClientApp {
                     "think-fill-catalog",
                     format!("内置建议 {}", catalog_efforts.join("·")),
                     false,
-                    cx.listener(move |this, _, _w, cx| {
-                        this.fill_think_efforts(joined.clone(), cx);
+                    cx.listener(move |this, _, w, cx| {
+                        this.fill_think_efforts(joined.clone(), Some(w), cx);
                     }),
                 ));
             }
@@ -827,8 +827,8 @@ impl ClientApp {
                             .child(button_small(
                                 "think-clear",
                                 "清空（= 不支持思考）",
-                                cx.listener(|this, _, _w, cx| {
-                                    this.clear_model_thinking(cx);
+                                cx.listener(|this, _, w, cx| {
+                                    this.clear_model_thinking(Some(w), cx);
                                 }),
                             ))
                             .child(button_small(
@@ -923,8 +923,8 @@ impl ClientApp {
                             .child(button(
                                 "model-spec-reset",
                                 "恢复自动（清空三项）",
-                                cx.listener(|this, _, _w, cx| {
-                                    this.reset_model_spec(cx);
+                                cx.listener(|this, _, w, cx| {
+                                    this.reset_model_spec(Some(w), cx);
                                 }),
                             ))
                             .child(button(
@@ -1224,13 +1224,14 @@ impl ClientApp {
     /// 用户想「在现有基础上调大一点」时无从下手。预填后改哪项就是改哪项，保存时
     /// 三项一起写，也就不会踩「只填一项 → 其余回落 8K 默认」的坑。
     ///
-    /// 窗口经 [`Self::window_handle`] 现取（而不是收 `&mut Window`）：自动化端口在
-    /// `Context` 里执行动作时没有 window，两条路径必须落到同一个插入 API
-    /// （ADR-052「动作复用真实点击路径」）。
+    /// 窗口取法见 [`seed_input`]：**有窗口直传、没有才经 `window_handle` 现取**。
+    /// 早先只走 `window_handle.update` —— 点击 listener 正处于「同一窗口更新中」，
+    /// 那一步会失败且静默（预填/「恢复自动」因此可能点了没反应）。
     pub(crate) fn open_model_spec_editor(
         &mut self,
         provider: String,
         model: String,
+        mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         let row = self
@@ -1252,17 +1253,14 @@ impl ClientApp {
                 String::new(),
             ),
         };
-        let handle = self.window_handle;
         let seeds = [
             (self.edit_spec_context.clone(), ctx_text),
             (self.edit_spec_output.clone(), out_text),
             (self.edit_spec_input.clone(), in_text),
         ];
-        let _ = handle.update(cx, move |_, window, cx| {
-            for (editor, text) in seeds {
-                editor.update(cx, |state, cx| state.set_value(text, window, cx));
-            }
-        });
+        for (editor, text) in seeds {
+            seed_input(editor, text, window.as_deref_mut(), self.window_handle, cx);
+        }
         self.editing_model_spec = Some((provider, model));
         // 与思考强度面板互斥：两者渲染在同一位置
         self.editing_model_thinking = None;
@@ -1274,18 +1272,25 @@ impl ClientApp {
     /// 「恢复自动」：清空三个输入框 = 保存后三项字段全部删除，规格回落自动解析。
     ///
     /// 只清输入框、不立即写盘：用户可能只是想重填或反悔，落库统一由「保存」承担。
-    pub(crate) fn reset_model_spec(&mut self, cx: &mut Context<Self>) {
-        let handle = self.window_handle;
+    pub(crate) fn reset_model_spec(
+        &mut self,
+        mut window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let editors = [
             self.edit_spec_context.clone(),
             self.edit_spec_output.clone(),
             self.edit_spec_input.clone(),
         ];
-        let _ = handle.update(cx, move |_, window, cx| {
-            for editor in editors {
-                editor.update(cx, |state, cx| state.set_value(String::new(), window, cx));
-            }
-        });
+        for editor in editors {
+            seed_input(
+                editor,
+                String::new(),
+                window.as_deref_mut(),
+                self.window_handle,
+                cx,
+            );
+        }
         self.models_msg = "已清空三项：点「保存」即恢复自动解析（内置规格表/默认值）".to_string();
         self.models_msg_err = false;
         cx.notify();
@@ -1362,6 +1367,7 @@ impl ClientApp {
         &mut self,
         provider: String,
         model: String,
+        window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
         let Some(row) = self
@@ -1374,11 +1380,8 @@ impl ClientApp {
         };
         let seed = row.reasoning_efforts.join(", ");
         let param = row.thinking_param.clone();
-        let handle = self.window_handle;
         let editor = self.edit_think_efforts.clone();
-        let _ = handle.update(cx, move |_, window, cx| {
-            editor.update(cx, |state, cx| state.set_value(seed, window, cx));
-        });
+        seed_input(editor, seed, window, self.window_handle, cx);
         self.edit_think_param = param;
         self.editing_model_thinking = Some((provider, model));
         // 与规格编辑器互斥：两者渲染在同一位置，同时展开只会互相挤
@@ -1389,24 +1392,27 @@ impl ClientApp {
     }
 
     /// 把一段档位文本填进输入框（快填 / 内置建议共用）。
-    pub(crate) fn fill_think_efforts(&mut self, text: String, cx: &mut Context<Self>) {
-        let handle = self.window_handle;
+    pub(crate) fn fill_think_efforts(
+        &mut self,
+        text: String,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let editor = self.edit_think_efforts.clone();
-        let _ = handle.update(cx, move |_, window, cx| {
-            editor.update(cx, |state, cx| state.set_value(text, window, cx));
-        });
+        seed_input(editor, text, window, self.window_handle, cx);
         self.models_msg = "已填入档位：点「保存」生效".to_string();
         self.models_msg_err = false;
         cx.notify();
     }
 
     /// 清空档位（= 该模型不支持思考）：只清输入框与形态，落库由「保存」承担。
-    pub(crate) fn clear_model_thinking(&mut self, cx: &mut Context<Self>) {
-        let handle = self.window_handle;
+    pub(crate) fn clear_model_thinking(
+        &mut self,
+        window: Option<&mut Window>,
+        cx: &mut Context<Self>,
+    ) {
         let editor = self.edit_think_efforts.clone();
-        let _ = handle.update(cx, move |_, window, cx| {
-            editor.update(cx, |state, cx| state.set_value(String::new(), window, cx));
-        });
+        seed_input(editor, String::new(), window, self.window_handle, cx);
         self.edit_think_param = None;
         self.models_msg = "已清空：点「保存」后该模型不支持思考（会话里不显示选择器）".to_string();
         self.models_msg_err = false;
@@ -2192,6 +2198,31 @@ fn button(
         .child(label)
         .on_click(on_click)
         .into_any_element()
+}
+
+/// 给输入框设置文本：**有窗口就直传**，没有才经 `window_handle` 现取。
+///
+/// 为什么必须直传：`window_handle.update` 在「同一窗口正在更新中」会**失败且静默**
+/// —— gpui 的点击 listener 正是这种上下文。快填按钮 2026-12-03 实测就是「点了没
+/// 反应」（写的是同一套 `window_handle.update`）。打开面板时的预填、规格编辑器的
+/// 「恢复自动」走的是同一条路，同一个坑。
+fn seed_input(
+    editor: Entity<InputState>,
+    text: String,
+    window: Option<&mut Window>,
+    handle: gpui_kit::AnyWindowHandle,
+    cx: &mut gpui_kit::App,
+) {
+    match window {
+        Some(w) => {
+            editor.update(cx, |state, cx| state.set_value(text, w, cx));
+        }
+        None => {
+            let _ = handle.update(cx, move |_, w, cx| {
+                editor.update(cx, |state, cx| state.set_value(text, w, cx));
+            });
+        }
+    }
 }
 
 /// 行内小按钮（**可变文案** + 可高亮）。

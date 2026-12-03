@@ -1754,7 +1754,9 @@ impl ClientApp {
             "model_spec_edit" => {
                 let provider = arg_str(cmd, "provider")?;
                 let model = arg_str(cmd, "model")?;
-                self.open_model_spec_editor(provider, model, cx);
+                // 自动化端口没有窗口 → `seed_input` 走 window_handle.update（自动化
+                // 动作不在窗口更新期执行，这条路径是通的）
+                self.open_model_spec_editor(provider, model, None, cx);
             }
             "model_spec_set" => {
                 let field = arg_str(cmd, "field")?;
@@ -1767,13 +1769,13 @@ impl ClientApp {
                 };
                 self.set_input_text(entity, value, cx)?;
             }
-            "model_spec_reset" => self.reset_model_spec(cx),
+            "model_spec_reset" => self.reset_model_spec(None, cx),
             "model_spec_save" => self.save_model_spec(cx),
             // ---- 思考强度编辑（可用档位 / 下发形态）----
             "model_thinking_edit" => {
                 let provider = arg_str(cmd, "provider")?;
                 let model = arg_str(cmd, "model")?;
-                self.open_model_thinking_editor(provider, model, cx);
+                self.open_model_thinking_editor(provider, model, None, cx);
             }
             "model_thinking_set" => {
                 let field = arg_str(cmd, "field")?;
@@ -1799,7 +1801,13 @@ impl ClientApp {
                     other => return Err(format!("field 只能是 efforts / param：{other}")),
                 }
             }
-            "model_thinking_clear" => self.clear_model_thinking(cx),
+            "model_thinking_clear" => self.clear_model_thinking(None, cx),
+            // 快填：与面板上的「快填 / 内置建议」按钮**同一条代码路径**
+            // （`fill_think_efforts`），供自动化验收验证「填值 → state 反映」。
+            "model_thinking_fill" => {
+                let value = arg_str(cmd, "value")?;
+                self.fill_think_efforts(value, None, cx);
+            }
             "model_thinking_save" => self.save_model_thinking(cx),
             "model_thinking_cancel" => {
                 self.editing_model_thinking = None;
