@@ -790,7 +790,18 @@ impl ModelsConfig {
             );
         }
 
-        // 2. 自动匹配
+        // 2. 未显式指定视觉偏好时**跟随默认对话模型**：会话里贴图用的就是它，
+        //    知识库导入图片也保持一致（否则会出现「会话用 A、导入用 B」的分裂）。
+        //    对话模型没有视觉能力时才退回自动匹配。
+        if capability == ModelCapability::Vision && self.preferences.vision.is_none() {
+            if let Some(chat) = self.preferences.chat.as_ref() {
+                if self.verify_model_ref(chat, ModelCapability::Vision) {
+                    return Some(chat.clone());
+                }
+            }
+        }
+
+        // 3. 自动匹配
         self.auto_resolve(capability)
     }
 
@@ -1797,5 +1808,61 @@ capabilities = ["chat"]
         assert!(!json.contains("user_agent"));
         assert!(!json.contains("dynamic_headers"));
         assert!(!json.contains("preset"));
+    }
+
+    #[test]
+    fn test_vision_follows_chat_when_unset() {
+        // 未显式指定 vision 偏好时，视觉模型**跟随默认对话模型**（会话贴图与知识库
+        // 导入用同一个），而不是 auto_resolve 命中的第一个视觉模型。
+        let mk = |chat: Option<&str>, vision: Option<&str>| ModelsConfig {
+            providers: vec![ProviderConfig {
+                name: "p".to_string(),
+                endpoint: "https://x.com".to_string(),
+                models: vec![
+                    make_model("vision-only", vec![ModelCapability::Vision]),
+                    make_model(
+                        "chat-with-vision",
+                        vec![ModelCapability::Chat, ModelCapability::Vision],
+                    ),
+                    make_model("chat-only", vec![ModelCapability::Chat]),
+                ],
+                ..Default::default()
+            }],
+            preferences: ModelPreferences {
+                chat: chat.map(|m| ModelRef {
+                    provider: "p".to_string(),
+                    model: m.to_string(),
+                }),
+                vision: vision.map(|m| ModelRef {
+                    provider: "p".to_string(),
+                    model: m.to_string(),
+                }),
+                ..Default::default()
+            },
+        };
+
+        // 1) 默认对话模型有视觉能力 → 跟随它
+        let following = mk(Some("chat-with-vision"), None);
+        assert_eq!(
+            following.resolve(ModelCapability::Vision).unwrap().model,
+            "chat-with-vision",
+            "未指定 vision 时应跟随默认对话模型"
+        );
+
+        // 2) 默认对话模型没有视觉能力 → 退回自动匹配（有 vision 的模型）
+        let fallback = mk(Some("chat-only"), None);
+        assert_eq!(
+            fallback.resolve(ModelCapability::Vision).unwrap().model,
+            "vision-only",
+            "对话模型无视觉能力时退回自动匹配"
+        );
+
+        // 3) 显式指定 vision → 以显式为准（旧配置不回退）
+        let explicit = mk(Some("chat-with-vision"), Some("vision-only"));
+        assert_eq!(
+            explicit.resolve(ModelCapability::Vision).unwrap().model,
+            "vision-only",
+            "显式 preferences.vision 优先"
+        );
     }
 }

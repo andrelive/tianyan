@@ -595,6 +595,8 @@ struct ClientApp {
     /// 同一模型的全部参数（归属 / 能力 / 用量规格 / 思考强度）在一个模态里改，
     /// 按族（语言 / 嵌入）显示对应字段。
     pub(crate) model_editor: Option<ModelEditor>,
+    /// 默认模型下拉的展开态：`None` = 收起（工具条上一行三个下拉）
+    pub(crate) prefs_open: Option<crate::pages::settings::model_defaults::PrefKind>,
     /// 模型编辑器：模型名（新增可填；编辑只读）
     pub(crate) edit_model_name: Entity<InputState>,
     /// 模型编辑器：上下文窗口

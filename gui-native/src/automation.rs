@@ -922,6 +922,21 @@ impl ClientApp {
                     "thinking_param": &m.thinking_param,
                     "catalog_efforts": &m.catalog_efforts,
                 })).collect::<Vec<_>>(),
+                // 默认模型工具条（按能力各一个；vision 为 None = 跟随默认对话）
+                "defaults": {
+                    "chat": crate::pages::settings::model_defaults::current_pref(&self.models, crate::pages::settings::model_defaults::PrefKind::Chat)
+                        .map(|(p, n)| format!("{p}/{n}")),
+                    "vision": crate::pages::settings::model_defaults::current_pref(&self.models, crate::pages::settings::model_defaults::PrefKind::Vision)
+                        .map(|(p, n)| format!("{p}/{n}")),
+                    "embedding": crate::pages::settings::model_defaults::current_pref(&self.models, crate::pages::settings::model_defaults::PrefKind::Embedding)
+                        .map(|(p, n)| format!("{p}/{n}")),
+                    "display": {
+                        "chat": crate::pages::settings::model_defaults::pref_display(&self.models, crate::pages::settings::model_defaults::PrefKind::Chat),
+                        "vision": crate::pages::settings::model_defaults::pref_display(&self.models, crate::pages::settings::model_defaults::PrefKind::Vision),
+                        "embedding": crate::pages::settings::model_defaults::pref_display(&self.models, crate::pages::settings::model_defaults::PrefKind::Embedding),
+                    },
+                    "open": self.prefs_open.map(|k| k.key()),
+                },
                 "providers": self.providers.iter().map(|p| serde_json::json!({
                     "name": &p.name, "endpoint": &p.endpoint,
                     "model_count": p.model_count,
@@ -1756,6 +1771,27 @@ impl ClientApp {
                 self.save_model_editor(cx)?;
             }
             "model_editor_close" => self.close_model_editor(cx),
+            // ---- 默认模型（按能力各一个；vision 可「跟随默认对话」）----
+            "defaults_open" => {
+                let kind = match arg_str(cmd, "kind")?.as_str() {
+                    "chat" => crate::pages::settings::model_defaults::PrefKind::Chat,
+                    "vision" => crate::pages::settings::model_defaults::PrefKind::Vision,
+                    "embedding" => crate::pages::settings::model_defaults::PrefKind::Embedding,
+                    other => return Err(format!("kind 只能是 chat / vision / embedding：{other}")),
+                };
+                self.toggle_prefs_menu(kind, cx);
+            }
+            "preference_set" => {
+                let kind = match arg_str(cmd, "kind")?.as_str() {
+                    "chat" => crate::pages::settings::model_defaults::PrefKind::Chat,
+                    "vision" => crate::pages::settings::model_defaults::PrefKind::Vision,
+                    "embedding" => crate::pages::settings::model_defaults::PrefKind::Embedding,
+                    other => return Err(format!("kind 只能是 chat / vision / embedding：{other}")),
+                };
+                let provider = arg_str(cmd, "provider")?;
+                let model = arg_str(cmd, "model")?;
+                self.choose_pref(provider, model, kind, cx);
+            }
             "model_remove" => {
                 let provider = arg_str(cmd, "provider")?;
                 let model = arg_str(cmd, "model")?;

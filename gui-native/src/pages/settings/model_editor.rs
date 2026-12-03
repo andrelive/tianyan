@@ -134,39 +134,8 @@ impl ClientApp {
             .as_ref()
             .map(|(kind, p, n)| kind == "model" && *p == provider && *n == name)
             .unwrap_or(false);
-        let has_chat = m.caps.iter().any(|c| c == "chat");
-        let has_embed = m
-            .caps
-            .iter()
-            .any(|c| c == "text-embedding" || c == "multimodal-embedding");
 
         let mut actions = div().flex().flex_row().items_center().gap_1();
-        if has_chat && !m.is_chat {
-            actions = actions.child(button_small(
-                format!("pref-chat-{name}"),
-                "设为对话",
-                cx.listener({
-                    let p = provider.clone();
-                    let n = name.clone();
-                    move |this, _, _w, cx| {
-                        this.set_model_preference(p.clone(), n.clone(), "chat", cx);
-                    }
-                }),
-            ));
-        }
-        if has_embed && !m.is_embedding {
-            actions = actions.child(button_small(
-                format!("pref-emb-{name}"),
-                "设为嵌入",
-                cx.listener({
-                    let p = provider.clone();
-                    let n = name.clone();
-                    move |this, _, _w, cx| {
-                        this.set_model_preference(p.clone(), n.clone(), "embedding", cx);
-                    }
-                }),
-            ));
-        }
         actions = actions.child(button_small(
             format!("model-config-{name}"),
             "配置",

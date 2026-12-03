@@ -331,6 +331,7 @@ impl ClientApp {
             models_msg_err: false,
             // 模型编辑器（新增 / 编辑共用）：输入框实体只建一次，打开时按目标预填
             model_editor: None,
+            prefs_open: None,
             edit_model_name: cx
                 .new(|cx| InputState::new(window, cx).placeholder("模型名（与上游一致）")),
             edit_model_ctx: cx.new(|cx| InputState::new(window, cx).placeholder("留空 = 自动")),

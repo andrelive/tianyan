@@ -132,6 +132,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     name / context / output / input / efforts / param / cap`）/ `model_editor_fill` /
     `model_editor_reset` / `model_editor_save` / `model_editor_close`，state 为
     `models_page.model_editor`（含 `target` / `family` / `caps` / 各输入框 / `conflict`）。
+- **默认模型独立成区（页头一行三个下拉）**：`默认对话` / `默认视觉` / `默认嵌入`，
+  候选按能力自动筛选（下拉里只列有该能力的模型）。模型行随之去掉
+  「设为对话 / 设为嵌入 / 设为视觉」三个按钮 —— 默认是**全局设置**，挂在每一行上
+  既挤扁行（右侧按钮多、中间一大片空白），也让人看不出「当前默认到底是谁」。
+  行内现在只有「配置 / 删除」。
+- **视觉模型「未设置时跟随默认对话」**：`ModelsConfig::resolve(Vision)` 在未显式指定
+  `preferences.vision` 时，若默认对话模型具备视觉能力就用它（会话贴图与知识库导入
+  用同一个模型），否则退回自动匹配。显式配置的旧值仍然优先。
+  说明：`preferences.vision` 的唯一用途是**知识库导入图片时生成描述**
+  （`KnowledgeIngestor → ImageAnalyzer → VlmService`）；会话里贴图走会话自己的模型。
+  自动化端口：`models_page.defaults`（三项当前值 + `display` + 展开态）、动作
+  `defaults_open` / `preference_set`。
 
 ### Fixed
 
@@ -263,6 +275,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `reasoning_effort`）→ 保存后列表回读全对；编辑态预填正确 → 换提供商 → 原提供商下
   移除、新提供商下出现；同名冲突 → 红字提示出现且保存被拦（`ok=false` + 明确错误）；
   嵌入族保存后无思考档位与 `thinking_param`。gui-native 120 条全绿。
+- 默认模型工具条回归：`model_defaults::tests` 3 条（候选按能力筛选 + 排序 / 当前值由
+  后端 `is_*` 标记反查 / 未设置时如实显示「未设置（跟随默认对话）」）；core 新增 1 条
+  `test_vision_follows_chat_when_unset`（有视觉能力的对话模型 → 跟随它；无视觉能力 →
+  自动匹配；显式 `preferences.vision` 优先）。
+- 默认模型端到端（隔离实例 + 自动化端口 3096，**自起自停**）12 项断言 0 失败：
+  初始默认值可读；展开下拉；切换默认对话（等 UI 落定后再断言，固定 800ms 不够，
+  实测有落库 + 热重载 + 重拉的时序差）；把默认视觉设为具体模型并回读；临时配置文件
+  里 `preferences.chat` / `preferences.vision` 都已写入。
+  踩坑记录：`preferences.vision` **不能靠删除字段来实现「跟随默认对话」** ——
+  配置持久化的「段保全」（`save_to_file` 的 `merge_unknown_keys`）会把磁盘上存在、
+  而新序列化结果里缺失的键**原样保留**，删除永远不生效。因此改为「视觉必选具体模型 +
+  未设置时后端跟随对话」，不提供清空动作。
 
 ## [1.3.0] - 2026-12-01
 

@@ -349,6 +349,8 @@ impl ClientApp {
             prov_card = prov_card.child(form);
         }
         col = col.child(prov_card);
+        // ── 默认模型（按能力各选一个，行上不再有「设为默认」）──
+        col = col.child(self.render_defaults_bar(cx));
         // ── 模型：语言 / 嵌入两族各一张卡（新增与编辑都走模型编辑器模态）──
         for card in self.render_model_cards(cx) {
             col = col.child(card);
