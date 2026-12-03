@@ -38,6 +38,9 @@ impl ClientApp {
         self.settings_edit_section = None;
         self.settings_dirty.clear();
         self.settings_tab = tab;
+        // 切栏目 = 放弃展开着的默认模型下拉：它是当前栏目的浮层，留着会在切回来时
+        // 突然重新出现（用户以为被记住了，其实只是没关）。
+        self.prefs_open = None;
         if lost > 0 {
             self.settings_msg = format!("已放弃 {lost} 项未保存的改动");
             self.settings_msg_err = false;

@@ -116,16 +116,31 @@ impl ClientApp {
                             .child(format!("还没有{}", family_label(*family))),
                     );
                 }
-                for m in rows {
-                    card = card.child(self.render_model_row(m, cx));
+                if !rows.is_empty() {
+                    // 表头 + 表格行：七列各占固定列位（模型列吃剩余），空白被列宽吃掉，
+                    // 不再出现「名称在左、按钮在最右、中间一大片空」的弹性间隙。
+                    card = card.child(render_model_table_head());
+                    let total = rows.len();
+                    for (ix, m) in rows.iter().enumerate() {
+                        card = card.child(self.render_model_table_row(m, ix + 1 == total, cx));
+                    }
                 }
                 card.into_any_element()
             })
             .collect()
     }
 
-    /// 一行模型：名称 + 能力徽章 + 生效参数摘要 + 操作（偏好 / 配置 / 删除）。
-    fn render_model_row(&self, m: &ModelRow, cx: &mut Context<Self>) -> AnyElement {
+    /// 表格的一行：七列（模型 / 供应商 / 能力 / 上下文 / 输出 / 思考档位 / 操作）。
+    ///
+    /// 供应商是**独立一列**而不是跟在模型名后面：现网存在跨供应商的同名模型
+    /// （`opencode/glm-5.3-flash` 与 `ollama/glm-5.3-flash`），列位固定才扫得清
+    /// 「这条是哪个供应商的」。
+    fn render_model_table_row(
+        &self,
+        m: &ModelRow,
+        last: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let family = ModelFamily::of_caps(&m.caps);
         let provider = m.provider.clone();
         let name = m.name.clone();
@@ -135,7 +150,8 @@ impl ClientApp {
             .map(|(kind, p, n)| kind == "model" && *p == provider && *n == name)
             .unwrap_or(false);
 
-        let mut actions = div().flex().flex_row().items_center().gap_1();
+        // 操作列（配置 / 删除；删除走行内二次确认）
+        let mut actions = div().flex().flex_row().items_center().justify_end().gap_1();
         actions = actions.child(button_small(
             format!("model-config-{name}"),
             "配置",
@@ -143,12 +159,9 @@ impl ClientApp {
                 let p = provider.clone();
                 let n = name.clone();
                 move |this, _, w, cx| {
-                    this.open_model_editor(
-                        ModelFamily::Llm,
-                        Some((p.clone(), n.clone())),
-                        Some(w),
-                        cx,
-                    );
+                    // 编辑态的族由模型能力推导（这里传进去只对新增有意义），传当前族
+                    // 只为读起来一致——嵌入行的「配置」不该看起来像在编辑语言模型
+                    this.open_model_editor(family, Some((p.clone(), n.clone())), Some(w), cx);
                 }
             }),
         ));
@@ -188,36 +201,11 @@ impl ClientApp {
             ));
         }
 
-        let meta = match family {
-            ModelFamily::Llm => format!(
-                "ctx {} · out {}{}",
-                m.spec
-                    .map(|s| compact_tokens(s.context))
-                    .unwrap_or_else(|| "—".to_string()),
-                m.spec
-                    .map(|s| compact_tokens(s.output))
-                    .unwrap_or_else(|| "—".to_string()),
-                if m.reasoning_efforts.is_empty() {
-                    " · 思考 关".to_string()
-                } else {
-                    format!(" · 思考 {}", m.reasoning_efforts.join("·"))
-                }
-            ),
-            ModelFamily::Emb => format!(
-                "ctx {} · in {}",
-                m.spec
-                    .map(|s| compact_tokens(s.context))
-                    .unwrap_or_else(|| "—".to_string()),
-                m.spec
-                    .map(|s| compact_tokens(s.input))
-                    .unwrap_or_else(|| "—".to_string()),
-            ),
-        };
-
-        let mut badges = div().flex().flex_row().items_center().gap_1();
+        // 能力徽章（族内已具备的能力，顺序即族内声明顺序）
+        let mut caps = div().flex().flex_row().items_center().gap_1();
         for (key, label) in family_caps(family) {
             if m.caps.iter().any(|c| c == key) {
-                badges = badges.child(
+                caps = caps.child(
                     div()
                         .px_1()
                         .rounded_sm()
@@ -229,43 +217,170 @@ impl ClientApp {
             }
         }
 
-        div()
+        let (ctx_txt, out_txt, think_txt) = model_row_cells(m, family);
+
+        let mut row = div()
             .flex()
             .flex_row()
             .items_center()
             .gap_2()
             .px_2()
-            .py_1()
-            .rounded_md()
+            .py(px(5.))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_1()
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(colors::TEXT_PRIMARY()))
-                                    .child(name.clone()),
-                            )
-                            .child(badges),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(9.5))
-                            .text_color(rgb(colors::TEXT_TERTIARY()))
-                            .child(meta),
-                    ),
+                    .flex_1()
+                    .min_w(px(COL_MODEL_MIN_W))
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .overflow_hidden()
+                    .text_size(px(11.))
+                    .text_color(rgb(colors::TEXT_PRIMARY()))
+                    .child(name),
             )
-            .child(div().flex_1())
-            .child(actions)
-            .into_any_element()
+            .child(text_cell(
+                provider,
+                COL_PROVIDER_W,
+                9.5,
+                colors::TEXT_TERTIARY(),
+            ))
+            .child(caps.w(px(COL_CAPS_W)))
+            .child(text_cell(ctx_txt, COL_CTX_W, 9.5, colors::TEXT_TERTIARY()))
+            .child(text_cell(out_txt, COL_OUT_W, 9.5, colors::TEXT_TERTIARY()))
+            .child(text_cell(
+                think_txt,
+                COL_THINK_W,
+                9.5,
+                colors::TEXT_TERTIARY(),
+            ))
+            .child(actions.w(px(COL_ACTIONS_W)));
+        if !last {
+            row = row.border_b_1().border_color(rgb(colors::BORDER()));
+        }
+        row.into_any_element()
+    }
+}
+
+// ── 模型表格（七列）──────────────────────────────────────────────────────────
+//
+// 为什么是表格，而不是「左信息 / 右按钮 + 弹性占位」的两行式：后者在宽窗口下
+// 名称与按钮之间会空出五六百像素（用户实测：「中间空的问题」），删掉行内按钮也
+// 不消失——弹性占位本身就在推挤。表格把整行按语义切列，列宽就是内容宽度，
+// 没有可伸缩的空白。
+//
+// 列宽是「哪一列装什么」的一部分：改列语义要同步 [`model_row_cells`] 与
+// [`MODEL_TABLE_HEADERS`]（`table_headers_lock_shape` 测试锁住列数与顺序）。
+
+/// 模型列的最小宽度（这一列吃剩余宽度，窄窗口下先压它）。
+pub(crate) const COL_MODEL_MIN_W: f32 = 150.;
+/// 供应商列宽。
+pub(crate) const COL_PROVIDER_W: f32 = 104.;
+/// 能力徽章列宽。
+pub(crate) const COL_CAPS_W: f32 = 112.;
+/// 上下文窗口列宽。
+pub(crate) const COL_CTX_W: f32 = 90.;
+/// 输出（嵌入族为输入上限）列宽。
+pub(crate) const COL_OUT_W: f32 = 90.;
+/// 思考档位列宽。
+pub(crate) const COL_THINK_W: f32 = 150.;
+/// 操作列宽。
+pub(crate) const COL_ACTIONS_W: f32 = 120.;
+
+/// 表头文案（**顺序即渲染顺序**；第 0 列是吃剩余宽度的模型列）。
+pub(crate) const MODEL_TABLE_HEADERS: [&str; 7] = [
+    "模型",
+    "供应商",
+    "能力",
+    "上下文",
+    "输出",
+    "思考档位",
+    "操作",
+];
+
+/// 第 `ix` 列的固定宽度（`None` = 吃剩余宽度）。
+pub(crate) fn table_column_width(ix: usize) -> Option<f32> {
+    match ix {
+        1 => Some(COL_PROVIDER_W),
+        2 => Some(COL_CAPS_W),
+        3 => Some(COL_CTX_W),
+        4 => Some(COL_OUT_W),
+        5 => Some(COL_THINK_W),
+        6 => Some(COL_ACTIONS_W),
+        // 第 0 列（模型名）吃剩余宽度；越界不会发生（表头与行都按 HEADERS 遍历）
+        _ => None,
+    }
+}
+
+/// 表格头（七列，列宽与行一一对应）。
+fn render_model_table_head() -> AnyElement {
+    let mut head = div()
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .pb_1()
+        .border_b_1()
+        .border_color(rgb(colors::BORDER()))
+        .text_size(px(9.))
+        .text_color(rgb(colors::TEXT_TERTIARY()));
+    let last_ix = MODEL_TABLE_HEADERS.len().saturating_sub(1);
+    for (ix, label) in MODEL_TABLE_HEADERS.iter().enumerate() {
+        let mut cell = div().child(*label);
+        cell = match table_column_width(ix) {
+            Some(w) => cell.w(px(w)),
+            None => cell.flex_1().min_w(px(COL_MODEL_MIN_W)),
+        };
+        if ix == last_ix {
+            cell = cell.text_right();
+        }
+        head = head.child(cell);
+    }
+    head.into_any_element()
+}
+
+/// 表格里的一个文本单元格（固定宽、单行、超长省略）。
+fn text_cell(text: String, width: f32, size: f32, color: u32) -> gpui_kit::Div {
+    div()
+        .w(px(width))
+        .whitespace_nowrap()
+        .text_ellipsis()
+        .overflow_hidden()
+        .text_size(px(size))
+        .text_color(rgb(color))
+        .child(text)
+}
+
+/// 表格里三个文本列的内容：`(上下文, 输出, 思考档位)`。
+///
+/// 语言族：输出列 = 单次输出上限，思考列 = 已配档位（没配显示「关」）。
+/// 嵌入族：没有输出上限与思考档位——输出列改为「嵌入输入上限」（前缀 `in `），
+/// 思考列显示「—」。**列不随族增减**（同一张七列表，族只改列里的内容），
+/// 否则两族的表头与列宽对不齐。
+pub(crate) fn model_row_cells(m: &ModelRow, family: ModelFamily) -> (String, String, String) {
+    let ctx = m
+        .spec
+        .map(|s| compact_tokens(s.context))
+        .unwrap_or_else(|| "—".to_string());
+    match family {
+        ModelFamily::Llm => (
+            ctx,
+            m.spec
+                .map(|s| compact_tokens(s.output))
+                .unwrap_or_else(|| "—".to_string()),
+            if m.reasoning_efforts.is_empty() {
+                "关".to_string()
+            } else {
+                m.reasoning_efforts.join("·")
+            },
+        ),
+        ModelFamily::Emb => (
+            ctx,
+            match m.spec {
+                Some(s) => format!("in {}", compact_tokens(s.input)),
+                None => "—".to_string(),
+            },
+            "—".to_string(),
+        ),
     }
 }
 
@@ -1149,7 +1264,8 @@ mod tests {
     //! 不用 `use super::*`：bin crate 里它会把模块树与巨大泛型拉进 `#[test]`
     //! 宏展开（实测 STATUS_STACK_OVERFLOW，见 gui-native/README.md 陷阱 22）。
     use crate::pages::settings::model_editor::{
-        caps_valid, editor_conflict, family_caps, write_model_entry, ModelPayload,
+        caps_valid, editor_conflict, family_caps, model_row_cells, table_column_width,
+        write_model_entry, ModelPayload, MODEL_TABLE_HEADERS,
     };
     use crate::types::{ModelFamily, ModelRow, ModelSpecView};
 
@@ -1211,6 +1327,72 @@ mod tests {
         ];
         assert!(editor_conflict(&models, None, "opencode", "gpt-4o").is_some());
         assert!(editor_conflict(&models, None, "bailian", "gpt-4o").is_none());
+    }
+
+    #[test]
+    fn table_headers_lock_shape() {
+        // 七列：模型 / 供应商 / 能力 / 上下文 / 输出 / 思考档位 / 操作。
+        // 这条锁住**表格形态本身**：谁把它改回「两行式 + 弹性占位」，这里先红。
+        assert_eq!(MODEL_TABLE_HEADERS.len(), 7);
+        assert_eq!(MODEL_TABLE_HEADERS[0], "模型");
+        assert_eq!(
+            MODEL_TABLE_HEADERS[1], "供应商",
+            "供应商必须有自己的列：跨供应商的同名模型只靠名字分不出来"
+        );
+        assert_eq!(MODEL_TABLE_HEADERS[6], "操作");
+        // 第 0 列吃剩余宽度，其余每列都有固定宽 —— 没有「可以空出来的弹性间隙」
+        assert_eq!(table_column_width(0), None);
+        for (ix, label) in MODEL_TABLE_HEADERS.iter().enumerate().skip(1) {
+            assert!(
+                table_column_width(ix).is_some(),
+                "第 {ix} 列（{label}）缺固定宽度，又会出现中间空白"
+            );
+        }
+    }
+
+    #[test]
+    fn row_cells_llm_shows_spec_and_thinking() {
+        let mut m = row("opencode", "glm-5.3-flash", &["chat", "vision"]);
+        m.spec = Some(ModelSpecView {
+            context: 1_000_000,
+            output: 128_000,
+            input: 8_192,
+        });
+        m.reasoning_efforts = vec!["low".to_string(), "high".to_string()];
+        let (ctx, out, think) = model_row_cells(&m, ModelFamily::Llm);
+        assert_eq!(ctx, "1M");
+        assert_eq!(out, "128K");
+        assert_eq!(think, "low·high");
+    }
+
+    #[test]
+    fn row_cells_llm_without_efforts_says_off() {
+        let m = row("opencode", "gpt-4o", &["chat"]);
+        let (_, _, think) = model_row_cells(&m, ModelFamily::Llm);
+        assert_eq!(think, "关", "没配档位时如实显示「关」，不留空");
+    }
+
+    #[test]
+    fn row_cells_emb_uses_input_and_dashes_thinking() {
+        let mut m = row("bailian", "text-embedding-v4", &["text-embedding"]);
+        m.spec = Some(ModelSpecView {
+            context: 8192,
+            output: 100,
+            input: 4096,
+        });
+        let (ctx, out, think) = model_row_cells(&m, ModelFamily::Emb);
+        assert_eq!(ctx, "8192");
+        assert_eq!(out, "in 4096", "嵌入族没有输出上限，这一列装输入上限");
+        assert_eq!(think, "—", "嵌入族没有思考档位");
+    }
+
+    #[test]
+    fn row_cells_missing_spec_falls_back_to_dash() {
+        let mut m = row("opencode", "no-spec", &["chat"]);
+        m.spec = None;
+        let (ctx, out, _) = model_row_cells(&m, ModelFamily::Llm);
+        assert_eq!(ctx, "—");
+        assert_eq!(out, "—");
     }
 
     #[test]

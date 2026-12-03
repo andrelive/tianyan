@@ -936,6 +936,16 @@ impl ClientApp {
                         "embedding": crate::pages::settings::model_defaults::pref_display(&self.models, crate::pages::settings::model_defaults::PrefKind::Embedding),
                     },
                     "open": self.prefs_open.map(|k| k.key()),
+                    // 下拉候选（每条 `provider/model`）：候选行里**必须带供应商**
+                    // （跨供应商的同名模型只靠名字分不出来），端到端据此断言
+                    "options": {
+                        "chat": crate::pages::settings::model_defaults::pref_choices(&self.models, crate::pages::settings::model_defaults::PrefKind::Chat)
+                            .into_iter().map(|(p, n)| format!("{p}/{n}")).collect::<Vec<_>>(),
+                        "vision": crate::pages::settings::model_defaults::pref_choices(&self.models, crate::pages::settings::model_defaults::PrefKind::Vision)
+                            .into_iter().map(|(p, n)| format!("{p}/{n}")).collect::<Vec<_>>(),
+                        "embedding": crate::pages::settings::model_defaults::pref_choices(&self.models, crate::pages::settings::model_defaults::PrefKind::Embedding)
+                            .into_iter().map(|(p, n)| format!("{p}/{n}")).collect::<Vec<_>>(),
+                    },
                 },
                 "providers": self.providers.iter().map(|p| serde_json::json!({
                     "name": &p.name, "endpoint": &p.endpoint,
