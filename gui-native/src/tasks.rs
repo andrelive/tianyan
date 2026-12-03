@@ -20,6 +20,33 @@ pub(crate) fn task_active(status: &str) -> bool {
     matches!(status, "pending" | "running")
 }
 
+/// 追问回答提交（`POST /api/v1/chat/answer`）的响应语义。
+///
+/// 服务端在「该会话没有等待中的追问」时**也回 200**（幂等空操作的约定），用
+/// `no_pending: true` 表达「回答没有交给任何工具」。客户端早先只看 HTTP 是否成功，
+/// 于是把「送了也没人要」当成功、顺手把卡片撤掉 —— 用户看到的是「提示提交成功，
+/// 模型却毫无反应」，而那一轮其实仍在服务端挂着等回答。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClarifySubmit {
+    /// 服务端找到了等待通道：回答已交给工具，模型会继续。
+    Submitted,
+    /// 这个会话此刻没有在等回答（已在别处回答 / 已取消 / 卡片不属于这个会话）。
+    NoPending,
+}
+
+/// 解读提交响应（纯函数：可单测，不依赖网络与视图）。
+pub(crate) fn clarify_submit_outcome(resp: &serde_json::Value) -> ClarifySubmit {
+    if resp
+        .get("no_pending")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
+        ClarifySubmit::NoPending
+    } else {
+        ClarifySubmit::Submitted
+    }
+}
+
 /// 从审批 `action` 的 JSON 里取出「命令 / 路径」原文（展示用 + 「编辑后批准」回填）。
 ///
 /// `Action` 是枚举，变体多（ExecuteCommand / WriteFile / DeleteFile / …）且会演进——
@@ -534,16 +561,16 @@ impl ClientApp {
 
     /// 提交追问回答（`POST /api/v1/chat/answer`）。
     ///
-    /// `answers` 是 `ask_user` 工具的返回值（直接回给模型）：
-    /// `{ answers: [{question, answer}], extra }`——与 Tauri 版 `ClarificationBubble`
-    /// 的序列化口径一致，模型侧看到的形态不因客户端不同而变。
-    /// 提交追问回答（`POST /api/v1/chat/answer`）。
-    ///
     /// 载荷形态与 vite 版 `ClarificationBubble` 完全一致（模型侧看到的形态不因客户端
     /// 不同而变）：`{ answers: [{question, answer}], extra }`。
     ///
     /// 答案取值见 `clarify_answer_of`：**编辑框里有字就用编辑框的**（等价 vite 的
     /// `selected ?? customs.trim()`），否则用点选的选项。
+    ///
+    /// **归属**：追问态按会话存（`SessionData::clarification`），这里读的就是当前
+    /// 会话那一份，因此 `session_id` 只能是 `current_session` —— 答案必须送回答出
+    /// 这张卡片的那一轮。服务端按 `session_id` 找等待通道，找不到会回
+    /// `no_pending`（见 [`ClarifySubmit`]），那种提交**不算成功**。
     pub(crate) fn submit_clarification(&mut self, cx: &mut Context<Self>) {
         let Some(questions) = self.data().clarification.clone() else {
             return;
@@ -572,19 +599,31 @@ impl ClientApp {
             });
             let res = post_json(url, body).await;
             let _ = this.update(cx, |this, cx| {
+                // 请求期间切走 → 一律丢弃：追问卡是会话内的视图，改当前视图就是串台
+                if this.current_session.as_deref() != Some(sid.as_str()) {
+                    return;
+                }
                 match res {
-                    Ok(_) => {
-                        // 请求期间切走 → 丢弃：追问卡是会话内的，清当前视图就是串台
-                        if this.current_session.as_deref() != Some(sid.as_str()) {
-                            return;
+                    Ok(resp) => match clarify_submit_outcome(&resp) {
+                        ClarifySubmit::Submitted => {
+                            this.set_status("回答已提交".to_string());
+                            // 清卡走唯一入口（按会话落槽，answers / tab 一起清）
+                            this.set_clarification(&sid, None);
+                            this.clarify_inputs.clear();
+                            this.clarify_inputs_error = None;
                         }
-                        this.set_status("回答已提交".to_string());
-                        this.data_mut().clarification = None;
-                        this.data_mut().clarify_answers.clear();
-                        this.data_mut().clarify_tab = 0;
-                        this.clarify_inputs.clear();
-                        this.clarify_inputs_error = None;
-                    }
+                        ClarifySubmit::NoPending => {
+                            // 服务端没在等这个会话的回答 ⇒ 回答**没有**交给任何工具。
+                            // 保留卡片（用户的输入不该凭空消失）、明说原因，并拉一帧
+                            // 权威快照对齐：那一轮若已结束/取消，快照会把卡片撤掉；
+                            // 若卡片其实属于别的会话，也就此对齐到真相。
+                            this.set_error(
+                                "提交回答无效：该会话此刻没有在等待的回答（可能已在别处回答或已取消）"
+                                    .to_string(),
+                            );
+                            this.subscribe_session(sid.clone(), true, cx);
+                        }
+                    },
                     Err(e) => this.set_error(format!("提交回答失败：{e}")),
                 }
                 cx.notify();

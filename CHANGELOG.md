@@ -153,6 +153,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   **服务运行期间写向量实测可行**：本机 lancedb 的写入是逐次独立 commit，运行中的
   server 与本工具各持一个连接互不冲突（约 240 次向量写入全成功）。`--no-vectors`
   因此只保留给「确认此刻有定时任务在写」或「只动内容」的场合。
+- **别的会话的追问卡片冒到当前会话上，回答也回不到那一轮**（用户实测：一个会话的
+  追问展示在另一个会话上；对着它回答后提示提交成功，而真正挂着的那一轮永远等不到
+  回答）。两个根因：① 客户端流式 `tool_call`（`ask_user`）写追问态时用的是**当前
+  会话**的槽（写当前视图的老写法），而事件自带的 `session_id` 才指向挂起的那个会话
+  —— 卡片于是串台，答案也提交给了错误的会话；② 服务端在「该会话没有等待通道」时
+  回 `200 + no_pending`（幂等空操作），客户端把 200 一律当成功、顺手撤掉卡片，用户
+  看到的是「提交成功但模型毫无反应」。现在追问态只有**一个写入口**
+  `set_clarification(sid, …)`（按会话落槽，问题清单 / 已选答案 / 当前屏三字段成组
+  变化），提交结果按 `no_pending` 区分：没有等待通道就保留卡片、明确提示「该会话
+  此刻没有在等待的回答」、并拉一帧权威快照对齐。同批修掉 `user_message_id` 的同类
+  串台（后台会话的落库 id 会打在当前会话那条空 id 的用户行上）。
+- **一轮响应里并行发两个 `ask_user` 时，先发起的那个必然失败**：工具是 `JoinSet`
+  并行执行的，而等待通道每会话只有一条，后一个 `insert` 覆盖前一个 —— 被覆盖的
+  `oneshot::Sender` 随即 drop，那个工具执行拿到「追问回答通道关闭」，模型看到一条
+  凭空失败的 ask_user、用户只见过一张卡片。改为按会话的串行门：第一个问完
+  （回答 / 取消）第二个才登记，「一次只问一件事」与「每会话一条通道」同时成立。
 
 ### Known issues
 
@@ -187,6 +203,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - 现网导入后检索自检（`skill_import --verify`）：4/4 命中，其中「Bevy 查询冲突与系统
   调度顺序」命中的是**附件** `skill/bevy-ecs/references/queries-and-scheduling.md`
   （score 0.771，技能根 0.660）。
+- 追问串台回归：`app::clarify_owner_tests` 新增 9 条（首次写入成组 / 同问题保留已答 /
+  问题变了清空 / 残留长度补齐 / 清空三字段 / `no_pending` 三态 / **写路径守卫**）。
+  **注入旧写法（`data_mut().clarification = …`）后守卫断言必红**；注入「忽略
+  `no_pending`、一律当成功」后恰好那 1 条红。core 新增
+  `agent::user_questions::tests`（并发两个 `ask` 不互抢通道）：**去掉串行门后必红**。
+  gui-native 108 条、core 1309 条全绿，`clippy --all-targets` 干净。
 
 ## [1.3.0] - 2026-12-01
 

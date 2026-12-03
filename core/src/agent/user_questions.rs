@@ -30,6 +30,17 @@ struct PendingAsk {
 pub struct UserQuestionService {
     /// 按会话索引的挂起追问。
     pending: Arc<Mutex<HashMap<String, PendingAsk>>>,
+    /// 按会话的**串行门**：同一会话并发来的 `ask` 在此排队。
+    ///
+    /// 为什么需要：工具是 `JoinSet` **并行**执行的（`ToolRegistry::execute_parallel`），
+    /// 一轮响应里模型可以同时发出两个 `ask_user`；而 `pending` 每会话只有一条
+    /// （回答端点只能按 `session_id` 找通道）。早先直接 `insert` 覆盖 —— 被覆盖那
+    /// 个 `oneshot::Sender` 随即 drop，它的工具执行拿到「追问回答通道关闭」，
+    /// 模型于是看到一条凭空失败的 ask_user，用户那边只出现过一张卡片。
+    ///
+    /// 串行门前置后：第一个问完（回答 / 取消）第二个才登记，「一次只问一件事」
+    /// 与「每会话一条通道」同时成立。
+    gates: Arc<Mutex<HashMap<String, Arc<Mutex<()>>>>>,
 }
 
 impl UserQuestionService {
@@ -53,10 +64,21 @@ impl UserQuestionService {
         questions: serde_json::Value,
         cancelled: impl Fn() -> bool,
     ) -> Result<serde_json::Value> {
+        // 同一会话的并发 `ask` 在此串行（见 `gates` 的文档）：拿到本会话的门之后
+        // 才登记等待通道，避免后一个覆盖前一个。
+        let gate = {
+            let mut gates = self.gates.lock().await;
+            gates
+                .entry(session_id.to_string())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _serial = gate.lock().await;
         let (tx, rx) = oneshot::channel();
         {
             let mut pending = self.pending.lock().await;
-            // 同一会话不应有并发等待（turn 锁保证）；残留通道覆盖（防御）
+            // 走到这里时本会话不会再有并发等待（上面的串行门）；
+            // `insert` 保留为防御（清理路径漏删时的自愈）。
             pending.insert(
                 session_id.to_string(),
                 PendingAsk {
@@ -117,5 +139,81 @@ impl UserQuestionService {
             .await
             .get(session_id)
             .map(|p| p.questions.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// 等某会话的挂起追问出现且问题文本符合预期（最长 1s，防时序抖动）。
+    async fn wait_pending(svc: &UserQuestionService, sid: &str, want: &str) {
+        for _ in 0..100 {
+            if let Some(q) = svc.pending_questions(sid).await {
+                if q["questions"][0]["question"] == want {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("等待挂起追问超时：期望 {want}");
+    }
+
+    /// 同一会话并发两个 `ask_user`（模型在一轮响应里并行发两个）时，
+    /// 后一个**不能**覆盖前一个的等待通道。
+    ///
+    /// 注入旧行为（去掉 `gates` 串行门）→ 第二个 `insert` 覆盖 Q1 的通道，
+    /// 本断言在「挂起的仍是 Q1」处必红。
+    #[tokio::test]
+    async fn concurrent_asks_do_not_steal_each_others_channel() {
+        let svc = UserQuestionService::new();
+        let first = {
+            let s = svc.clone();
+            tokio::spawn(async move {
+                s.ask(
+                    "s1",
+                    serde_json::json!({ "questions": [{ "question": "Q1" }] }),
+                    || false,
+                )
+                .await
+            })
+        };
+        wait_pending(&svc, "s1", "Q1").await;
+        let second = {
+            let s = svc.clone();
+            tokio::spawn(async move {
+                s.ask(
+                    "s1",
+                    serde_json::json!({ "questions": [{ "question": "Q2" }] }),
+                    || false,
+                )
+                .await
+            })
+        };
+        // 给第二个足够时间抢登记（没有串行门时它会在这一步覆盖 Q1）
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let still = svc.pending_questions("s1").await.expect("Q1 应仍在等回答");
+        assert_eq!(
+            still["questions"][0]["question"], "Q1",
+            "并发的第二个 ask 不能覆盖第一个的等待通道"
+        );
+
+        // 回答 Q1 → 第一个工具恢复
+        assert!(
+            svc.submit("s1", serde_json::json!({ "answers": [{ "answer": "A1" }] }))
+                .await
+        );
+        let a = first.await.expect("join 失败").expect("Q1 应收到回答");
+        assert_eq!(a["answers"][0]["answer"], "A1");
+
+        // 第一个结束后第二个才登记，且同样能收到自己的回答
+        wait_pending(&svc, "s1", "Q2").await;
+        assert!(
+            svc.submit("s1", serde_json::json!({ "answers": [{ "answer": "A2" }] }))
+                .await
+        );
+        let b = second.await.expect("join 失败").expect("Q2 应收到回答");
+        assert_eq!(b["answers"][0]["answer"], "A2");
     }
 }

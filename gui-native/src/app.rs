@@ -821,9 +821,9 @@ impl ClientApp {
             match &pending_questions {
                 Some(qs) => {
                     if self.data().clarification.as_ref() != Some(qs) {
-                        self.data_mut().clarification = Some(qs.clone());
-                        self.data_mut().clarify_answers = vec![String::new(); qs.len()];
-                        self.data_mut().clarify_tab = 0;
+                        // 走唯一入口（按 `sid` 落到这个会话自己的槽；这里 `sid`
+                        // 就是当前会话，分支入口已判过）
+                        self.set_clarification(&sid, Some(qs.clone()));
                         self.ensure_clarify_inputs(None, cx);
                         println!("[事件] 快照带回挂起追问 {sid}：{} 个问题", qs.len());
                     }
@@ -831,9 +831,7 @@ impl ClientApp {
                 None => {
                     if self.data().clarification.is_some() {
                         // 服务端没有在等回答（已提交 / 已取消）→ 卡片不该留着
-                        self.data_mut().clarification = None;
-                        self.data_mut().clarify_answers.clear();
-                        self.data_mut().clarify_tab = 0;
+                        self.set_clarification(&sid, None);
                         self.clarify_inputs.clear();
                     }
                 }
@@ -974,23 +972,7 @@ impl ClientApp {
             }
             // 追问态写该会话**自己的数据槽**（不再写快照：分区后按会话 id 存，
             // 切回直接读，不必等 restore 搬）
-            {
-                let d = self.data_mut_of(&sid);
-                match &pending_questions {
-                    Some(qs) => {
-                        if d.clarification.as_ref() != Some(qs) {
-                            d.clarification = Some(qs.clone());
-                            d.clarify_answers = vec![String::new(); qs.len()];
-                            d.clarify_tab = 0;
-                        }
-                    }
-                    None => {
-                        d.clarification = None;
-                        d.clarify_answers.clear();
-                        d.clarify_tab = 0;
-                    }
-                }
-            }
+            self.set_clarification(&sid, pending_questions.clone());
             // 条数变了 → 那份列表状态作废（切回 restore 时重建，避免 item_count 越界）
             snap.msg_list_state = None;
             self.parked.insert(pos, (key, snap));
@@ -1301,11 +1283,17 @@ impl ClientApp {
                         };
                         let questions = parse_ask_user(&parsed);
                         if !questions.is_empty() {
-                            self.data_mut().clarify_answers = vec![String::new(); questions.len()];
-                            self.data_mut().clarify_tab = 0;
-                            self.data_mut().clarification = Some(questions);
-                            // 编辑框按问题数补齐（渲染期是 `&self`，不能在那里造实体）
-                            self.ensure_clarify_inputs(None, cx);
+                            // 写**事件所属会话**（`sid`）的槽。早先这里写的是当前会话
+                            // （`data_mut()`）：别的会话的 `ask_user` 会把卡片显示在
+                            // 当前会话上，而用户对着它提交的答案送给了错误的会话
+                            // （服务端 `no_pending`），真正挂着的那一轮永远等不到回答。
+                            self.set_clarification(sid, Some(questions));
+                            // 编辑框实体是**当前会话的视图态**：后台会话的事件不碰它
+                            // （切回那个会话时由 `open_session` 的
+                            // `ensure_clarify_inputs` 按它自己的问题数重建）。
+                            if !self.applying_background {
+                                self.ensure_clarify_inputs(None, cx);
+                            }
                         }
                     }
                 }
@@ -1381,7 +1369,10 @@ impl ClientApp {
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
                 if !real.is_empty() {
-                    let mut next: Vec<MsgRow> = (*self.data().messages).clone();
+                    // 按**事件所属会话**写：早先读写的都是当前会话槽，于是别的会话的
+                    // 落库确认会把真实 id 打到当前会话末尾那条空 id 的 user 行上
+                    // （串台；随后「回退到此」会对着错的 id 发请求）。
+                    let mut next: Vec<MsgRow> = (*self.data_or_empty(sid).messages).clone();
                     // 从末尾找第一条还没 id 的 user 行（就是那条乐观渲染的占位）
                     if let Some(m) = next
                         .iter_mut()
@@ -1389,7 +1380,7 @@ impl ClientApp {
                         .find(|m| m.role == "user" && m.id.is_empty())
                     {
                         m.id = real.to_string();
-                        self.data_mut().messages = Rc::new(next);
+                        self.data_mut_of(sid).messages = Rc::new(next);
                     }
                     // 会话**此刻才落库**：首轮 `send_text` 里的订阅必然 404（会话不存在），
                     // 这里补一次。订阅成功 → 服务端推快照 → 断线自愈/权威对齐有兜底。
@@ -2638,6 +2629,30 @@ impl ClientApp {
     pub(crate) fn data_or_empty(&self, sid: &str) -> &SessionData {
         self.session_state.get(sid).unwrap_or(&self.empty_data)
     }
+
+    /// 写某会话的挂起追问态（**唯一写入口**）。
+    ///
+    /// 三个字段必须**成组**改：`clarification` 是问题清单，`clarify_answers` 与它
+    /// 等长，`clarify_tab` 指向其中某一屏 —— 任一个单独写，卡片就会「答第 2 题时
+    /// 提交的是第 1 题的答案」。
+    ///
+    /// 为什么必须收成一个方法：追问态是**服务端事实**的镜像（`POST /chat/answer`
+    /// 按 `session_id` 找等待通道）。客户端此前有 4 处各自 `data_mut()` 写入，
+    /// 其中流式 `tool_call`（`ask_user`）那处写的是**当前会话**：别的会话的追问
+    /// 于是显示在当前会话上；用户对着它提交，答案送给了错误的会话（服务端
+    /// `no_pending` 静默 200），而**真正挂着的那一轮永远等不到回答**。
+    /// 写路径统一带 `sid` 之后，「写错会话」在结构上不再可能（守卫见
+    /// `mod clarify_owner_tests`）。
+    ///
+    /// `sid` 一律用**事件或请求自带的会话 id**；当前会话的写入也走这里（传
+    /// `current_session` 的值），不另开一条「写当前」的路径。
+    pub(crate) fn set_clarification(
+        &mut self,
+        sid: &str,
+        questions: Option<Vec<(String, Vec<String>)>>,
+    ) {
+        apply_clarification_state(self.data_mut_of(sid), questions);
+    }
     /// 当前会话是否「有轮在跑」—— 按钮 / 输入闸门的**唯一**判据。
     ///
     /// 两路**并联**（vite `isStreaming || turnRunning` 同口径）：
@@ -2890,6 +2905,41 @@ impl ClientApp {
 /// 先按官方口径跑；若「首次打开会话闪一下」复现，再评估重打该 patch。
 /// 参数 `seed_viewport_h` 保留：调用方（restore 路径）仍算真实视口高，语义不清可以随时接回。
 pub(crate) const MSG_LIST_OVERDRAW: f32 = 400.;
+
+/// 追问态写入的**数据语义**（纯函数；[`ClientApp::set_clarification`] 的唯一实现）。
+///
+/// 不变量：`clarify_answers` 与 `clarification` **等长**、`clarify_tab` 落在合法屏内。
+/// 三个字段必须一起动 —— 只改其中一个的后果是「答第 2 题时提交的是第 1 题的答案」。
+///
+/// 抽成模块级纯函数是为了可测：`SessionData` 能直接 `default()` 构造，而 `ClientApp`
+/// 需要 GPUI 上下文（测试里造不出来）。**会话归属不在这里**：它由调用方传进来的
+/// `&mut SessionData` 决定，写入点一律是 `data_mut_of(sid)`
+/// （见 `ClientApp::set_clarification` 的文档）。
+fn apply_clarification_state(d: &mut SessionData, questions: Option<Vec<(String, Vec<String>)>>) {
+    match questions {
+        Some(qs) => {
+            let n = qs.len();
+            if d.clarification.as_ref() != Some(&qs) {
+                d.clarification = Some(qs);
+                d.clarify_answers = vec![String::new(); n];
+                d.clarify_tab = 0;
+            } else {
+                // 同一份问题重复到达（订阅快照帧每帧都带一遍）：保留已选答案，只把
+                // 长度补齐 —— 旧版本串台留下的 `clarify_answers` 可能与问题数不符，
+                // 那时 `clarify_answer_of` 会取到空串（等于把空答案回给模型）。
+                d.clarify_answers.resize(n, String::new());
+                if d.clarify_tab > n {
+                    d.clarify_tab = n;
+                }
+            }
+        }
+        None => {
+            d.clarification = None;
+            d.clarify_answers.clear();
+            d.clarify_tab = 0;
+        }
+    }
+}
 
 /// 快照帧落地时，分页元信息（`oldest_seq` + `has_more_history`）取哪一份。
 ///
@@ -3391,5 +3441,139 @@ mod older_entry_tests {
     fn empty_list_or_dialog_hides_entry() {
         assert!(!older_entry_visible_for(true, true, false, top(0, 0.)));
         assert!(!older_entry_visible_for(true, false, true, top(0, 0.)));
+    }
+}
+
+#[cfg(test)]
+mod clarify_owner_tests {
+    //! 追问态的**会话归属**与「回答到底有没有交给工具」的回归。
+    //!
+    //! 线上现象（2026-11-23 用户实测）：别的会话的追问卡片出现在当前会话上；
+    //! 用户对着它回答，提示提交成功，而真正挂着的那一轮**永远等不到回答**。
+    //!
+    //! 两个根因各有一组断言：
+    //! ① 流式 `tool_call`（`ask_user`）写追问态时用的是**当前会话**槽
+    //!    （`self.data_mut()`），不是事件自带的 `sid` —— 卡片串台、答案送错会话；
+    //! ② 提交响应的 `no_pending` 被忽略（服务端「没有等待通道」也回 200），
+    //!    客户端按成功处理、撤掉卡片，用户看到「提交成功但模型没反应」。
+    //!
+    //! ⚠️ 不写 `use super::*`：bin crate 根是 `main.rs`，glob 会把整棵模块树拉进来，
+    //! `#[test]` 宏展开时撞 `recursion_limit`（与 `step_boundary_tests` 同一个坑）。
+    use crate::app::apply_clarification_state;
+    use crate::tasks::{clarify_submit_outcome, ClarifySubmit};
+    use crate::SessionData;
+
+    fn questions(n: usize) -> Vec<(String, Vec<String>)> {
+        (0..n)
+            .map(|i| {
+                (
+                    format!("问题{}", i + 1),
+                    vec!["A".to_string(), "B".to_string()],
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn first_questions_reset_answers_and_tab() {
+        let mut d = SessionData::default();
+        apply_clarification_state(&mut d, Some(questions(2)));
+        assert_eq!(d.clarification.as_ref().map(|q| q.len()), Some(2));
+        assert_eq!(d.clarify_answers.len(), 2, "answers 必须与问题等长");
+        assert!(d.clarify_answers.iter().all(|a| a.is_empty()));
+        assert_eq!(d.clarify_tab, 0);
+    }
+
+    #[test]
+    fn same_questions_keep_answers() {
+        // 快照帧每帧都带同一份挂起追问：用户已经选了/写了一半的答案不能被冲掉
+        let mut d = SessionData::default();
+        apply_clarification_state(&mut d, Some(questions(2)));
+        d.clarify_answers[0] = "用户选好的答案".to_string();
+        d.clarify_tab = 1;
+        apply_clarification_state(&mut d, Some(questions(2)));
+        assert_eq!(d.clarify_answers[0], "用户选好的答案");
+        assert_eq!(d.clarify_tab, 1);
+    }
+
+    #[test]
+    fn different_questions_reset_answers() {
+        let mut d = SessionData::default();
+        apply_clarification_state(&mut d, Some(questions(2)));
+        d.clarify_answers[0] = "上一轮追问的答案".to_string();
+        // 模型第二次追问（问题不同）：旧答案必须清掉，否则会回给模型错内容
+        apply_clarification_state(&mut d, Some(vec![("新问题".to_string(), Vec::new())]));
+        assert_eq!(d.clarify_answers, vec![String::new()]);
+        assert_eq!(d.clarify_tab, 0);
+    }
+
+    #[test]
+    fn stale_answers_length_is_padded() {
+        // 串台残留（旧版本把别的会话的答案写进这个槽）：长度不符时补齐，
+        // 否则提交的 answers 会缺项（`clarify_answer_of` 取到空串）
+        let mut d = SessionData::default();
+        apply_clarification_state(&mut d, Some(questions(2)));
+        d.clarify_answers.truncate(1);
+        apply_clarification_state(&mut d, Some(questions(2)));
+        assert_eq!(d.clarify_answers.len(), 2);
+    }
+
+    #[test]
+    fn clearing_questions_clears_all_three() {
+        let mut d = SessionData::default();
+        apply_clarification_state(&mut d, Some(questions(2)));
+        d.clarify_answers[0] = "答了一半".to_string();
+        apply_clarification_state(&mut d, None);
+        assert!(d.clarification.is_none());
+        assert!(d.clarify_answers.is_empty());
+        assert_eq!(d.clarify_tab, 0);
+    }
+
+    #[test]
+    fn submit_with_waiting_channel_is_submitted() {
+        let resp = serde_json::json!({ "status": "ok" });
+        assert_eq!(clarify_submit_outcome(&resp), ClarifySubmit::Submitted);
+    }
+
+    #[test]
+    fn submit_without_waiting_channel_is_not_success() {
+        // 服务端在「该会话没有等待通道」时回 200 + no_pending（幂等空操作）
+        let resp = serde_json::json!({ "status": "ok", "no_pending": true });
+        assert_eq!(
+            clarify_submit_outcome(&resp),
+            ClarifySubmit::NoPending,
+            "回答没交给任何工具时不能当成功（否则卡片被撤掉、那一轮永远挂着）"
+        );
+    }
+
+    #[test]
+    fn explicit_no_pending_false_is_submitted() {
+        let resp = serde_json::json!({ "status": "ok", "no_pending": false });
+        assert_eq!(clarify_submit_outcome(&resp), ClarifySubmit::Submitted);
+    }
+
+    /// 守卫：追问态只能经 `set_clarification`（按 `sid`）写入。
+    ///
+    /// 这条断言锁住的是**写路径的形状**：一旦有人又直接改当前会话槽里的追问字段，
+    /// 后台会话的追问就会重新串台 —— 而那种缺陷不会被任何单元测试抓到（它需要两个
+    /// 会话 + 事件流才会显形，正是这次线上问题的成因）。
+    ///
+    /// 只拦 `clarification`（卡片本体）：`clarify_answers` / `clarify_tab` 是用户在当前
+    /// 会话卡片上的**交互态**（点选项、切屏），写在当前会话槽是对的；它们的**初始化**
+    /// 必须与问题清单成组完成，那由 `apply_clarification_state` 一处负责。
+    #[test]
+    fn clarification_is_written_only_via_sid() {
+        const APP_SRC: &str = include_str!("app.rs");
+        const TASKS_SRC: &str = include_str!("tasks.rs");
+        // 用 `concat!` 拼出被禁字面量：源码文本本身就是被测对象，写全了会让这条
+        // 断言的「目标串」自己出现在文件里，测试永远红。
+        const FORBIDDEN: &str = concat!("self.", "data_mut().clarification");
+        for (name, src) in [("app.rs", APP_SRC), ("tasks.rs", TASKS_SRC)] {
+            assert!(
+                !src.contains(FORBIDDEN),
+                "{name} 出现 `{FORBIDDEN}`：追问态必须经 set_clarification(sid, …) 写，\
+                 否则会写到当前会话槽（不同会话的追问串台）"
+            );
+        }
     }
 }
