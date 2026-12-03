@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.3.1] - 2026-12-02
+## [1.3.1] - 2026-12-03
 
 ### Added
 
@@ -132,18 +132,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     name / context / output / input / efforts / param / cap`）/ `model_editor_fill` /
     `model_editor_reset` / `model_editor_save` / `model_editor_close`，state 为
     `models_page.model_editor`（含 `target` / `family` / `caps` / 各输入框 / `conflict`）。
-- **默认模型独立成区（页头一行三个下拉）**：`默认对话` / `默认视觉` / `默认嵌入`，
-  候选按能力自动筛选（下拉里只列有该能力的模型）。模型行随之去掉
-  「设为对话 / 设为嵌入 / 设为视觉」三个按钮 —— 默认是**全局设置**，挂在每一行上
-  既挤扁行（右侧按钮多、中间一大片空白），也让人看不出「当前默认到底是谁」。
-  行内现在只有「配置 / 删除」。
+- **默认模型独立成区（页头三个下拉）**：`默认对话` / `默认视觉` / `默认嵌入`，
+  候选按能力自动筛选（只列有该能力的模型）。候选是**浮层下拉**：贴触发按钮正下方、
+  与按钮同宽，每行「勾选 + 模型名 … 供应商」—— 跨供应商的同名模型
+  （`opencode/glm-5.3-flash` 与 `ollama/glm-5.3-flash`）只显示名字分不出来。
+  点页面别处、切设置栏目、再点按钮都收起（与输入卡片三个浮层同一套
+  `on_mouse_down_out` + 触发按钮上的 `popover_trigger_pressed` 标记，避免
+  「按下被浮层判成点外面关掉、抬起又被按钮 toggle 打开」）。
+  模型行随之去掉「设为对话 / 设为嵌入 / 设为视觉」三个按钮 —— 默认是**全局设置**，
+  挂在每一行上既挤扁行，也让人看不出「当前默认到底是谁」。
+- **模型列表改成七列表格（模型 / 供应商 / 能力 / 上下文 / 输出 / 思考档位 / 操作）**：
+  原先「左信息 + 弹性占位 + 右按钮」的两行式在宽窗口下，名称与按钮之间会空出五六百
+  像素 —— 删掉行内按钮也不消失，是那行 `flex_1` 占位在推挤。表格按语义切列，
+  模型列吃剩余宽度、其余固定列宽，没有可伸缩的空白；**供应商独立成列**。
+  嵌入族没有输出上限与思考档位：输出列改显示输入上限（`in 8192`）、思考列显示 `—`。
 - **视觉模型「未设置时跟随默认对话」**：`ModelsConfig::resolve(Vision)` 在未显式指定
   `preferences.vision` 时，若默认对话模型具备视觉能力就用它（会话贴图与知识库导入
   用同一个模型），否则退回自动匹配。显式配置的旧值仍然优先。
   说明：`preferences.vision` 的唯一用途是**知识库导入图片时生成描述**
   （`KnowledgeIngestor → ImageAnalyzer → VlmService`）；会话里贴图走会话自己的模型。
-  自动化端口：`models_page.defaults`（三项当前值 + `display` + 展开态）、动作
-  `defaults_open` / `preference_set`。
+  自动化端口：`models_page.defaults`（三项当前值 + `display` + 展开态 + `options`
+  = 每条 `provider/model` 的候选清单）、动作 `defaults_open` / `preference_set`。
 
 ### Fixed
 
@@ -287,6 +296,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   配置持久化的「段保全」（`save_to_file` 的 `merge_unknown_keys`）会把磁盘上存在、
   而新序列化结果里缺失的键**原样保留**，删除永远不生效。因此改为「视觉必选具体模型 +
   未设置时后端跟随对话」，不提供清空动作。
+- 默认模型下拉形态回归：`model_defaults::tests` 新增 2 条（每条候选都带供应商 /
+  同一时刻恰好一个勾）；表格形态 5 条（`model_editor::tests`：七列与列宽锁形态 /
+  语言族单元格 / 无档位显示「关」/ 嵌入族 `in …` 与 `—` / 缺规格回落 `—`）。
+- 默认模型下拉端到端（隔离实例 + 自动化端口 3095，自起自停）**21 项断言 0 失败**：
+  候选每条都是 `provider/model`、对话候选数 = 带 `chat` 能力的模型数；点开 → `open`；
+  再点 → 收起；开另一个 → 互斥只剩它；切栏目 → 收起；选中后按钮文案 = `provider/model`
+  且浮层收起。
+- 「点浮层外面就收起」用**真实鼠标**验（`on_mouse_down_out` 是 gpui 捕获阶段的命中
+  判断，语义动作绕不到它）：窗口置前 → 取窗口矩形与客户区原点 → 按进程 DPI 感知状态
+  补偿坐标 → `SetCursorPos` + `mouse_event` 点默认模型卡片空白 → `/state` 的 `open`
+  变 null、模型列表未变。同一轮回归了「点另一个下拉按钮不会被误关成 null」
+  （`popover_trigger_pressed` 标记生效）。
+- 内建截图（`render_to_image`，非抓屏）三张核对布局：表格七列 + 供应商列 + 无中间空白；
+  对话下拉浮层；嵌入下拉浮层（单候选）。
+  踩坑记录：浮层最初挂了 `.overflow_y_scrollbar()`，它把元素包成 `Scrollable`，在
+  absolute 浮层里拿不到确定高度 → 整块塌陷成 0 高，症状是「`/state` 里 `open=chat`、
+  按钮边框也高亮了，画面上什么都没有」。限高要用 `.max_h()`，不要用滚动包装。
+- gui-native 130 条全绿（含本轮 +7），`clippy --all-targets` 与 `cargo fmt --check`
+  干净；`scripts/test.ps1 lint` 绿（版本一致性 1.3.1）。
 
 ## [1.3.0] - 2026-12-01
 
