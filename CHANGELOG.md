@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.2] - 2026-12-05
+
+### Changed
+
+- **`execute_command` 默认改为「后台启动 + 前台等待窗口」**（ADR-057）：命令一律按后台
+  机制启动，工具在前台等一个窗口（`timeout_secs`，缺省 20s、硬上限 3600s）——窗口内结束
+  直接返回 `stdout/stderr/exit_code`；超窗转后台任务返回 `task_id`，**不杀进程、不丢输出**。
+  `background: true` 仍表示「窗口 0，立即返回」；`ready` 不再要求显式 `background`。
+  动因：实测两个月 14,688 次命令里 1,917 次（14%）在前台撞 30s 上限被杀且输出全丢，其中
+  78% 是模型自己给了 300–2400s 的 `timeout_secs` 在硬等。
+- **后台命令完成通知带输出尾部**（4KB 截断）：此前只给「日志路径 + 提示用 task_status 查」，
+  模型每笔都要多调一次工具；现在测试失败摘要 / 构建错误直接出现在通知里。
+- **窗口内完成的任务不进任务列表、不发完成通知**：任务面板不再为每条 `echo` 闪一下；
+  后台并发上限 8 → 16（默认路径的命令也占额度）。
+- **系统提示「命令执行与异步任务」**：明确「预计跑得久的命令直接跑，不要自己设 900/1800 秒
+  硬等」「超窗拿到 task_id 不是失败」「禁止用 Start-Sleep / 轮询日志等后台任务」。
+
 ## [1.3.1] - 2026-12-03
 
 ### Added

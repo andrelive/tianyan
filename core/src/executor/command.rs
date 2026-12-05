@@ -15,17 +15,42 @@ use crate::executor::truncate;
 
 pub(super) const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 30;
 
+/// 默认「前台等待窗口」（秒）：`execute_command` 的进程一律按后台机制启动，
+/// 工具在前台等这个窗口——窗口内结束就同步返回输出，超窗则转成后台任务
+/// （**不杀进程、不丢输出**）。
+///
+/// 取值依据（2026-12 实测，前台命令 13,679 次）：<5s 61.6%、5–9s 13.5%、
+/// 10–19s 7.9%、20–29s 2.9%、≥29s 14.0%。20s 覆盖约 83% 的命令走同步快路径，
+/// 同时把 14% 的长尾挡在主流程之外；30s 只多 3 个百分点却让长命令多卡 10 秒。
+pub const DEFAULT_INLINE_WAIT_SECS: u64 = 20;
+
+/// 前台等待窗口硬上限（秒）：模型给 `timeout_secs` 再大也不会把主流程按住
+/// 超过这个时长——超限部分交给后台任务承载。
+pub const MAX_INLINE_WAIT_SECS: u64 = 3600;
+
 /// 后台命令任务 ID 前缀（`cmd_`；与委托后台任务的 `bt_` 区分）。
 pub const COMMAND_TASK_PREFIX: &str = "cmd_";
 
 /// 后台命令并发上限（防失控扇出；超出时排队等待许可）。
-pub const DEFAULT_MAX_CONCURRENT_COMMANDS: usize = 8;
+///
+/// 默认路径（`spawn_with_wait`）在启动时就占一个额度、窗口内结束即释放——
+/// 与旧「前台命令不占额度」的差别是并发命令也会计入。上限从 8 提到 16：
+/// 短命令占用期只有窗口内那几秒，8 个额度在多命令并行轮里容易排队，
+/// 而 16 仍足以拦住失控扇出。
+pub const DEFAULT_MAX_CONCURRENT_COMMANDS: usize = 16;
 
 /// 注册表保留上限：超出逐出最旧的终态任务（防无限增长）。
 pub const MAX_RETAINED_TASKS: usize = 100;
 
 /// 内存输出尾部上限（完整输出写入日志文件，内存仅保留尾部供状态快照）。
 const OUTPUT_TAIL_MAX_BYTES: usize = 32 * 1024;
+
+/// 窗口内同步交付时 stdout / stderr 各自的字节上限（超出保留尾部）。
+///
+/// 比 [`OUTPUT_TAIL_MAX_BYTES`] 大：同步结果是模型当轮要用的正文，不能像
+/// 后台状态快照那样只留 32KB；但也不能无上限（`npm install` 之类可刷几十 MB）。
+/// 超出部分仍在日志文件里，结果会带 `log_file` 指引。
+const INLINE_BUFFER_MAX_BYTES: usize = 256 * 1024;
 
 /// 后台命令任务状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,10 +192,45 @@ pub const DEFAULT_READY_INITIAL_DELAY_MS: u64 = 500;
 /// 让主 agent 尽快知情比长时间干等有用（旧值 300s 使失败场景沉默 5 分钟）。
 pub const DEFAULT_READY_TIMEOUT_MS: u64 = 60_000;
 
+/// 命令执行结果（[`CommandManager::spawn_with_wait`]）：
+/// 窗口内结束 → 同步结果；超窗 → 后台任务。
+///
+/// 「默认后台 + 前台窗口」的关键是**只有一份进程**：命令始终以后台机制启动
+/// （日志、输出泵、任务注册、watcher），前台只是等一个窗口。因此不存在
+/// 「超时后重新以后台启动」可能带来的副作用重复执行。
+#[derive(Debug)]
+pub enum CommandOutcome {
+    /// 窗口内完成：同步结果（与旧前台路径同构的 JSON）。
+    Completed(Value),
+    /// 超窗仍在运行：已转为后台任务（完成时通知父会话）。
+    ///
+    /// 装箱：`CommandTask` 含多个 String，直接内联会让枚举每次传值都搬一大块
+    /// （clippy::large_enum_variant）。
+    Background(Box<CommandTask>),
+}
+
+/// 窗口内完成时 watcher 回传给前台的结果（内部类型）。
+struct InlineResult {
+    exit_code: Option<i32>,
+    /// stdout 原始字节（窗口内累计，尾部封顶 [`INLINE_BUFFER_MAX_BYTES`]）。
+    stdout: Vec<u8>,
+    /// stderr 原始字节（同上）。
+    stderr: Vec<u8>,
+    /// 日志文件路径（后台机制写好，含命令回显头与退出标记）。
+    log_file: Option<String>,
+}
+
 /// 注册表内条目（保留 + 内部标志）。
 struct TaskEntry {
     task: CommandTask,
     cancelled: bool,
+    /// 是否已向事件通道公布「running」（= 已确认转后台）。
+    ///
+    /// `false` 表示任务还在前台窗口内（尚未进入任务面板）：窗口内完成时
+    /// watcher 直接删除条目并回传结果（**不发**通知/事件），避免每个
+    /// `echo` 都在任务面板闪一下；超窗由 [`CommandManager::announce_background`]
+    /// 置 `true` 并发 running 事件。
+    announced: bool,
 }
 
 /// 单次就绪探测的结果（内部控制流；不对外暴露）。
@@ -280,7 +340,8 @@ impl CommandManager {
 
         let tail: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         let file = Self::open_log_writer(log_file.as_ref()).await;
-        let (out_reader, err_reader) = self.spawn_output_drains(&mut child, &tail, &file, &id);
+        let (out_reader, err_reader) =
+            self.spawn_output_drains(&mut child, &tail, &file, &id, None, None);
 
         let task = CommandTask {
             id: id.clone(),
@@ -302,7 +363,7 @@ impl CommandManager {
             ready_note: None,
             counted: true,
         };
-        self.register_spawned_task(&task, session_id, command, pid, now)
+        self.register_spawned_task(&task, session_id, command, pid, now, true)
             .await;
 
         self.spawn_watcher(
@@ -313,12 +374,241 @@ impl CommandManager {
             file,
             id.clone(),
             permit,
+            None,
+            None,
+            None,
         );
         if let Some(spec) = ready {
             self.spawn_ready_probe(spec, tail, id);
         }
 
         Ok(task)
+    }
+
+    /// 启动命令并等待一个前台窗口：窗口内结束 → 同步结果；超窗 → 后台任务。
+    ///
+    /// 这是 `execute_command` 的**默认路径**（`background` 缺省时）：进程只有一份，
+    /// 窗口内交付与后台交付共用同一套启动 / 输出泵 / watcher，区别只在前台等不等。
+    ///
+    /// - `window`：前台等待时长（`Duration::ZERO` = 立即转后台，等价显式 background）；
+    /// - `cancel`：会话取消标志（窗口内同样响应「停止」——杀进程树并返回取消错误）；
+    /// - `ready`：就绪探测（窗口内完成时探测会因条目消失自动结束；超窗后继续工作）。
+    ///
+    /// 并发额度在**启动时**占用、随 watcher 结束释放：短命令窗口内结束即释放，
+    /// 长命令持续占用——与后台命令同一口径。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_with_wait(
+        &self,
+        session_id: &str,
+        command: &str,
+        cwd: Option<&str>,
+        window: Duration,
+        ready: Option<ReadySpec>,
+        anchor_seq: i64,
+        working_directory: Option<String>,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<CommandOutcome> {
+        let permit = self
+            .semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| TianyanError::Custom("executor: 命令调度器已关闭".to_string()))?;
+
+        let id = format!(
+            "{}{}",
+            COMMAND_TASK_PREFIX,
+            self.seq.fetch_add(1, AtomicOrdering::SeqCst)
+        );
+        let now = now_ms();
+        let log_file = self.prepare_command_log(&id, command, cwd).await;
+
+        let mut child = Self::spawn_shell_child(command, cwd)?;
+        let pid = child.id();
+
+        let tail: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+        let stdout_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let stderr_buf: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let file = Self::open_log_writer(log_file.as_ref()).await;
+        let (out_reader, err_reader) = self.spawn_output_drains(
+            &mut child,
+            &tail,
+            &file,
+            &id,
+            Some(stdout_buf.clone()),
+            Some(stderr_buf.clone()),
+        );
+
+        let task = CommandTask {
+            id: id.clone(),
+            command: command.to_string(),
+            cwd: cwd.map(str::to_string),
+            parent_session_id: session_id.to_string(),
+            status: CommandTaskStatus::Running,
+            exit_code: None,
+            pid,
+            log_file: log_file.map(|p| p.to_string_lossy().into_owned()),
+            output_tail: String::new(),
+            created_at: now,
+            completed_at: None,
+            seq: self.seq.load(AtomicOrdering::SeqCst) - 1,
+            anchor_seq,
+            cancel_source: None,
+            working_directory,
+            ready: false,
+            ready_note: None,
+            counted: true,
+        };
+        // 先进注册表（watcher 收尾按它判断交付方式），但不公布——窗口内完成即消失。
+        self.register_spawned_task(&task, session_id, command, pid, now, false)
+            .await;
+
+        let (finish_tx, mut finish_rx) = tokio::sync::oneshot::channel();
+        self.spawn_watcher(
+            child,
+            out_reader,
+            err_reader,
+            tail.clone(),
+            file,
+            id.clone(),
+            permit,
+            Some(finish_tx),
+            Some(stdout_buf),
+            Some(stderr_buf),
+        );
+        if let Some(spec) = ready {
+            self.spawn_ready_probe(spec, tail.clone(), id.clone());
+        }
+
+        if window.is_zero() {
+            if let Some(mut task) = self.announce_background(&id).await {
+                task.output_tail = tail.lock().await.clone();
+                return Ok(CommandOutcome::Background(Box::new(task)));
+            }
+            // 进程在 announce 之前就结束了（极短命令）：改走同步交付。
+            return match finish_rx.await {
+                Ok(result) => Ok(CommandOutcome::Completed(Self::inline_payload(result))),
+                Err(_) => Ok(CommandOutcome::Background(Box::new(task))),
+            };
+        }
+
+        let deadline = tokio::time::Instant::now() + window;
+        loop {
+            if let Some(flag) = cancel.as_ref() {
+                if flag.load(AtomicOrdering::Relaxed) {
+                    self.abort_inline(&id).await;
+                    return Err(TianyanError::Custom(
+                        "executor: 命令已取消（用户停止）".to_string(),
+                    ));
+                }
+            }
+            match finish_rx.try_recv() {
+                Ok(result) => return Ok(CommandOutcome::Completed(Self::inline_payload(result))),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
+                    return Err(TianyanError::Custom(
+                        "executor: 命令执行失败：输出收集任务已终止".to_string(),
+                    ));
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                // 超窗：先确认任务是否已终态（边界竞争由 tasks 锁串行化）。
+                if let Some(mut task) = self.announce_background(&id).await {
+                    task.output_tail = tail.lock().await.clone();
+                    return Ok(CommandOutcome::Background(Box::new(task)));
+                }
+                // 已终态（watcher 先一步删除条目）：直接交付同步结果。
+                return match finish_rx.await {
+                    Ok(result) => Ok(CommandOutcome::Completed(Self::inline_payload(result))),
+                    Err(_) => Err(TianyanError::Custom(
+                        "executor: 命令执行失败：输出收集任务已终止".to_string(),
+                    )),
+                };
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// 把窗口内的任务提升为正式后台任务（置 announced + 发 running 事件）。
+    ///
+    /// 返回 `None` 表示任务已终态（watcher 已删除条目）——调用方应改走同步交付。
+    async fn announce_background(&self, id: &str) -> Option<CommandTask> {
+        let (task, already) = {
+            let mut tasks = self.tasks.lock().await;
+            let entry = tasks.get_mut(id)?;
+            if entry.task.status != CommandTaskStatus::Running {
+                return None;
+            }
+            let already = entry.announced;
+            entry.announced = true;
+            (entry.task.clone(), already)
+        };
+        if !already {
+            if let Some(sink) = &self.event_sink {
+                sink.emit(
+                    &task.id,
+                    json!({
+                        "type": "task_status",
+                        "task_id": task.id,
+                        "kind": "command",
+                        "status": "running",
+                        "command": task.command,
+                        "pid": task.pid,
+                        "created_at": task.created_at,
+                    }),
+                )
+                .await;
+            }
+        }
+        Some(task)
+    }
+
+    /// 窗口内取消：杀进程树 + 移除条目 + 归还会话计数（幂等）。
+    async fn abort_inline(&self, id: &str) {
+        let (pid, session_id) = {
+            let mut tasks = self.tasks.lock().await;
+            let Some(entry) = tasks.remove(id) else {
+                return;
+            };
+            (entry.task.pid, entry.task.parent_session_id)
+        };
+        if let Some(pid) = pid {
+            kill_process_tree(pid).await;
+        }
+        self.release_session_count(&session_id).await;
+    }
+
+    /// 窗口内完成 → 同步结果 JSON（与旧前台路径同构）。
+    fn inline_payload(result: InlineResult) -> Value {
+        let stdout_text =
+            crate::common::ansi::strip_ansi(&String::from_utf8_lossy(&result.stdout)).into_owned();
+        let stderr_text =
+            crate::common::ansi::strip_ansi(&String::from_utf8_lossy(&result.stderr)).into_owned();
+        let note = match &result.log_file {
+            Some(path) => {
+                format!("，完整输出已保存至 {path}（可用 read_file 的 offset/limit 分页读取）")
+            }
+            None => String::new(),
+        };
+        let out_trunc = truncate::truncate_tail_noted(&stdout_text, &note);
+        let err_trunc = truncate::truncate_tail_noted(&stderr_text, &note);
+        let exit_code = result.exit_code.unwrap_or(-1);
+        let mut payload = json!({
+            "stdout": out_trunc.text,
+            "stderr": err_trunc.text,
+            "stdout_truncated": out_trunc.truncated,
+            "stderr_truncated": err_trunc.truncated,
+            "stdout_total_bytes": out_trunc.total_bytes,
+            "stderr_total_bytes": err_trunc.total_bytes,
+            "log_file": result.log_file,
+            "exit_code": exit_code,
+        });
+        if let Some(hint) = startup_failure_hint(exit_code) {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("startup_failure".to_string(), json!(hint));
+            }
+        }
+        payload
     }
 
     /// 生成日志文件路径并预写命令回显头（未配置日志目录时返回 `None`）。
@@ -384,12 +674,18 @@ impl CommandManager {
     }
 
     /// 启动 stdout/stderr 输出泵（内存尾部 + 日志文件 + 输出增量事件）。
+    ///
+    /// `inline_*` 为窗口内同步交付用的原始字节缓冲（stdout / stderr 分开）；
+    /// 后台命令传 `None`（只要日志 + 合并尾部）。
+    #[allow(clippy::too_many_arguments)]
     fn spawn_output_drains(
         &self,
         child: &mut tokio::process::Child,
         tail: &Arc<Mutex<String>>,
         file: &Arc<Mutex<Option<tokio::fs::File>>>,
         id: &str,
+        inline_stdout: Option<Arc<Mutex<Vec<u8>>>>,
+        inline_stderr: Option<Arc<Mutex<Vec<u8>>>>,
     ) -> (
         Option<tokio::task::JoinHandle<()>>,
         Option<tokio::task::JoinHandle<()>>,
@@ -401,6 +697,7 @@ impl CommandManager {
                 file.clone(),
                 id.to_string(),
                 self.event_sink.clone(),
+                inline_stdout,
             ))
         });
         let err = child.stderr.take().map(|r| {
@@ -410,12 +707,17 @@ impl CommandManager {
                 file.clone(),
                 id.to_string(),
                 self.event_sink.clone(),
+                inline_stderr,
             ))
         });
         (out, err)
     }
 
-    /// 注册刚启动的任务：快照入库 + 会话计数 + 容量淘汰 + running 状态事件。
+    /// 注册刚启动的任务：快照入库 + 会话计数 + 容量淘汰（+ 可选 running 事件）。
+    ///
+    /// `announce = false` 用于「前台窗口内」的任务：条目先进注册表（watcher
+    /// 收尾时按它判断交付方式），但**不发 running 事件**——窗口内完成的命令
+    /// 不应在任务面板留下痕迹（见 [`TaskEntry::announced`]）。
     async fn register_spawned_task(
         &self,
         task: &CommandTask,
@@ -423,12 +725,14 @@ impl CommandManager {
         command: &str,
         pid: Option<u32>,
         now: i64,
+        announce: bool,
     ) {
         self.tasks.lock().await.insert(
             task.id.clone(),
             TaskEntry {
                 task: task.clone(),
                 cancelled: false,
+                announced: announce,
             },
         );
         *self
@@ -439,6 +743,9 @@ impl CommandManager {
             .or_insert(0) += 1;
         self.evict_if_needed().await;
 
+        if !announce {
+            return;
+        }
         // ADR-028：状态转移事件（running）——面板实时显示
         if let Some(sink) = &self.event_sink {
             sink.emit(
@@ -472,6 +779,9 @@ impl CommandManager {
         file: Arc<Mutex<Option<tokio::fs::File>>>,
         id: String,
         permit: tokio::sync::OwnedSemaphorePermit,
+        finish_tx: Option<tokio::sync::oneshot::Sender<InlineResult>>,
+        inline_stdout: Option<Arc<Mutex<Vec<u8>>>>,
+        inline_stderr: Option<Arc<Mutex<Vec<u8>>>>,
     ) {
         let manager = self.clone();
         tokio::spawn(async move {
@@ -488,44 +798,41 @@ impl CommandManager {
             }
             let exit_code = wait_result.ok().and_then(|s| s.code());
 
-            let snapshot = manager
-                .finalize_finished_task(&id, exit_code, &tail, &file)
-                .await;
-            // 锁外收尾：remaining 计数 → 完成通知 → 唤醒（ADR-013）
-            if let Some(task) = snapshot {
-                manager.notify_task_terminal(task).await;
-            }
-        });
-    }
+            // 输出终态（退出标记 + 尾部截断）与注册表无关，先做。
+            manager.finalize_output(&id, exit_code, &tail, &file).await;
 
-    /// 落终态：写退出标记（内存尾部 + 日志文件）→ 更新状态 → 返回任务快照。
-    ///
-    /// 锁顺序固定为 tasks → tail → file（与输出泵一致，避免死锁）。
-    async fn finalize_finished_task(
-        &self,
-        id: &str,
-        exit_code: Option<i32>,
-        tail: &Arc<Mutex<String>>,
-        file: &Arc<Mutex<Option<tokio::fs::File>>>,
-    ) -> Option<CommandTask> {
-        let mut tasks = self.tasks.lock().await;
-        let is_cancelled = tasks.get(id).map(|e| e.cancelled).unwrap_or(false);
-        let marker = if is_cancelled {
-            "--- terminated (killed) ---\n".to_string()
-        } else {
-            format!("--- exit code: {} ---\n", exit_code.unwrap_or(-1))
-        };
-        {
-            let mut t = tail.lock().await;
-            t.push_str(&marker);
-            crate::common::truncate::truncate_keep_tail_bytes(&mut t, OUTPUT_TAIL_MAX_BYTES);
-            let mut f = file.lock().await;
-            if let Some(f) = f.as_mut() {
-                let _ = f.write_all(marker.as_bytes()).await;
+            // 交付判定（同一把 tasks 锁串行化「窗口内完成」与「超窗提升」）：
+            // 条目已被移除 = 窗口内取消（前台已返回错误）→ 静默收尾。
+            let mut tasks = manager.tasks.lock().await;
+            let Some(entry) = tasks.get_mut(&id) else {
+                return;
+            };
+            if !entry.announced {
+                // 窗口内完成：删除条目（不进任务面板）、归还计数、回传同步结果。
+                let session_id = entry.task.parent_session_id.clone();
+                let log_file = entry.task.log_file.clone();
+                tasks.remove(&id);
+                drop(tasks);
+                manager.release_session_count(&session_id).await;
+                if let Some(tx) = finish_tx {
+                    let stdout = match inline_stdout {
+                        Some(buf) => buf.lock().await.clone(),
+                        None => Vec::new(),
+                    };
+                    let stderr = match inline_stderr {
+                        Some(buf) => buf.lock().await.clone(),
+                        None => Vec::new(),
+                    };
+                    let _ = tx.send(InlineResult {
+                        exit_code,
+                        stdout,
+                        stderr,
+                        log_file,
+                    });
+                }
+                return;
             }
-        }
-        if let Some(entry) = tasks.get_mut(id) {
-            if !is_cancelled {
+            if !entry.cancelled {
                 entry.task.status = if exit_code == Some(0) {
                     CommandTaskStatus::Completed
                 } else {
@@ -535,8 +842,53 @@ impl CommandManager {
             }
             entry.task.completed_at = Some(now_ms());
             entry.task.output_tail = tail.lock().await.clone();
+            let snapshot = entry.task.clone();
+            drop(tasks);
+            // 锁外收尾：remaining 计数 → 完成通知 → 唤醒（ADR-013）
+            manager.notify_task_terminal(snapshot).await;
+        });
+    }
+
+    /// 落输出终态：写退出标记（内存尾部 + 日志文件）→ 截断尾部。
+    ///
+    /// 锁顺序固定为 tasks → tail → file（与输出泵一致，避免死锁）。
+    async fn finalize_output(
+        &self,
+        id: &str,
+        exit_code: Option<i32>,
+        tail: &Arc<Mutex<String>>,
+        file: &Arc<Mutex<Option<tokio::fs::File>>>,
+    ) {
+        let is_cancelled = self
+            .tasks
+            .lock()
+            .await
+            .get(id)
+            .map(|e| e.cancelled)
+            .unwrap_or(false);
+        let marker = if is_cancelled {
+            "--- terminated (killed) ---\n".to_string()
+        } else {
+            format!("--- exit code: {} ---\n", exit_code.unwrap_or(-1))
+        };
+        let mut t = tail.lock().await;
+        t.push_str(&marker);
+        crate::common::truncate::truncate_keep_tail_bytes(&mut t, OUTPUT_TAIL_MAX_BYTES);
+        let mut f = file.lock().await;
+        if let Some(f) = f.as_mut() {
+            let _ = f.write_all(marker.as_bytes()).await;
         }
-        tasks.get(id).map(|e| e.task.clone())
+    }
+
+    /// 会话「待完成」计数减一（幂等，防负数）。
+    async fn release_session_count(&self, session_id: &str) {
+        let mut counts = self.session_counts.lock().await;
+        let n = counts
+            .get(session_id)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(1);
+        counts.insert(session_id.to_string(), n);
     }
 
     /// 终态收尾（锁外）：remaining 计数 → 完成通知 → 终态事件 → 唤醒。
@@ -1043,6 +1395,7 @@ async fn drain_output<R>(
     file: Arc<Mutex<Option<tokio::fs::File>>>,
     task_id: String,
     event_sink: Option<Arc<dyn CommandEventSink>>,
+    inline_buf: Option<Arc<Mutex<Vec<u8>>>>,
 ) where
     R: AsyncRead + Unpin,
 {
@@ -1057,6 +1410,17 @@ async fn drain_output<R>(
             Ok(0) => break,
             Ok(n) => {
                 let chunk = &buf[..n];
+                // 窗口内同步交付缓冲：原始字节（stdout/stderr 分离），尾部封顶。
+                // 与日志/尾部分开保存——同步结果需要区分 stdout 与 stderr，
+                // 而后台快照只需要合并尾部。
+                if let Some(buf) = &inline_buf {
+                    let mut b = buf.lock().await;
+                    b.extend_from_slice(chunk);
+                    if b.len() > INLINE_BUFFER_MAX_BYTES {
+                        let excess = b.len() - INLINE_BUFFER_MAX_BYTES;
+                        b.drain(..excess);
+                    }
+                }
                 // 原始字节写日志文件（字节流保真，不受解码影响）
                 let mut f = file.lock().await;
                 if let Some(f) = f.as_mut() {
@@ -2110,6 +2474,187 @@ mod tests {
         assert_eq!(remainings, vec![0, 1], "remaining 应为 1 → 0");
     }
 
+    // ── 默认后台 + 前台等待窗口（2026-12 改造）────────────────────────────
+
+    /// 窗口内完成：直接返回同步结果，任务**不出现在注册表**（不在任务面板闪一下）。
+    #[tokio::test]
+    async fn test_spawn_with_wait_inline_completes_without_task_entry() {
+        let _g = CHILD_REGISTRY_LOCK.lock().await; // 与 kill_all 类测试互斥（见常量注释）
+        let dir = tempfile::tempdir().unwrap();
+        let manager = CommandManager::new(Some(dir.path().to_path_buf()));
+        let outcome = manager
+            .spawn_with_wait(
+                "sess-inline",
+                "echo inline-ok",
+                None,
+                Duration::from_secs(20),
+                None,
+                0,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        match outcome {
+            CommandOutcome::Completed(payload) => {
+                assert!(
+                    payload["stdout"]
+                        .as_str()
+                        .unwrap_or("")
+                        .contains("inline-ok"),
+                    "应返回同步输出：{payload}"
+                );
+                assert_eq!(payload["exit_code"].as_i64(), Some(0));
+                assert!(payload["log_file"].as_str().is_some(), "应给日志路径");
+            }
+            CommandOutcome::Background(t) => panic!("短命令不应转后台：{}", t.id),
+        }
+        assert!(
+            manager.list().await.is_empty(),
+            "窗口内完成不应留下任务条目（任务面板不应闪一下）"
+        );
+        assert_eq!(
+            manager
+                .session_counts
+                .lock()
+                .await
+                .get("sess-inline")
+                .copied()
+                .unwrap_or(0),
+            0,
+            "会话计数应归还"
+        );
+    }
+
+    /// 超窗：转后台（条目保留、进程继续），跑完后照常通知。
+    #[tokio::test]
+    async fn test_spawn_with_wait_exceeds_window_becomes_background() {
+        let _g = CHILD_REGISTRY_LOCK.lock().await; // 与 kill_all 类测试互斥（见常量注释）
+        struct CountingNotifier {
+            calls: Arc<Mutex<usize>>,
+        }
+        #[async_trait]
+        impl CommandNotifier for CountingNotifier {
+            async fn on_command_terminal(&self, _s: &str, _t: &CommandTask, _r: usize) {
+                *self.calls.lock().await += 1;
+            }
+        }
+        let calls = Arc::new(Mutex::new(0usize));
+        let manager = CommandManager::new(None).with_notifier(Arc::new(CountingNotifier {
+            calls: calls.clone(),
+        }));
+        let cmd = if cfg!(target_os = "windows") {
+            "Start-Sleep -Seconds 2; echo done"
+        } else {
+            "sleep 2; echo done"
+        };
+        let outcome = manager
+            .spawn_with_wait(
+                "sess-bg",
+                cmd,
+                None,
+                Duration::from_millis(100),
+                None,
+                0,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let task = match outcome {
+            CommandOutcome::Background(t) => t,
+            CommandOutcome::Completed(_) => panic!("慢命令不应在 100ms 窗口内完成"),
+        };
+        assert_eq!(manager.list().await.len(), 1, "转后台后应留在任务列表");
+        let done = wait_terminal(&manager, &task.id).await;
+        assert_eq!(done.status, CommandTaskStatus::Completed);
+        assert_eq!(*calls.lock().await, 1, "完成后应通知一次");
+    }
+
+    /// 窗口内取消：杀进程树、条目移除、返回取消错误（不得分类为超时）。
+    #[tokio::test]
+    async fn test_spawn_with_wait_cancel_during_window() {
+        let _g = CHILD_REGISTRY_LOCK.lock().await; // 与 kill_all 类测试互斥（见常量注释）
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            flag.store(true, AtomicOrdering::Relaxed);
+        });
+        let cmd = if cfg!(target_os = "windows") {
+            "Start-Sleep -Seconds 30"
+        } else {
+            "sleep 30"
+        };
+        let manager = CommandManager::new(None);
+        let started = tokio::time::Instant::now();
+        let err = manager
+            .spawn_with_wait(
+                "sess-cancel",
+                cmd,
+                None,
+                Duration::from_secs(60),
+                None,
+                0,
+                None,
+                Some(cancel),
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("已取消"), "{err}");
+        assert!(!err.is_timeout(), "取消不应被分类为超时");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "取消应在 5s 内生效（实际 {:?}）",
+            started.elapsed()
+        );
+        assert!(manager.list().await.is_empty(), "取消后不应留下任务条目");
+    }
+
+    /// 超窗转后台**不重复执行**：命令只启动一次（副作用只发生一次）。
+    ///
+    /// 这是「默认后台 + 窗口」相对「超时后重新以后台启动」的关键优势——
+    /// 后者会让已经开始产生副作用的命令再跑一遍。
+    #[tokio::test]
+    async fn test_spawn_with_wait_background_does_not_rerun() {
+        let _g = CHILD_REGISTRY_LOCK.lock().await; // 与 kill_all 类测试互斥（见常量注释）
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker.txt");
+        let cmd = if cfg!(target_os = "windows") {
+            format!(
+                "Add-Content -Path '{}' -Value x; Start-Sleep -Seconds 1",
+                marker.display()
+            )
+        } else {
+            format!("echo x >> '{}'; sleep 1", marker.display())
+        };
+        let manager = CommandManager::new(None);
+        let outcome = manager
+            .spawn_with_wait(
+                "sess-once",
+                &cmd,
+                None,
+                Duration::from_millis(100),
+                None,
+                0,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let task = match outcome {
+            CommandOutcome::Background(t) => t,
+            CommandOutcome::Completed(_) => panic!("应转后台"),
+        };
+        wait_terminal(&manager, &task.id).await;
+        let content = tokio::fs::read_to_string(&marker).await.unwrap();
+        assert_eq!(
+            content.matches('x').count(),
+            1,
+            "命令只应执行一次：{content:?}"
+        );
+    }
+
     #[tokio::test]
     async fn test_background_completion_wakes_on_all_done() {
         // 唤醒：会话内全部命令完成后触发 waker（ADR-013：remaining == 0）
@@ -2203,6 +2748,7 @@ mod tests {
             TaskEntry {
                 task: svc,
                 cancelled: false,
+                announced: true,
             },
         );
         manager
@@ -2288,6 +2834,7 @@ mod tests {
             file,
             "cmd_test".to_string(),
             Some(sink.clone()),
+            None,
         )
         .await;
 
@@ -2317,7 +2864,15 @@ mod tests {
         let tail: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
         let file: Arc<Mutex<Option<tokio::fs::File>>> = Arc::new(Mutex::new(None));
 
-        drain_output(reader, tail.clone(), file, "cmd_utf8".to_string(), None).await;
+        drain_output(
+            reader,
+            tail.clone(),
+            file,
+            "cmd_utf8".to_string(),
+            None,
+            None,
+        )
+        .await;
 
         let t = tail.lock().await;
         assert!(
@@ -2332,7 +2887,7 @@ mod tests {
         assert_eq!(t.len(), 32766, "对齐到字符边界后的精确保留量");
     }
 
-    /// 回归（同源单点）：finalize_finished_task 追加退出标记后的 tail 截断
+    /// 回归（同源单点）：finalize_output 追加退出标记后的 tail 截断
     /// 同样必须 UTF-8 安全（同一 `truncate_keep_tail_bytes` 单点）。
     #[tokio::test]
     async fn test_finalize_task_tail_truncation_utf8_safe() {
@@ -2341,10 +2896,9 @@ mod tests {
         let file: Arc<Mutex<Option<tokio::fs::File>>> = Arc::new(Mutex::new(None));
 
         // 标记 21 字节：33021 → excess 253（恰落在字符内部）——旧实现必 panic 红
-        let result = manager
-            .finalize_finished_task("cmd_none", Some(0), &tail, &file)
+        manager
+            .finalize_output("cmd_none", Some(0), &tail, &file)
             .await;
-        assert!(result.is_none(), "未注册的任务应返回 None");
         let t = tail.lock().await;
         assert!(t.len() <= OUTPUT_TAIL_MAX_BYTES);
         assert!(

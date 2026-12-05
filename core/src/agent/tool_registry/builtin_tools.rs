@@ -175,11 +175,12 @@ fn def_execute_command(name: &'static str) -> ToolDefinition {
     ToolDefinition::function(FunctionDefinition::from_schema::<ExecuteCommandParams>(
         name,
         &format!(
-            "执行 shell 命令（可指定工作目录与超时）。{} {} {} {} {} {}",
-            "后台命令用 background:true（长驻进程/开发服务器/服务/监视器）：立即返回 task_id 与 log_file，不等待退出。",
-            "常驻服务应设 ready：**必须同时给 background:true**，且 port（端口监听）与 pattern（日志关键词）**至少给一个**（可同时给：任一命中即就绪）。系统从 initial_delay_ms 指数退避探测，总超时 timeout_ms（缺省 60s）内未就绪也会通知你（服务继续运行）。",
-            "用 task_status 查询进度或读取日志文件；用 task_cancel 终止。",
-            "同步命令输出超限（50KB / 2000 行）自动截断并仅保留尾部；完整输出自动落盘，结果中给出 log_file 与 stdout_total_bytes，可用 read_file 的 offset/limit 分页读取全文。",
+            "执行 shell 命令（可指定工作目录与前台等待窗口）。{} {} {} {} {} {} {}",
+            "**默认路径：命令按后台机制启动，工具在前台等一个窗口**（`timeout_secs`，缺省 20 秒，硬上限 3600 秒）：窗口内结束 → 直接返回 stdout/stderr/exit_code；超窗 → 自动转后台任务（返回 task_id），**不杀进程、输出不丢**，完成时自动通知本会话。超窗不是失败——拿到 task_id 就继续别的工作或结束本轮，不要轮询 task_status，也不要用 Start-Sleep 盯日志。",
+            "`background: true` → 窗口 0，立即返回 task_id（长驻进程/开发服务器/服务/监视器）。`timeout_secs` 只表示「愿意在前台等多久」，不是「超时即失败」；预计超过 20 秒的构建/测试/批处理通常不需要显式设置它。",
+            "`ready` → 就绪探测（port 端口监听 / pattern 日志关键词，**至少给一个**，可同时给：任一命中即就绪）：就绪即通知本会话，且该任务不再计入「等待全部完成」（长驻服务就绪 = 完成）。",
+            "用 task_status 查状态与输出尾部，task_cancel 终止（杀进程树）。",
+            "同步结果输出超限（50KB / 2000 行）自动截断并仅保留尾部；完整输出自动落盘，结果给出 log_file 与 stdout_total_bytes，可用 read_file 的 offset/limit 分页读取全文。",
             shell_platform_hint(),
             "临时/中间产物（提交信息文件、一次性脚本、审计产物等）请写入系统临时目录的会话区（如 `$env:TEMP\\tianyan-scratch\\`），**不要**写应用数据目录根或安装目录。",
         ),

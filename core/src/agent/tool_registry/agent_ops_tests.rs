@@ -306,12 +306,14 @@ fn command_params(json: &str) -> ExecuteCommandParams {
 }
 
 #[test]
-fn test_ready_spec_requires_background() {
-    // 判别力：旧行为**静默忽略** ready——同步执行长驻服务会一路阻塞到命令超时
+fn test_ready_spec_without_background_is_allowed() {
+    // 默认路径本身就是「后台启动 + 前台窗口」，就绪探测不再要求显式 background
     let params = command_params(r#"{"command":"npm run dev","ready":{"port":3000}}"#);
-    let err = build_ready_spec(&params).unwrap_err();
-    assert!(err.is_invalid_input(), "{err}");
-    assert!(err.to_string().contains("background"), "{err}");
+    let spec = build_ready_spec(&params)
+        .expect("ready 不应再要求 background")
+        .expect("应构造规格");
+    assert_eq!(spec.port, Some(3000));
+    assert_eq!(spec.initial_delay_ms, 500);
 }
 
 #[test]
@@ -364,21 +366,21 @@ fn test_ready_spec_defaults_pattern_and_timeout() {
 }
 
 #[tokio::test]
-async fn test_execute_command_rejects_ready_without_background() {
-    // 工具层端到端：校验在审批/执行之前完成——命令不得被拉起。
-    // （需注入工作目录，否则会在解析 cwd 阶段先因「无可用工作目录」被拒）
+async fn test_execute_command_ready_without_background_runs() {
+    // 工具层端到端：未显式给 background 时 ready 也生效（命令按默认路径执行，
+    // 短命令窗口内完成、探测随条目消失自动结束）。
     let registry = ToolRegistry::new(default_strict_policy())
         .with_default_working_directory(Some(std::env::temp_dir()));
-    let err = registry
+    let out = registry
         .execute_execute_command(
             r#"{"command":"echo hi","ready":{"port":3000}}"#,
             "test-session",
             false,
         )
         .await
-        .unwrap_err();
-    assert!(err.is_invalid_input(), "{err}");
-    assert!(err.to_string().contains("background"), "{err}");
+        .expect("ready 不应再要求 background");
+    let stdout = out["stdout"].as_str().unwrap_or_default();
+    assert!(stdout.contains("hi"), "应返回同步输出：{out}");
 }
 
 #[tokio::test]

@@ -51,15 +51,21 @@ pub struct ExecuteCommandParams {
     /// 工作目录。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    /// 超时秒数。
+    /// 前台等待窗口秒数（缺省 20，硬上限 3600）。
+    ///
+    /// 命令始终按**后台机制启动**：窗口内结束 → 直接返回输出；超窗 → 转为
+    /// 后台任务继续运行（不杀进程）。因此它表示「愿意在前台等多久」，
+    /// **不是「超时即失败」**。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
-    /// 后台运行（true 时立即返回 task_id/log_file，进程独立运行，不等待退出）。
+    /// 立即转后台（窗口 0）：true = 不等待，立刻返回 task_id/log_file。
+    /// 缺省 / false = 前台等待窗口（窗口长度见 `timeout_secs`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
-    /// 后台就绪探测（**长驻服务应配**）：端口监听或日志关键词匹配后自动通知
-    /// 主 agent「服务已就绪」。**必须同时给 `background:true`**——在同步命令上
-    /// 配置就绪探测没有意义（会被参数校验直接拒绝，而不是静默忽略）。
+    /// 就绪探测（**长驻服务应配**）：端口监听或日志关键词匹配后自动通知
+    /// 主 agent「服务已就绪」。默认路径与 `background:true` 均可用
+    /// （命令默认就走后台机制，前台只是等一个窗口）；`port` 与 `pattern`
+    /// **至少给一个**，否则参数校验直接拒绝。
     /// **就绪 = 该任务的「完成」**（长驻服务进程不退，"进程退出"不是它的完成
     /// 信号）：就绪后不再计入「等待全部完成」的阻塞（其余任务完成后即可唤醒
     /// 收尾），服务继续运行、异常退出仍会通知。不配探测则按普通任务语义

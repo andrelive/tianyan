@@ -22,7 +22,8 @@ use crate::common::error::TianyanError;
 use crate::common::truncate::truncate_utf8_boundary;
 use crate::common::types::{ContentLevel, ContextNamespace, Message, TianyanUri};
 use crate::executor::command::{
-    ReadySpec, DEFAULT_READY_INITIAL_DELAY_MS, DEFAULT_READY_TIMEOUT_MS,
+    CommandOutcome, ReadySpec, DEFAULT_INLINE_WAIT_SECS, DEFAULT_READY_INITIAL_DELAY_MS,
+    DEFAULT_READY_TIMEOUT_MS, MAX_INLINE_WAIT_SECS,
 };
 use crate::executor::Action;
 use crate::model::types::{FunctionDefinition, ToolCall, ToolDefinition};
@@ -131,11 +132,11 @@ struct DelegateLoopParams {
 
 /// 由工具参数构造就绪探测规格（"探测配置可用"校验的**单点**）。
 ///
-/// 把两处**静默降级**改成明确错误（失败可见）：
-/// - `ready` 配了但 `background` 不是 `true`：旧行为是**静默忽略**——同步路径
-///   根本不读 `ready`，长驻服务（dev server 等）会一路阻塞到命令超时；
-/// - `ready` 既无 `port` 也无 `pattern`（含空串/纯空白）：旧行为是探测永远
-///   不满足，静默等到总超时才通知「就绪探测超时」。
+/// `ready` 既无 `port` 也无 `pattern`（含空串/纯空白）→ 明确错误：旧行为是探测
+/// 永远不满足、静默等到总超时才通知「就绪探测超时」。
+///
+/// **不再要求 `background: true`**：命令默认就按后台机制启动（前台只是等一个
+/// 窗口），就绪探测对默认路径同样成立——窗口内完成时探测随条目消失自动结束。
 ///
 /// `port` 与 `pattern` 可同时给（任一命中即就绪，双保险）；`pattern` 先 trim
 /// 判空但按原文匹配。
@@ -143,11 +144,6 @@ fn build_ready_spec(params: &ExecuteCommandParams) -> Result<Option<ReadySpec>, 
     let Some(ready) = params.ready.as_ref() else {
         return Ok(None);
     };
-    if params.background != Some(true) {
-        return Err(TianyanError::invalid_input(
-            "tool: 参数无效：ready 仅在 background=true 时有效（长驻服务的就绪探测）",
-        ));
-    }
     let pattern = ready
         .pattern
         .as_deref()
@@ -242,62 +238,80 @@ impl ToolRegistry {
             },
         )
         .await?;
-        // 后台模式：立即返回任务快照（task_id/log_file/pid），进程独立运行。
-        // 观测：task_status 查询（输出尾部）/ 日志文件 read_file；终止：task_cancel。
-        if params.background == Some(true) {
-            // U5：任务归属工作目录快照（task_status 默认视野按它过滤）——
-            // 与 cwd 解耦（cwd 是命令运行目录，可能被模型显式指定）。
-            let task_working_directory = self
-                .resolve_base_dir(session_id)
-                .await
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned());
-            let task = self
-                .command_tasks
-                .spawn_background(
-                    session_id,
-                    &params.command,
-                    cwd.as_deref(),
-                    ready_spec,
-                    // 时序锚点：任务启动时链上消息数（= 下一条消息的 seq）。
-                    // 回退到用户输入 U 时，锚点 > U.seq 的任务属于"回退点之后"，
-                    // 应一并取消（方案 B：任务与链上时序点关联，精确取消）。
-                    match &self.session_manager {
-                        // 只要「链尾后的下一个 seq」= 消息条数：`MAX(seq) + 1` 即可，
-                        // 不必读整条链（长会话一次约 190 ms，而每次启动命令都付）。
-                        Some(sm) => sm.last_seq(session_id).await.map(|s| s + 1).unwrap_or(0),
-                        None => 0,
-                    },
-                    task_working_directory,
-                )
-                .await
-                .map_err(wrap_tool_error)?;
-            let ready_msg = if params.ready.is_some() {
-                "已配置就绪探测：端口监听/日志关键词出现后自动通知本会话。"
-            } else {
-                "可用 task_status 查询状态与输出尾部，task_cancel 终止（杀进程树）。"
-            };
-            return Ok(serde_json::json!({
-                "task_id": task.id,
-                "pid": task.pid,
-                "log_file": task.log_file,
-                "status": "running",
-                "message": format!("后台命令已启动，不等待退出。{ready_msg}"),
-            }));
-        }
-
-        // 会话级取消标志（「停止」置位它）：前台命令**执行期间**也响应中断——
+        // 默认路径：**后台启动 + 前台等待窗口**（2026-12 改造，取代「超时杀进程」）。
+        //
+        // - `background: true` → 窗口 0，立即返回 task_id（长驻服务 / 开发服务器）；
+        // - 缺省 / `background: false` → 窗口 = `timeout_secs`（缺省 20s，硬上限 3600s）：
+        //   窗口内结束直接返回 stdout/stderr（旧同步语义，零额外往返），超窗转后台
+        //   任务（**不杀进程、不丢输出**），完成时通知本会话。
+        //
+        // 动因（实测）：1,917 次前台命令撞 30s 上限被杀且输出全丢，其中 78% 是模型
+        // 自己给了 300–2400s 的 `timeout_secs` 在硬等——它知道命令会久，缺的是
+        // 「不必阻塞主流程」的默认行为。
+        let window_secs = if params.background == Some(true) {
+            0
+        } else {
+            params
+                .timeout_secs
+                .unwrap_or(DEFAULT_INLINE_WAIT_SECS)
+                .min(MAX_INLINE_WAIT_SECS)
+        };
+        // U5：任务归属工作目录快照（task_status 默认视野按它过滤）——
+        // 与 cwd 解耦（cwd 是命令运行目录，可能被模型显式指定）。
+        let task_working_directory = self
+            .resolve_base_dir(session_id)
+            .await
+            .ok()
+            .map(|p| p.to_string_lossy().into_owned());
+        // 时序锚点：任务启动时链上消息数（= 下一条消息的 seq）。
+        // 回退到用户输入 U 时，锚点 > U.seq 的任务属于"回退点之后"，
+        // 应一并取消（方案 B：任务与链上时序点关联，精确取消）。
+        let anchor_seq = match &self.session_manager {
+            // 只要「链尾后的下一个 seq」= 消息条数：`MAX(seq) + 1` 即可，
+            // 不必读整条链（长会话一次约 190 ms，而每次启动命令都付）。
+            Some(sm) => sm.last_seq(session_id).await.map(|s| s + 1).unwrap_or(0),
+            None => 0,
+        };
+        // 会话级取消标志（「停止」置位它）：窗口内同样响应中断——
         // 此前工具执行不读取消，长命令跑着时点停止毫无反应（用户实测）。
         let cancel = self.session_cancel_flag(session_id).await;
-        crate::executor::execute_command_action_cancellable(
-            &params.command,
-            cwd.as_deref(),
-            params.timeout_secs,
-            self.command_logs_dir.as_deref(),
-            cancel,
-        )
-        .await
-        .map_err(wrap_tool_error)
+        let outcome = self
+            .command_tasks
+            .spawn_with_wait(
+                session_id,
+                &params.command,
+                cwd.as_deref(),
+                std::time::Duration::from_secs(window_secs),
+                ready_spec,
+                anchor_seq,
+                task_working_directory,
+                cancel,
+            )
+            .await
+            .map_err(wrap_tool_error)?;
+        match outcome {
+            CommandOutcome::Completed(payload) => Ok(payload),
+            CommandOutcome::Background(task) => {
+                let task = *task;
+                let ready_msg = if params.ready.is_some() {
+                    "已配置就绪探测：端口监听/日志关键词出现后自动通知本会话。"
+                } else {
+                    "可用 task_status 查询状态与输出尾部，task_cancel 终止（杀进程树）。"
+                };
+                Ok(serde_json::json!({
+                    "task_id": task.id,
+                    "pid": task.pid,
+                    "log_file": task.log_file,
+                    "status": "running",
+                    "output_tail": task.output_tail,
+                    "message": format!(
+                        "命令在前台窗口（{window_secs}s）内未结束，已转入后台继续运行——\
+                         未杀进程、输出不丢。完成时会自动通知本会话，请勿轮询；\
+                         期间继续其他工作或结束本轮。{ready_msg}"
+                    ),
+                }))
+            }
+        }
     }
 
     /// 执行 call_skill 工具：读取 VFS 技能文档（L0 摘要 + L2 详情）返回。

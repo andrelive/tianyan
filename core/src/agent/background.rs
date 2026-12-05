@@ -1258,8 +1258,16 @@ impl crate::executor::CommandNotifier for SessionCommandNotifier {
     }
 }
 
-/// 构建命令通知文本（join 信号：携带剩余计数；不含输出正文——输出经
-/// task_status / 日志文件按需读取，避免大输出污染会话上下文）。
+/// 通知里命令输出尾部的字节上限（完整输出仍在日志文件）。
+///
+/// 4KB ≈ 1,000 token：够看测试失败摘要与构建错误；不给正文会让模型每笔
+/// 后台命令都得再调一次 `task_status`（实测 2026-12：14% 的前台命令撞超时，
+/// 转后台后「取结果」这一步是模型不愿付的额外成本）。
+const NOTIFY_TAIL_MAX_BYTES: usize = 4 * 1024;
+
+/// 构建命令通知文本（join 信号：携带剩余计数；**带输出尾部**——命令结果
+/// 多数场景正是模型下一步要用的东西，正文直出可省掉一次 `task_status`；
+/// 完整输出仍在日志文件）。
 pub fn build_command_notification_text(task: &CommandTask, remaining: usize) -> String {
     let status_label = match task.status {
         CommandTaskStatus::Completed => "完成",
@@ -1278,8 +1286,13 @@ pub fn build_command_notification_text(task: &CommandTask, remaining: usize) -> 
         task.id,
         exit
     );
+    if !task.output_tail.trim().is_empty() {
+        let mut tail = task.output_tail.clone();
+        crate::common::truncate::truncate_keep_tail_bytes(&mut tail, NOTIFY_TAIL_MAX_BYTES);
+        text.push_str(&format!("\n输出尾部（最近 4KB）：\n{tail}"));
+    }
     if let Some(path) = &task.log_file {
-        text.push_str(&format!("\n日志：{path}（输出尾部可用 task_status 查询）"));
+        text.push_str(&format!("\n日志：{path}（完整输出）"));
     }
     if task.status == CommandTaskStatus::Cancelled {
         // 同委托通知：取消是用户主动停止，必须明确"勿重试"（防模型把
@@ -1608,6 +1621,71 @@ mod tests {
         let text = build_command_notification_text(&cmd, 1);
         assert!(text.contains("智能体主动取消"), "{text}");
         assert!(!text.contains("用户主动停止"), "{text}");
+    }
+
+    /// 完成通知带输出尾部：多数场景模型不必再调 `task_status` 取结果。
+    #[test]
+    fn test_command_notification_includes_output_tail() {
+        let cmd = CommandTask {
+            id: "cmd_t1".to_string(),
+            command: "cargo test".to_string(),
+            cwd: None,
+            parent_session_id: "s1".to_string(),
+            status: CommandTaskStatus::Failed,
+            exit_code: Some(101),
+            pid: None,
+            log_file: Some("D:/tianyan/command_logs/cmd_1.log".to_string()),
+            output_tail: "test result: FAILED. 3 passed; 1 failed\n--- exit code: 101 ---\n"
+                .to_string(),
+            created_at: 0,
+            completed_at: Some(1),
+            seq: 0,
+            anchor_seq: 0,
+            cancel_source: None,
+            working_directory: None,
+            ready: false,
+            ready_note: None,
+            counted: true,
+        };
+        let text = build_command_notification_text(&cmd, 0);
+        assert!(text.contains("输出尾部"), "{text}");
+        assert!(
+            text.contains("test result: FAILED"),
+            "通知应直出输出尾部：{text}"
+        );
+        assert!(text.contains("cmd_1.log"), "{text}");
+    }
+
+    /// 超长尾部按 4KB 截断且保留末尾（错误通常在尾部），不撑爆会话。
+    #[test]
+    fn test_command_notification_tail_is_truncated() {
+        let cmd = CommandTask {
+            id: "cmd_t2".to_string(),
+            command: "cargo build".to_string(),
+            cwd: None,
+            parent_session_id: "s1".to_string(),
+            status: CommandTaskStatus::Failed,
+            exit_code: Some(1),
+            pid: None,
+            log_file: None,
+            output_tail: format!("{}{}", "x".repeat(20_000), "TAIL-MARKER"),
+            created_at: 0,
+            completed_at: Some(1),
+            seq: 0,
+            anchor_seq: 0,
+            cancel_source: None,
+            working_directory: None,
+            ready: false,
+            ready_note: None,
+            counted: true,
+        };
+        let text = build_command_notification_text(&cmd, 0);
+        assert!(
+            text.contains("TAIL-MARKER"),
+            "截断应保留尾部：{}",
+            text.len()
+        );
+        assert!(text.len() < 20_000, "应被截断到 4KB 级：{}", text.len());
     }
 
     #[tokio::test]
