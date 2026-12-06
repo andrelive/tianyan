@@ -259,8 +259,15 @@ impl EvolutionTask {
         let consolidate = ctx.config.memory.auto_consolidation;
         let digest = self.collect_recent_digest(ctx, &last_run_at).await;
         let skill_usage = self.collect_skill_usage().await;
-        let input =
-            self.build_review_input(&last_run_at, &inventory, consolidate, &digest, &skill_usage);
+        let structure = self.collect_structure(ctx).await;
+        let input = self.build_review_input(
+            &last_run_at,
+            &inventory,
+            consolidate,
+            &digest,
+            &skill_usage,
+            &structure,
+        );
 
         // 阶段 1：综述（智能体产出 diff 计划）
         let plan_text = self
@@ -479,6 +486,51 @@ impl EvolutionTask {
     ///
     /// `consolidate` 对应 `[memory] auto_consolidation`：启用时综述包含
     /// 记忆巩固职责（查重 / 合并归纳），关闭时保持最简写入原则。
+    /// 采集结构层概览（ADR-059）：实体统计 / 重复候选 / 事实分布。
+    ///
+    /// 失败或无数据都返回可读占位——演化不能因为结构层没建好就停摆。
+    async fn collect_structure(&self, ctx: &TaskContext) -> String {
+        let overview = match ctx.vfs.structure_overview(20).await {
+            Ok(o) => o,
+            Err(e) => {
+                tracing::warn!(error = %e, "演化：读取结构层概览失败，跳过知识状态");
+                return "（结构层不可用，本轮按清单治理）".to_string();
+            }
+        };
+        if overview.entities.is_empty()
+            && overview.duplicate_pairs.is_empty()
+            && overview.fact_subjects.is_empty()
+        {
+            return "（结构层暂无数据：摘要任务尚未抽取实体，本轮按清单治理）".to_string();
+        }
+        let mut out = String::new();
+        if !overview.entities.is_empty() {
+            out.push_str("实体（被引用最多的）：\n");
+            for entity in &overview.entities {
+                out.push_str(&format!(
+                    "- {}（{}，{} 条）\n",
+                    entity.name, entity.kind, entity.entry_count
+                ));
+            }
+        }
+        if !overview.duplicate_pairs.is_empty() {
+            out.push_str("\n重复 / 近重复候选（共享 ≥2 个实体的条目对，先核对再决定合并）：\n");
+            for pair in &overview.duplicate_pairs {
+                out.push_str(&format!(
+                    "- {} ↔ {}（共享 {} 个实体）\n",
+                    pair.a, pair.b, pair.shared
+                ));
+            }
+        }
+        if !overview.fact_subjects.is_empty() {
+            out.push_str("\n同一主体多条事实（可能矛盾，也可能互补——以证据更强者为准）：\n");
+            for fact in &overview.fact_subjects {
+                out.push_str(&format!("- {}：{} 条\n", fact.subject, fact.count));
+            }
+        }
+        out
+    }
+
     fn build_review_input(
         &self,
         last_run_at: &Option<String>,
@@ -486,6 +538,7 @@ impl EvolutionTask {
         consolidate: bool,
         digest: &str,
         skill_usage: &str,
+        structure: &str,
     ) -> String {
         let last = last_run_at.as_deref().unwrap_or("从未运行（首次演化综述）");
         let consolidation_principle = if consolidate {
@@ -513,6 +566,9 @@ impl EvolutionTask {
 【技能使用统计】（近 {window_days} 天，按调用次数降序；**未出现在本表的技能 = 该期间零调用**，请与上面的技能清单交叉比对）
 {skill_usage}
 
+【知识状态】（结构层：实体共现与事实分布；**用于判断重复/冲突，不替代上面的清单**）
+{structure}
+
 【本期材料构成】（务必区分一手与二手信号）
 - `[对话摘要]` 开头的是**压缩点摘要**（二手）：对之前整段会话的概括，用来了解"做过什么"；
   它由模型生成，**不得作为用户偏好或事实的证据**；
@@ -523,7 +579,9 @@ impl EvolutionTask {
 1. 阅读【近期会话增量】，识别用户偏好、事实与重复工作模式——这是本期新内容的主要来源；
 2. 需要特定细节时用 session_recall 按关键词深挖（更早会话已被前几轮处理，勿重复通读）；
 3. 对照上面清单，自行决定查看哪些历史记忆、经验、组织形态；
-4. 产出演化计划：新增 / 更新 / 合并 / 删除（记忆、技能、规则、组织形态）。
+4. 产出演化计划：新增 / 更新 / 合并 / 删除（记忆、技能、规则、组织形态）；
+5. 若【知识状态】给出**重复候选**（共享 ≥2 个实体的条目对），先核对再决定：确属重复就用 merge 归纳，不要另写一条；
+   同一主体的多条事实若互相矛盾，以证据更强者为准并在 summary 说明取舍。
 【输出格式】只输出以下 JSON（不要输出其他内容）。
 不要使用任何工具（如 clipboard_write）输出综述结果——最终回复文本必须直接就是 JSON：
 {{
@@ -564,6 +622,7 @@ impl EvolutionTask {
             inventory = inventory,
             digest = digest,
             skill_usage = skill_usage,
+            structure = structure,
             window_days = SKILL_USAGE_WINDOW_DAYS,
             merge_example = merge_example,
             consolidation_principle = consolidation_principle,
@@ -2272,14 +2331,26 @@ mod tests {
             }),
             10,
         );
-        let on =
-            task.build_review_input(&None, "memory/x: y", true, "（示例增量）", "（技能统计）");
+        let on = task.build_review_input(
+            &None,
+            "memory/x: y",
+            true,
+            "（示例增量）",
+            "（技能统计）",
+            "",
+        );
         assert!(on.contains("merge_from"), "启用巩固时输出格式含 merge 示例");
         assert!(on.contains("记忆治理（巩固）"));
         assert!(on.contains("过程记录"), "写前原则含过程记录约束");
         assert!(on.contains("（示例增量）"), "输入包含近期会话增量材料");
-        let off =
-            task.build_review_input(&None, "memory/x: y", false, "（示例增量）", "（技能统计）");
+        let off = task.build_review_input(
+            &None,
+            "memory/x: y",
+            false,
+            "（示例增量）",
+            "（技能统计）",
+            "",
+        );
         assert!(!off.contains("merge_from"), "关闭巩固时不含 merge 指导");
         assert!(!off.contains("记忆治理（巩固）"));
         assert!(off.contains("（示例增量）"), "增量材料与巩固开关无关");
@@ -2354,8 +2425,14 @@ mod tests {
             }),
             10,
         );
-        let input =
-            task.build_review_input(&None, "memory/x: y", true, "（近况材料）", "（技能统计）");
+        let input = task.build_review_input(
+            &None,
+            "memory/x: y",
+            true,
+            "（近况材料）",
+            "（技能统计）",
+            "",
+        );
         assert!(
             !input.contains("consolidation_principle ="),
             "不得含内联垃圾行"
@@ -2600,7 +2677,7 @@ mod tests {
             }),
             10,
         );
-        let input = task.build_review_input(&None, "skill/x: y", true, "（增量）", &rendered);
+        let input = task.build_review_input(&None, "skill/x: y", true, "（增量）", &rendered, "");
         assert!(
             input.contains("【技能使用统计】（近 30 天，按调用次数降序"),
             "节标题含窗口天数（常量 {SKILL_USAGE_WINDOW_DAYS}）: {input}"
@@ -2642,7 +2719,7 @@ mod tests {
             }),
             10,
         );
-        let input = task.build_review_input(&None, "skill/x: y", true, "（增量）", &rendered);
+        let input = task.build_review_input(&None, "skill/x: y", true, "（增量）", &rendered, "");
         assert!(
             input.contains("【技能使用统计】") && input.contains("无技能调用记录"),
             "占位说明随节进入材料: {input}"
@@ -2659,7 +2736,7 @@ mod tests {
             }),
             10,
         );
-        let input = task.build_review_input(&None, "skill/x: y", true, "（增量）", "（统计）");
+        let input = task.build_review_input(&None, "skill/x: y", true, "（增量）", "（统计）", "");
         assert!(
             input.contains("**技能改进 / 删除必须参照上面的【技能使用统计】**"),
             "写前原则必须要求技能改动引用统计证据: {input}"
@@ -3071,7 +3148,7 @@ mod tests {
     #[test]
     fn test_review_prompt_requires_scenario_action_abstract() {
         let task = new_task();
-        let input = task.build_review_input(&None, "inventory", true, "digest", "usage");
+        let input = task.build_review_input(&None, "inventory", true, "digest", "usage", "");
         assert!(
             input.contains("触发场景 → 动作"),
             "提示词必须给出该形态要求"
@@ -3079,6 +3156,24 @@ mod tests {
         assert!(
             input.contains("83%"),
             "提示词要给出「零命中」的事实依据，而不是空泛要求"
+        );
+    }
+
+    /// 结构层（ADR-059）：综述输入必须包含知识状态与「先核对再合并」的指引。
+    #[test]
+    fn test_review_input_includes_structure_section() {
+        let task = new_task();
+        let structure =
+            "实体（被引用最多的）：\n- 上下文压缩（concept，2 条）\n\n重复 / 近重复候选：\n- a ↔ b（共享 2 个实体）";
+        let input = task.build_review_input(&None, "inventory", true, "digest", "usage", structure);
+        assert!(input.contains("【知识状态】"), "缺少知识状态段：{input}");
+        assert!(
+            input.contains("共享 2 个实体"),
+            "重复候选应注入 prompt：{input}"
+        );
+        assert!(
+            input.contains("先核对再决定"),
+            "必须要求先核对候选再合并：{input}"
         );
     }
 }

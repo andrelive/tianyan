@@ -11,6 +11,7 @@ use tianyan::common::error::{Result, TianyanError};
 use tianyan::common::types::{ContentLevel, EntryMetadata, TianyanUri};
 use tianyan::db::Database;
 use tianyan::vfs::{ContextEntry, StorageBackend, CURRENT_SCHEMA_VERSION};
+use tianyan::vfs::{DuplicatePair, EntityStat, FactSubject, StructureOverview};
 use tianyan::vfs::{ExtractedEntity, ExtractedFact};
 use tianyan::vfs::{RelationKind, RelationNode, RelationSlice, VfsRelation};
 
@@ -712,6 +713,98 @@ impl StorageBackend for SqliteBackend {
         Ok(written)
     }
 
+    /// 结构层概览（ADR-059）：实体使用统计 + 重复候选 + 事实分布，供演化任务判断。
+    async fn structure_overview(&self, max_items: usize) -> Result<StructureOverview> {
+        let limit = max_items.clamp(1, 100) as i64;
+        let conn = self.db.lock().await;
+        let mut overview = StructureOverview::default();
+
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT e.id, e.name, e.kind, COUNT(*) AS c
+                     FROM vfs_entities e
+                     JOIN vfs_entry_entities x ON x.entity_id = e.id
+                     GROUP BY e.id, e.name, e.kind
+                     ORDER BY c DESC, e.id ASC
+                     LIMIT ?1",
+                )
+                .map_err(|e| {
+                    TianyanError::Custom(format!("存储后端错误：准备实体统计失败: {e}"))
+                })?;
+            let mut rows = stmt.query(rusqlite::params![limit]).map_err(|e| {
+                TianyanError::Custom(format!("存储后端错误：执行实体统计失败: {e}"))
+            })?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| TianyanError::Custom(format!("存储后端错误：读取实体统计失败: {e}")))?
+            {
+                overview.entities.push(EntityStat {
+                    id: row.get(0).unwrap_or_default(),
+                    name: row.get(1).unwrap_or_default(),
+                    kind: row.get(2).unwrap_or_default(),
+                    entry_count: row.get::<_, i64>(3).unwrap_or(0).max(0) as usize,
+                });
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT a.uri, b.uri, COUNT(*) AS c
+                     FROM vfs_entry_entities a
+                     JOIN vfs_entry_entities b
+                       ON a.entity_id = b.entity_id AND a.uri < b.uri
+                     GROUP BY a.uri, b.uri
+                     HAVING c >= 2
+                     ORDER BY c DESC, a.uri ASC, b.uri ASC
+                     LIMIT ?1",
+                )
+                .map_err(|e| {
+                    TianyanError::Custom(format!("存储后端错误：准备重复候选失败: {e}"))
+                })?;
+            let mut rows = stmt.query(rusqlite::params![limit]).map_err(|e| {
+                TianyanError::Custom(format!("存储后端错误：执行重复候选失败: {e}"))
+            })?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| TianyanError::Custom(format!("存储后端错误：读取重复候选失败: {e}")))?
+            {
+                overview.duplicate_pairs.push(DuplicatePair {
+                    a: row.get(0).unwrap_or_default(),
+                    b: row.get(1).unwrap_or_default(),
+                    shared: row.get::<_, i64>(2).unwrap_or(0).max(0) as usize,
+                });
+            }
+        }
+
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT subject, COUNT(*) AS c FROM vfs_facts
+                     GROUP BY subject HAVING c > 1
+                     ORDER BY c DESC, subject ASC LIMIT ?1",
+                )
+                .map_err(|e| {
+                    TianyanError::Custom(format!("存储后端错误：准备事实分布失败: {e}"))
+                })?;
+            let mut rows = stmt.query(rusqlite::params![limit]).map_err(|e| {
+                TianyanError::Custom(format!("存储后端错误：执行事实分布失败: {e}"))
+            })?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| TianyanError::Custom(format!("存储后端错误：读取事实分布失败: {e}")))?
+            {
+                overview.fact_subjects.push(FactSubject {
+                    subject: row.get(0).unwrap_or_default(),
+                    count: row.get::<_, i64>(1).unwrap_or(0).max(0) as usize,
+                });
+            }
+        }
+
+        Ok(overview)
+    }
+
     /// 多跳关系切片：递归 CTE 求节点与距离，再取两端都在集合内的边。
     ///
     /// `kinds` 用「逗号拼接 + instr」过滤（避免动态 IN 列表）；`None` 表示不过滤。
@@ -1322,6 +1415,45 @@ mod tests {
             "kinds 过滤不含 relates 时不应出现弱边：{:?}",
             only_cites.edges
         );
+    }
+
+    #[tokio::test]
+    async fn test_structure_overview_reports_duplicates_and_fact_subjects() {
+        let be = setup().await;
+        let a = "tianyan://memory/cases/a";
+        let b = "tianyan://memory/cases/b";
+        be.replace_structure(
+            a,
+            &[
+                entity("上下文压缩", "concept"),
+                entity("tools-code", "module"),
+            ],
+            &[fact("上下文压缩", "触发条件", "占用超过 80%")],
+        )
+        .await
+        .unwrap();
+        be.replace_structure(
+            b,
+            &[
+                entity("上下文压缩", "concept"),
+                entity("tools-code", "module"),
+            ],
+            &[fact("上下文压缩", "做法", "分层摘要")],
+        )
+        .await
+        .unwrap();
+
+        let overview = be.structure_overview(20).await.unwrap();
+        assert_eq!(overview.entities.len(), 2, "两个实体都该出现");
+        assert!(
+            overview.entities.iter().all(|e| e.entry_count == 2),
+            "两条目共享两个实体，统计应为 2：{:?}",
+            overview.entities
+        );
+        assert_eq!(overview.duplicate_pairs.len(), 1, "应给出一对重复候选");
+        assert_eq!(overview.duplicate_pairs[0].shared, 2);
+        assert_eq!(overview.fact_subjects.len(), 1, "同一主体两条事实");
+        assert_eq!(overview.fact_subjects[0].count, 2);
     }
 
     #[tokio::test]

@@ -97,6 +97,52 @@ pub struct RelationSlice {
     pub truncated: bool,
 }
 
+/// 结构层概览（ADR-059）：供演化任务判断「重复 / 冲突」的候选。
+///
+/// 它不是给模型读的最终文本——演化任务会把它渲染成一段紧凑文本再注入 prompt。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StructureOverview {
+    /// 出现最多的实体（按被引用条目数降序）。
+    pub entities: Vec<EntityStat>,
+    /// 共享 ≥2 个实体的条目对——重复/近重复的强候选。
+    pub duplicate_pairs: Vec<DuplicatePair>,
+    /// 同一 subject 出现多条事实（可能互相矛盾，也可能互补）。
+    pub fact_subjects: Vec<FactSubject>,
+}
+
+/// 一个实体的使用统计。
+#[derive(Debug, Clone, PartialEq)]
+pub struct EntityStat {
+    /// 归一化 id。
+    pub id: String,
+    /// 展示名。
+    pub name: String,
+    /// 类型（concept / module / skill / rule / …）。
+    pub kind: String,
+    /// 引用它的条目数。
+    pub entry_count: usize,
+}
+
+/// 共享多个实体的条目对。
+#[derive(Debug, Clone, PartialEq)]
+pub struct DuplicatePair {
+    /// 条目 A 的 URI。
+    pub a: String,
+    /// 条目 B 的 URI。
+    pub b: String,
+    /// 共享实体数。
+    pub shared: usize,
+}
+
+/// 同一 subject 的事实条数。
+#[derive(Debug, Clone, PartialEq)]
+pub struct FactSubject {
+    /// 主体。
+    pub subject: String,
+    /// 事实条数。
+    pub count: usize,
+}
+
 /// 由 URI 推断节点种类（只依赖前缀，不读内容）。
 pub fn node_kind(uri: &str) -> &'static str {
     if uri.starts_with("code://") {

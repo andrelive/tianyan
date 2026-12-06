@@ -135,6 +135,13 @@ pub trait StorageBackend: Send + Sync {
     ) -> Result<usize> {
         Ok(0)
     }
+
+    /// 结构层概览：实体使用统计 + 重复候选 + 事实分布（演化任务用）。
+    ///
+    /// 默认空（文件后端没有结构表）——演化任务据此输出「暂无结构数据」并照常工作。
+    async fn structure_overview(&self, _max_items: usize) -> Result<crate::vfs::StructureOverview> {
+        Ok(crate::vfs::StructureOverview::default())
+    }
 }
 
 /// 共享 SQLite 连接（VFS 与 UsageStats 共用，ADR-005 单连接）。

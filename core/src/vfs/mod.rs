@@ -55,8 +55,9 @@ pub(crate) mod test_utils;
 // 重新导出公共 API
 pub use backend::StorageBackend;
 pub use relations::{
-    extract_relations, first_line_summary, node_kind, render_relations_text, RelationKind,
-    RelationNode, RelationSlice, VfsRelation,
+    extract_relations, first_line_summary, node_kind, render_relations_text, DuplicatePair,
+    EntityStat, FactSubject, RelationKind, RelationNode, RelationSlice, StructureOverview,
+    VfsRelation,
 };
 #[cfg(test)]
 pub use summary::MockSummaryEngine;

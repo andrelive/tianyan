@@ -645,6 +645,11 @@ impl VirtualFileSystem for VirtualFileSystemImpl {
         self.storage.replace_structure(uri, entities, facts).await
     }
 
+    /// 结构层概览：委托后端（文件后端为空）。
+    async fn structure_overview(&self, max_items: usize) -> Result<crate::vfs::StructureOverview> {
+        self.storage.structure_overview(max_items).await
+    }
+
     /// 记录一次使用：读回条目元数据、累加计数后写回。
     ///
     /// 走 `read_entry` + `write_entry` 而不是新增 storage trait 方法——低频（每次注入
