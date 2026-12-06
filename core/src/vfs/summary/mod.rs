@@ -5,6 +5,7 @@ mod engine;
 #[cfg(test)]
 pub use engine::MockSummaryEngine;
 pub use engine::{
-    parse_doc_index, render_doc_index, DocIndex, IndexSection, SummaryEngine, SummaryLevel,
-    SummaryService, ABSTRACT_TOKEN_LIMIT, OVERVIEW_TOKEN_LIMIT,
+    parse_doc_index, parse_structured_summary, render_doc_index, DocIndex, ExtractedEntity,
+    ExtractedFact, IndexSection, StructuredSummary, SummaryEngine, SummaryLevel, SummaryService,
+    ABSTRACT_TOKEN_LIMIT, OVERVIEW_TOKEN_LIMIT,
 };

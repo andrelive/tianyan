@@ -41,6 +41,60 @@ impl SummaryLevel {
     }
 }
 
+/// 一次摘要调用附带抽出的结构（ADR-059 草案：结构层的生产端）。
+///
+/// **为什么合并进摘要调用**：摘要任务本来就要读一遍正文；结构（实体 / 事实）
+/// 是同一次阅读的副产品。单独再跑一条「解析管线」会让同一份文本被 LLM 读两遍
+/// （成本翻倍、口径漂移），也违反「不做第二条 RAG 管道」的约束。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StructuredSummary {
+    /// L0 摘要（≤100 token，与 [`SummaryService::generate_abstract`] 同语义）。
+    #[serde(rename = "abstract", default)]
+    pub abstract_content: String,
+    /// 实体（3–10 个；只列正文里真实出现的关键概念/模块/项目）。
+    #[serde(default)]
+    pub entities: Vec<ExtractedEntity>,
+    /// 事实（0–5 条；只抽明确陈述的「条件→做法 / 结论 / 约束」，不推测）。
+    #[serde(default)]
+    pub facts: Vec<ExtractedFact>,
+}
+
+/// 从正文抽出的一个实体。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractedEntity {
+    /// 展示名（原样）。
+    pub name: String,
+    /// 类型：concept / module / skill / rule / project / person / other。
+    #[serde(default)]
+    pub kind: String,
+    /// 别名（用于实体消解：同一实体的不同写法）。
+    #[serde(default)]
+    pub aliases: Vec<String>,
+}
+
+/// 从正文抽出的一个事实（subject–predicate–object）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExtractedFact {
+    /// 主体（通常是实体名）。
+    pub subject: String,
+    /// 属性或关系（如「触发条件」「做法」「反例」）。
+    pub predicate: String,
+    /// 取值。
+    pub object: String,
+}
+
+/// 从 LLM 原始输出里解析结构化摘要（容错：允许前后有说明文字）。
+///
+/// 失败返回 `None`——由调用方降级为「只取摘要」，不阻断写路径。
+pub fn parse_structured_summary(raw: &str) -> Option<StructuredSummary> {
+    let start = raw.find('{')?;
+    let end = raw.rfind('}')?;
+    if end <= start {
+        return None;
+    }
+    serde_json::from_str::<StructuredSummary>(&raw[start..=end]).ok()
+}
+
 /// 摘要生成服务 seam。
 ///
 /// 生产实现 [`SummaryEngine`]（LLM 生成）；测试实现 `MockSummaryEngine`
@@ -54,6 +108,19 @@ pub trait SummaryService: Send + Sync {
 
     /// 生成概览（L1）。
     async fn generate_overview(&self, content: &str) -> Result<String>;
+
+    /// 生成「摘要 + 结构」（一次调用，ADR-059）。
+    ///
+    /// 默认实现只取摘要、结构为空——测试替身（`MockSummaryEngine`）无需改动，
+    /// 结构能力由生产实现（[`SummaryEngine`]）覆盖。消费方必须容忍空结构
+    /// （结构是增强，不是摘要的前置条件）。
+    async fn generate_structured(&self, content: &str) -> Result<StructuredSummary> {
+        let abstract_content = self.generate_abstract(content).await?;
+        Ok(StructuredSummary {
+            abstract_content,
+            ..Default::default()
+        })
+    }
 
     /// 同时生成摘要和概览。
     async fn generate_summaries(&self, content: &str) -> Result<(String, String)> {
@@ -303,6 +370,59 @@ impl SummaryService for SummaryEngine {
 
     /// 生成概览（L1）。
     ///
+    /// 生成「摘要 + 结构」（ADR-059）：一次调用同时产出 L0 与实体/事实。
+    ///
+    /// 解析失败降级：取输出中第一个 `{` 到最后一个 `}` 解析；仍失败则把整段
+    /// 输出当前 500 字摘要、结构为空并告警——结构是增强，不能阻断摘要落库
+    /// （摘要落库是「已处理」的提交点，见摘要任务的顺序约定）。
+    async fn generate_structured(&self, content: &str) -> Result<StructuredSummary> {
+        let prompt = format!(
+            r#"请阅读下面内容，只输出一个 JSON 对象（不要输出其它文字，不要代码块围栏）：
+{{
+  "abstract": "不超过 100 token 的摘要，突出结论与前提",
+  "entities": [{{"name": "实体名", "kind": "concept|module|skill|rule|project|person|other", "aliases": ["别名"]}}],
+  "facts": [{{"subject": "主体", "predicate": "属性或关系", "object": "取值"}}]
+}}
+要求：
+- entities 3–10 个：只列正文里**真实出现**的关键概念/模块/项目，不要列泛化词（如「系统」「问题」「方法」）；
+- facts 0–5 条：只抽**明确陈述**的事实（条件→做法、结论、约束），不要推测；不确定就留空数组；
+- 不要编造正文里没有的内容。
+
+内容：
+{}"#,
+            content
+        );
+        let response = self
+            .model_service
+            .chat(
+                &self.model_name,
+                vec![crate::common::types::Message::user(&prompt)],
+            )
+            .await?;
+        if let Some(parsed) = parse_structured_summary(&response) {
+            let StructuredSummary {
+                abstract_content,
+                entities,
+                facts,
+            } = parsed;
+            let abstract_content = if abstract_content.trim().is_empty() {
+                response.chars().take(500).collect()
+            } else {
+                abstract_content
+            };
+            return Ok(StructuredSummary {
+                abstract_content,
+                entities,
+                facts,
+            });
+        }
+        tracing::warn!("结构化摘要解析失败，降级为纯文本摘要");
+        Ok(StructuredSummary {
+            abstract_content: response.chars().take(500).collect(),
+            ..Default::default()
+        })
+    }
+
     /// 概览（L1）= **目录**：便于读者定位章节（ADR-001 修订 2026-09-22）。
     ///
     /// **压缩契约**（沿用 + 扩充）：
@@ -433,6 +553,31 @@ mod tests {
             async fn embed(&self, request: EmbeddingRequest) -> Result<EmbeddingResponse>;
             fn embedding_dimension(&self, model: &str) -> usize;
         }
+    }
+
+    #[test]
+    fn test_parse_structured_summary_with_surrounding_text() {
+        // LLM 常带说明文字（甚至代码块围栏）：解析必须取首尾花括号之间
+        let raw = "好的：\n{\"abstract\":\"摘要\",\"entities\":[{\"name\":\"上下文压缩\",\"kind\":\"concept\",\"aliases\":[\"压缩\"]}],\"facts\":[{\"subject\":\"压缩\",\"predicate\":\"触发\",\"object\":\"80%\"}]}\n以上。";
+        let parsed = parse_structured_summary(raw).expect("应解析成功");
+        assert_eq!(parsed.abstract_content, "摘要");
+        assert_eq!(parsed.entities.len(), 1);
+        assert_eq!(parsed.entities[0].name, "上下文压缩");
+        assert_eq!(parsed.facts.len(), 1);
+        assert_eq!(parsed.facts[0].object, "80%");
+    }
+
+    #[test]
+    fn test_parse_structured_summary_rejects_broken_json() {
+        assert!(parse_structured_summary("没有 JSON").is_none());
+        assert!(parse_structured_summary("{\"abstract\": }").is_none());
+    }
+
+    #[test]
+    fn test_parse_structured_summary_missing_fields_default_empty() {
+        let parsed = parse_structured_summary("{\"abstract\":\"只有摘要\"}").expect("应解析");
+        assert!(parsed.entities.is_empty());
+        assert!(parsed.facts.is_empty());
     }
 
     #[test]

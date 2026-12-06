@@ -414,6 +414,36 @@ const SCHEMA_SQL: &str = "
     );
     CREATE INDEX IF NOT EXISTS idx_vfs_aliases_new ON vfs_aliases(new_uri);
 
+    -- 结构层（ADR-059）：实体 / 条目-实体关联 / 事实。
+    -- 与 vfs_relations 同类：**可重建的派生索引**（摘要任务从正文抽取），
+    -- 不是内容权威；删表重抽不丢任何用户数据。
+    CREATE TABLE IF NOT EXISTS vfs_entities (
+        id         TEXT PRIMARY KEY,          -- 归一化名（小写、压空白）
+        kind       TEXT NOT NULL DEFAULT 'other',
+        name       TEXT NOT NULL,             -- 展示名（原样）
+        aliases    TEXT NOT NULL DEFAULT '[]',
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE TABLE IF NOT EXISTS vfs_entry_entities (
+        uri        TEXT NOT NULL,
+        entity_id  TEXT NOT NULL,
+        salience   REAL NOT NULL DEFAULT 1.0,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (uri, entity_id)
+    );
+    CREATE INDEX IF NOT EXISTS idx_vfs_entry_entities_entity ON vfs_entry_entities(entity_id);
+    CREATE TABLE IF NOT EXISTS vfs_facts (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        subject    TEXT NOT NULL,
+        predicate  TEXT NOT NULL,
+        object     TEXT NOT NULL,
+        source_uri TEXT NOT NULL,
+        confidence REAL NOT NULL DEFAULT 0.6,
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_vfs_facts_source ON vfs_facts(source_uri);
+    CREATE INDEX IF NOT EXISTS idx_vfs_facts_subject ON vfs_facts(subject, predicate);
+
     -- 后台任务状态（ADR-013：任务实体化——状态脱离调用栈持久化，
     -- 重启可查询可恢复；Running/Pending 任务重启后标记为 Failed）
     CREATE TABLE IF NOT EXISTS background_tasks (

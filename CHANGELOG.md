@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **结构层：实体 / 事实 / 共享实体弱边**（ADR-059）：摘要任务对长内容改为**一次调用**
+  同时产出 L0 摘要与 `entities` / `facts`（新增 `generate_structured`，失败降级为纯摘要）；
+  新增 `vfs_entities` / `vfs_entry_entities` / `vfs_facts` 三张派生表（可重建，随条目
+  删除级联清理）。`related` 在 1 跳时对共享实体的条目合成 `relates` 弱边（权重 0.3、
+  无出处、不做多跳扩展）——这让「没有写显式引用的条目」也能连出邻域。
+  短内容（<100 token）仍全文直用并跳过结构抽取（保住零 LLM 调用的既有契约）。
 - **`related` 工具：知识关系图**（ADR-058）：从起点按**结构关系**扩散邻域——显式引用
   （正文里的 `tianyan://` URI）与代码路径提及（`core/src/...` 等），返回压缩文本
   （每行带出处 `uri:L行号`）+ 结构化 `nodes`/`edges`。与 `search_vfs` 分工：后者按语义

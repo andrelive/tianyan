@@ -19,6 +19,11 @@ pub enum RelationKind {
     Cites,
     /// 正文提到代码文件（`core/src/...rs` 等）。
     Mentions,
+    /// 与另一个条目**共享实体**（弱边：由结构层合成，非正文显式引用）。
+    ///
+    /// 权重远低于 `cites`：共享一个概念不等于互相引用，模型必须能分辨
+    /// 「这条为什么出现」（否则会把弱关系当强依据）。
+    Relates,
 }
 
 impl RelationKind {
@@ -27,6 +32,7 @@ impl RelationKind {
         match self {
             Self::Cites => "cites",
             Self::Mentions => "mentions",
+            Self::Relates => "relates",
         }
     }
 
@@ -35,6 +41,7 @@ impl RelationKind {
         match raw {
             "cites" => Some(Self::Cites),
             "mentions" => Some(Self::Mentions),
+            "relates" => Some(Self::Relates),
             _ => None,
         }
     }
@@ -44,6 +51,7 @@ impl RelationKind {
         match self {
             Self::Cites => 1.0,
             Self::Mentions => 0.6,
+            Self::Relates => 0.3,
         }
     }
 }

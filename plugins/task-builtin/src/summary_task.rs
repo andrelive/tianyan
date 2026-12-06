@@ -196,15 +196,37 @@ impl SummaryTask {
                 ))
             })?;
 
-        // L0：极短内容全文直用；否则走 LLM 摘要
-        let abstract_content = if estimate_tokens(&detail_content) < ABSTRACT_TOKEN_LIMIT {
-            tracing::debug!("短内容直接用作摘要：{}", uri);
+        // 短内容：全文直用（零 LLM 调用，既有契约）——同时跳过结构抽取：
+        // 不足 100 token 的内容信息量太小，抽出的实体/事实多半是碎片。
+        // 长内容：一次调用同时产出摘要与实体/事实（ADR-059）。
+        let is_short = estimate_tokens(&detail_content) < ABSTRACT_TOKEN_LIMIT;
+        let structured = if is_short {
+            tracing::debug!("短内容直接用作摘要（跳过结构抽取）：{}", uri);
+            None
+        } else {
+            match ctx
+                .summary_engine
+                .generate_structured(&detail_content)
+                .await
+            {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::warn!(uri = %uri, error = %e, "结构化摘要失败，回退纯摘要");
+                    None
+                }
+            }
+        };
+        let abstract_content = if is_short {
             detail_content.clone()
         } else {
-            tracing::debug!("长内容生成摘要：{}", uri);
-            ctx.summary_engine
-                .generate_abstract(&detail_content)
-                .await?
+            match &structured {
+                Some(s) if !s.abstract_content.trim().is_empty() => s.abstract_content.clone(),
+                _ => {
+                    ctx.summary_engine
+                        .generate_abstract(&detail_content)
+                        .await?
+                }
+            }
         };
         // L1：概览压缩契约由引擎单点（短内容直用 / 超容量生成 + 长度守卫）
         let overview_content = ctx
@@ -224,6 +246,18 @@ impl SummaryTask {
         // 写入摘要（提交点）
         ctx.vfs.write_abstract(uri, &abstract_content).await?;
         ctx.vfs.write_overview(uri, &overview_content).await?;
+
+        // 结构写入（提交点之后）：实体/事实是派生索引，失败只告警——摘要与向量
+        // 已经落地，下一轮扫描不会因此重跑整个条目。
+        if let Some(s) = structured {
+            if let Err(e) = ctx
+                .vfs
+                .replace_structure(uri.as_str(), &s.entities, &s.facts)
+                .await
+            {
+                tracing::warn!(uri = %uri, error = %e, "结构写入失败（不影响摘要）");
+            }
+        }
 
         // 标记为已处理（带容量限制，FIFO 淘汰最旧记录）
         self.record_processed(uri.as_str()).await;
@@ -426,6 +460,34 @@ mod tests {
         assert_eq!(
             overview_content, content,
             "短中文应全文直接作为 L1 Overview"
+        );
+    }
+
+    /// 长内容 + 结构化输出：一次调用同时拿到摘要与实体（ADR-059）。
+    #[tokio::test]
+    async fn test_long_content_structured_summary_uses_abstract_field() {
+        let content = long_chinese();
+        let mut chat = MockChatService::new();
+        chat.expect_chat_completion().times(1).returning(|_| {
+            Ok(mock_chat_response(
+                r#"{"abstract":"结构化摘要","entities":[{"name":"实体A","kind":"concept","aliases":[]}],"facts":[{"subject":"实体A","predicate":"触发","object":"条件B"}]}"#,
+            ))
+        });
+        let vfs = Arc::new(MockVfs::new());
+        let uri = TianyanUri::new(ContextNamespace::Knowledge, vec!["structured".into()]);
+        vfs.set_content(&uri, ContentLevel::Detail, &content);
+        let ctx = make_context(vfs, chat);
+
+        SummaryTask::new().process_uri(&ctx, &uri).await.unwrap();
+
+        let abstract_content = ctx
+            .vfs
+            .read_content(&uri, ContentLevel::Abstract)
+            .await
+            .unwrap();
+        assert_eq!(
+            abstract_content, "结构化摘要",
+            "结构化输出里的 abstract 字段应成为 L0"
         );
     }
 

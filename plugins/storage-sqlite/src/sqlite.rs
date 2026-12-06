@@ -11,6 +11,7 @@ use tianyan::common::error::{Result, TianyanError};
 use tianyan::common::types::{ContentLevel, EntryMetadata, TianyanUri};
 use tianyan::db::Database;
 use tianyan::vfs::{ContextEntry, StorageBackend, CURRENT_SCHEMA_VERSION};
+use tianyan::vfs::{ExtractedEntity, ExtractedFact};
 use tianyan::vfs::{RelationKind, RelationNode, RelationSlice, VfsRelation};
 
 /// 基于 SQLite 的 VFS 存储后端。
@@ -31,6 +32,14 @@ fn parse_stored_timestamp(ts: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S")
         .ok()
         .map(|naive| naive.and_utc())
+}
+
+/// 实体 id 归一化：压空白 + 小写（同一实体的不同写法落到同一个 id）。
+fn normalize_entity_id(name: &str) -> String {
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 impl SqliteBackend {
@@ -78,7 +87,33 @@ impl SqliteBackend {
                 new_uri  TEXT NOT NULL,
                 moved_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
-            CREATE INDEX IF NOT EXISTS idx_vfs_aliases_new ON vfs_aliases(new_uri);",
+            CREATE INDEX IF NOT EXISTS idx_vfs_aliases_new ON vfs_aliases(new_uri);
+            CREATE TABLE IF NOT EXISTS vfs_entities (
+                id         TEXT PRIMARY KEY,
+                kind       TEXT NOT NULL DEFAULT 'other',
+                name       TEXT NOT NULL,
+                aliases    TEXT NOT NULL DEFAULT '[]',
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE TABLE IF NOT EXISTS vfs_entry_entities (
+                uri        TEXT NOT NULL,
+                entity_id  TEXT NOT NULL,
+                salience   REAL NOT NULL DEFAULT 1.0,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (uri, entity_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_vfs_entry_entities_entity ON vfs_entry_entities(entity_id);
+            CREATE TABLE IF NOT EXISTS vfs_facts (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                subject    TEXT NOT NULL,
+                predicate  TEXT NOT NULL,
+                object     TEXT NOT NULL,
+                source_uri TEXT NOT NULL,
+                confidence REAL NOT NULL DEFAULT 0.6,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_vfs_facts_source ON vfs_facts(source_uri);
+            CREATE INDEX IF NOT EXISTS idx_vfs_facts_subject ON vfs_facts(subject, predicate);",
         )
         .map_err(|e| TianyanError::Custom(format!("存储后端错误：创建 vfs_entries 表失败: {e}")))?;
         Ok(())
@@ -236,6 +271,26 @@ impl StorageBackend for SqliteBackend {
             rusqlite::params![&uri_str],
         )
         .map_err(|e| TianyanError::Custom(format!("存储后端错误：清理别名失败: {e}")))?;
+        // 结构层级联（ADR-059）：条目-实体关联与事实按同一前缀清理；无主实体
+        // （已不被任何条目引用）一并删除，避免实体表只增不减。
+        conn.execute(
+            "DELETE FROM vfs_entry_entities
+             WHERE uri = ?1 OR substr(uri, 1, length(?2)) = ?2",
+            rusqlite::params![&uri_str, &dir_prefix],
+        )
+        .map_err(|e| TianyanError::Custom(format!("存储后端错误：清理实体关联失败: {e}")))?;
+        conn.execute(
+            "DELETE FROM vfs_facts
+             WHERE source_uri = ?1 OR substr(source_uri, 1, length(?2)) = ?2",
+            rusqlite::params![&uri_str, &dir_prefix],
+        )
+        .map_err(|e| TianyanError::Custom(format!("存储后端错误：清理事实失败: {e}")))?;
+        conn.execute(
+            "DELETE FROM vfs_entities
+             WHERE id NOT IN (SELECT DISTINCT entity_id FROM vfs_entry_entities)",
+            [],
+        )
+        .map_err(|e| TianyanError::Custom(format!("存储后端错误：清理无主实体失败: {e}")))?;
         Ok(())
     }
 
@@ -559,6 +614,104 @@ impl StorageBackend for SqliteBackend {
         .map_err(|e| TianyanError::Custom(format!("存储后端错误：解析别名失败: {e}")))
     }
 
+    /// 覆盖式写入条目的结构（实体 + 事实），同事务先删后插。
+    async fn replace_structure(
+        &self,
+        uri: &str,
+        entities: &[ExtractedEntity],
+        facts: &[ExtractedFact],
+    ) -> Result<usize> {
+        let mut conn = self.db.lock().await;
+        let tx = conn
+            .transaction()
+            .map_err(|e| TianyanError::Custom(format!("存储后端错误：结构写入事务失败: {e}")))?;
+        tx.execute(
+            "DELETE FROM vfs_entry_entities WHERE uri = ?1",
+            rusqlite::params![uri],
+        )
+        .map_err(|e| TianyanError::Custom(format!("存储后端错误：清理旧实体关联失败: {e}")))?;
+        tx.execute(
+            "DELETE FROM vfs_facts WHERE source_uri = ?1",
+            rusqlite::params![uri],
+        )
+        .map_err(|e| TianyanError::Custom(format!("存储后端错误：清理旧事实失败: {e}")))?;
+        let mut written = 0usize;
+        {
+            let mut upsert = tx
+                .prepare(
+                    "INSERT INTO vfs_entities(id, kind, name, aliases, updated_at)
+                     VALUES(?1, ?2, ?3, ?4, datetime('now'))
+                     ON CONFLICT(id) DO UPDATE SET
+                        kind      = excluded.kind,
+                        name      = excluded.name,
+                        aliases   = excluded.aliases,
+                        updated_at = excluded.updated_at",
+                )
+                .map_err(|e| {
+                    TianyanError::Custom(format!("存储后端错误：准备实体写入失败: {e}"))
+                })?;
+            let mut link = tx
+                .prepare(
+                    "INSERT OR REPLACE INTO vfs_entry_entities
+                        (uri, entity_id, salience, updated_at)
+                     VALUES(?1, ?2, ?3, datetime('now'))",
+                )
+                .map_err(|e| {
+                    TianyanError::Custom(format!("存储后端错误：准备实体关联失败: {e}"))
+                })?;
+            for entity in entities {
+                let id = normalize_entity_id(&entity.name);
+                if id.is_empty() {
+                    continue;
+                }
+                let kind = if entity.kind.trim().is_empty() {
+                    "other"
+                } else {
+                    entity.kind.trim()
+                };
+                let aliases =
+                    serde_json::to_string(&entity.aliases).unwrap_or_else(|_| "[]".to_string());
+                upsert
+                    .execute(rusqlite::params![&id, kind, entity.name.trim(), aliases])
+                    .map_err(|e| {
+                        TianyanError::Custom(format!("存储后端错误：写入实体失败: {e}"))
+                    })?;
+                link.execute(rusqlite::params![uri, &id, 1.0f64])
+                    .map_err(|e| {
+                        TianyanError::Custom(format!("存储后端错误：写入实体关联失败: {e}"))
+                    })?;
+                written += 1;
+            }
+        }
+        if !facts.is_empty() {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO vfs_facts
+                        (subject, predicate, object, source_uri, confidence, updated_at)
+                     VALUES(?1, ?2, ?3, ?4, ?5, datetime('now'))",
+                )
+                .map_err(|e| {
+                    TianyanError::Custom(format!("存储后端错误：准备事实写入失败: {e}"))
+                })?;
+            for fact in facts {
+                if fact.subject.trim().is_empty() || fact.predicate.trim().is_empty() {
+                    continue;
+                }
+                stmt.execute(rusqlite::params![
+                    fact.subject.trim(),
+                    fact.predicate.trim(),
+                    fact.object.trim(),
+                    uri,
+                    0.6f64,
+                ])
+                .map_err(|e| TianyanError::Custom(format!("存储后端错误：写入事实失败: {e}")))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| TianyanError::Custom(format!("存储后端错误：提交结构写入失败: {e}")))?;
+        Ok(written)
+    }
+
     /// 多跳关系切片：递归 CTE 求节点与距离，再取两端都在集合内的边。
     ///
     /// `kinds` 用「逗号拼接 + instr」过滤（避免动态 IN 列表）；`None` 表示不过滤。
@@ -625,6 +778,47 @@ impl StorageBackend for SqliteBackend {
                 });
             }
         }
+        // 共享实体弱边（ADR-059）：只在 1 跳合成——多跳扩展会指数爆炸。
+        let mut weak_targets: Vec<String> = Vec::new();
+        let wants_relates = kinds
+            .map(|k| k.iter().any(|x| x == "relates"))
+            .unwrap_or(true);
+        if depth == 1 && wants_relates {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT e2.uri FROM vfs_entry_entities e1
+                     JOIN vfs_entry_entities e2 ON e2.entity_id = e1.entity_id
+                     WHERE e1.uri = ?1 AND e2.uri != ?1
+                     GROUP BY e2.uri
+                     ORDER BY COUNT(*) DESC, e2.uri ASC
+                     LIMIT ?2",
+                )
+                .map_err(|e| {
+                    TianyanError::Custom(format!("存储后端错误：准备共享实体查询失败: {e}"))
+                })?;
+            let mut rows = stmt
+                .query(rusqlite::params![root, max_nodes as i64])
+                .map_err(|e| {
+                    TianyanError::Custom(format!("存储后端错误：执行共享实体查询失败: {e}"))
+                })?;
+            while let Some(row) = rows.next().map_err(|e| {
+                TianyanError::Custom(format!("存储后端错误：读取共享实体行失败: {e}"))
+            })? {
+                let uri: String = row.get(0).map_err(|e| {
+                    TianyanError::Custom(format!("存储后端错误：共享实体列失败: {e}"))
+                })?;
+                if nodes.iter().any(|n| n.uri == uri) {
+                    continue;
+                }
+                weak_targets.push(uri.clone());
+                nodes.push(RelationNode {
+                    kind: tianyan::vfs::node_kind(&uri).to_string(),
+                    uri,
+                    score: 0,
+                    depth: 1,
+                });
+            }
+        }
         let truncated = nodes.len() > max_nodes;
         nodes.truncate(max_nodes);
         if nodes.is_empty() {
@@ -670,6 +864,21 @@ impl StorageBackend for SqliteBackend {
                     evidence: row.get(5).ok(),
                 });
             }
+        }
+
+        // 弱边：root → 共享实体的条目（无出处——它不是正文里的显式引用）。
+        for uri in weak_targets {
+            if !nodes.iter().any(|n| n.uri == uri) {
+                continue;
+            }
+            edges.push(VfsRelation {
+                from: root.to_string(),
+                to: uri,
+                kind: RelationKind::Relates,
+                weight: 0.3,
+                occurrences: 1,
+                evidence: None,
+            });
         }
 
         // 度数（入 + 出）用于排序：先按距离，再按度数降序（中心性近似）。
@@ -729,6 +938,7 @@ mod tests {
         match kind {
             RelationKind::Cites => 1.0,
             RelationKind::Mentions => 0.6,
+            RelationKind::Relates => 0.3,
         }
     }
 
@@ -1004,6 +1214,113 @@ mod tests {
         assert!(
             be.resolve_alias(old).await.unwrap().is_none(),
             "目标被删除后，指向它的别名必须清理（否则会解析到不存在的条目）"
+        );
+    }
+
+    fn entity(name: &str, kind: &str) -> ExtractedEntity {
+        ExtractedEntity {
+            name: name.to_string(),
+            kind: kind.to_string(),
+            aliases: Vec::new(),
+        }
+    }
+
+    fn fact(subject: &str, predicate: &str, object: &str) -> ExtractedFact {
+        ExtractedFact {
+            subject: subject.to_string(),
+            predicate: predicate.to_string(),
+            object: object.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn test_replace_structure_overwrites_and_cascades() {
+        let be = setup().await;
+        let a = "tianyan://knowledge/a.md";
+        let b = "tianyan://memory/cases/b";
+        let uri_a = TianyanUri::parse(a).unwrap();
+        be.write_entry(&ContextEntry::new_file(uri_a.clone()))
+            .await
+            .unwrap();
+
+        // 首次写入：两个实体 + 一条事实
+        be.replace_structure(
+            a,
+            &[
+                entity("上下文压缩", "concept"),
+                entity("tools-code", "module"),
+            ],
+            &[fact("上下文压缩", "触发条件", "占用超过 80%")],
+        )
+        .await
+        .unwrap();
+        // 覆盖写：只剩一个实体、零事实（正文改了要整体替换）
+        be.replace_structure(a, &[entity("上下文压缩", "concept")], &[])
+            .await
+            .unwrap();
+
+        // B 共享同一实体 → A 的 1 跳邻域应出现弱边
+        be.replace_structure(b, &[entity("上下文压缩", "concept")], &[])
+            .await
+            .unwrap();
+        let slice = be.relations_slice(a, 1, None, 20).await.unwrap();
+        assert!(
+            slice
+                .edges
+                .iter()
+                .any(|e| e.kind == RelationKind::Relates && e.to == b),
+            "共享实体应合成 relates 弱边：{:?}",
+            slice.edges
+        );
+        let weak = slice
+            .edges
+            .iter()
+            .find(|e| e.kind == RelationKind::Relates)
+            .unwrap();
+        assert_eq!(weak.weight, 0.3, "弱边权重必须低于显式引用");
+        assert!(weak.evidence.is_none(), "弱边没有正文出处");
+
+        // 2 跳不合成弱边（防指数爆炸）
+        let two = be.relations_slice(a, 2, None, 20).await.unwrap();
+        assert!(
+            !two.edges.iter().any(|e| e.kind == RelationKind::Relates),
+            "2 跳不应合成弱边：{:?}",
+            two.edges
+        );
+
+        // 删除 A：实体关联与事实级联清理，无主实体删除
+        be.delete_entry(&uri_a).await.unwrap();
+        let after = be.relations_slice(b, 1, None, 20).await.unwrap();
+        assert!(
+            !after.edges.iter().any(|e| e.kind == RelationKind::Relates),
+            "A 删除后不应再有共享实体弱边：{:?}",
+            after.edges
+        );
+    }
+
+    #[tokio::test]
+    async fn test_relations_kinds_filter_excludes_weak_edge() {
+        let be = setup().await;
+        let a = "tianyan://knowledge/a.md";
+        let b = "tianyan://memory/cases/b";
+        be.replace_structure(a, &[entity("共同概念", "concept")], &[])
+            .await
+            .unwrap();
+        be.replace_structure(b, &[entity("共同概念", "concept")], &[])
+            .await
+            .unwrap();
+
+        let only_cites = be
+            .relations_slice(a, 1, Some(&["cites".to_string()]), 20)
+            .await
+            .unwrap();
+        assert!(
+            !only_cites
+                .edges
+                .iter()
+                .any(|e| e.kind == RelationKind::Relates),
+            "kinds 过滤不含 relates 时不应出现弱边：{:?}",
+            only_cites.edges
         );
     }
 

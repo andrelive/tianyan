@@ -635,6 +635,16 @@ impl VirtualFileSystem for VirtualFileSystemImpl {
         self.storage.resolve_alias(uri).await
     }
 
+    /// 结构写入：委托后端（文件后端无结构表 → 0）。
+    async fn replace_structure(
+        &self,
+        uri: &str,
+        entities: &[crate::vfs::ExtractedEntity],
+        facts: &[crate::vfs::ExtractedFact],
+    ) -> Result<usize> {
+        self.storage.replace_structure(uri, entities, facts).await
+    }
+
     /// 记录一次使用：读回条目元数据、累加计数后写回。
     ///
     /// 走 `read_entry` + `write_entry` 而不是新增 storage trait 方法——低频（每次注入

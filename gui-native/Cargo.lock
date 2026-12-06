@@ -11526,6 +11526,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "rusqlite",
+ "serde_json",
  "tianyan-core",
  "tokio",
  "tracing",

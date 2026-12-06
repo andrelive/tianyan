@@ -7198,6 +7198,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "rusqlite",
+ "serde_json",
  "tempfile",
  "tianyan-core",
  "tokio",

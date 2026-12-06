@@ -18,6 +18,7 @@ chrono.workspace = true
 # `SqliteBackend` 的 SQL 必须落在**共享连接**上（ADR-005 单连接），而不是另开一个库。
 # 因此本序收窄的是**重编面积**（改后端只重编本插件 + 装配包），不是依赖面。
 rusqlite.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

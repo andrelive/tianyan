@@ -222,6 +222,16 @@ pub trait VirtualFileSystem: VfsCore + ContentStore + VfsSearch {
     async fn resolve_alias(&self, _uri: &str) -> Result<Option<String>> {
         Ok(None)
     }
+
+    /// 覆盖式写入某条目的结构（实体 + 事实），返回写入的实体数。
+    async fn replace_structure(
+        &self,
+        _uri: &str,
+        _entities: &[super::ExtractedEntity],
+        _facts: &[super::ExtractedFact],
+    ) -> Result<usize> {
+        Ok(0)
+    }
 }
 
 /// 向量-内容对账统计（T1-18）。
