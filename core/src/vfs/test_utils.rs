@@ -8,7 +8,7 @@ use std::sync::Arc;
 use tempfile::tempdir;
 
 use crate::config::StorageConfig;
-use crate::vfs::backend::LocalFileBackend;
+use crate::vfs::backend::{LocalFileBackend, SqliteBackend};
 use crate::vfs::types::{VectorPoint, VectorSearchQuery, VectorSearchResult, VectorType};
 use crate::vfs::vector::VectorStorage;
 use crate::vfs::vfs_impl::VirtualFileSystemImpl;
@@ -81,4 +81,21 @@ pub async fn create_test_vfs() -> VirtualFileSystemImpl {
     let storage = Arc::new(LocalFileBackend::new(config.clone()));
     let vector_storage: Arc<dyn VectorStorage> = Arc::new(MockVectorStorage::new());
     VirtualFileSystemImpl::new(storage, vector_storage, config)
+}
+
+/// 创建**SQLite 后端**的测试 VFS（内存库）。
+///
+/// 关系派生索引（ADR-058）与任何走 SQL 的能力只有 SQLite 后端支持；文件后端的
+/// `supports_relations()` 恒为 `false`，用它测关系查询只会走降级分支。
+pub async fn create_test_sqlite_vfs() -> VirtualFileSystemImpl {
+    let db = crate::db::Database::open_in_memory().unwrap();
+    db.init_schemas().await.unwrap();
+    let storage = SqliteBackend::new(db);
+    storage.ensure_schema().await.unwrap();
+    let config = StorageConfig {
+        data_dir: tempdir().unwrap().path().into(),
+        ..Default::default()
+    };
+    let vector_storage: Arc<dyn VectorStorage> = Arc::new(MockVectorStorage::new());
+    VirtualFileSystemImpl::new(Arc::new(storage), vector_storage, config)
 }

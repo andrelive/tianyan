@@ -11,6 +11,7 @@ use tianyan::common::error::{Result, TianyanError};
 use tianyan::common::types::{ContentLevel, EntryMetadata, TianyanUri};
 use tianyan::db::Database;
 use tianyan::vfs::{ContextEntry, StorageBackend, CURRENT_SCHEMA_VERSION};
+use tianyan::vfs::{RelationKind, RelationNode, RelationSlice, VfsRelation};
 
 /// 基于 SQLite 的 VFS 存储后端。
 #[derive(Clone)]
@@ -58,7 +59,26 @@ impl SqliteBackend {
                 importance       REAL NOT NULL DEFAULT 0.5,
                 access_count     INTEGER NOT NULL DEFAULT 0,
                 last_accessed    TEXT
-            );",
+            );
+            -- 关系派生索引（ADR-058）：可重建，不是内容权威（内容在 vfs_entries）。
+            CREATE TABLE IF NOT EXISTS vfs_relations (
+                from_uri    TEXT    NOT NULL,
+                to_uri      TEXT    NOT NULL,
+                kind        TEXT    NOT NULL,
+                weight      REAL    NOT NULL DEFAULT 1.0,
+                occurrences INTEGER NOT NULL DEFAULT 1,
+                evidence    TEXT,
+                updated_at  TEXT    NOT NULL DEFAULT (datetime('now')),
+                PRIMARY KEY (from_uri, to_uri, kind)
+            );
+            CREATE INDEX IF NOT EXISTS idx_vfs_relations_from ON vfs_relations(from_uri, kind);
+            CREATE INDEX IF NOT EXISTS idx_vfs_relations_to ON vfs_relations(to_uri, kind);
+            CREATE TABLE IF NOT EXISTS vfs_aliases (
+                old_uri  TEXT PRIMARY KEY,
+                new_uri  TEXT NOT NULL,
+                moved_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_vfs_aliases_new ON vfs_aliases(new_uri);",
         )
         .map_err(|e| TianyanError::Custom(format!("存储后端错误：创建 vfs_entries 表失败: {e}")))?;
         Ok(())
@@ -197,6 +217,25 @@ impl StorageBackend for SqliteBackend {
         if deleted == 0 {
             return Err(TianyanError::not_found(uri_str));
         }
+        // 关系派生索引级联清理（ADR-058）：不删会留下悬空边——`related` 会把已删除
+        // 的条目当成邻居返回，模型据此 `vfs_read` 才撞 not_found。与内容删除同一把锁
+        // 内完成，避免「内容删了、边还在」的中间态。
+        conn.execute(
+            "DELETE FROM vfs_relations
+             WHERE from_uri = ?1 OR substr(from_uri, 1, length(?2)) = ?2
+                OR to_uri = ?1 OR substr(to_uri, 1, length(?2)) = ?2",
+            rusqlite::params![&uri_str, &dir_prefix],
+        )
+        .map_err(|e| TianyanError::Custom(format!("存储后端错误：清理关系失败: {e}")))?;
+        // 别名清理：只删「目标是被删条目」的别名（`new_uri = ?1`）——那会把边重定向
+        // 到不存在的 URI。**不能删 `old_uri = ?1`**：移动流程里 `move_relations` 刚写入
+        // 「旧 URI → 新 URI」，随后 `move_entry` 调 `delete_entry(source)` 清源条目，
+        // 删掉它就等于把刚建立的别名抹掉（实测：入边回退成指向已删除的旧 URI）。
+        conn.execute(
+            "DELETE FROM vfs_aliases WHERE new_uri = ?1",
+            rusqlite::params![&uri_str],
+        )
+        .map_err(|e| TianyanError::Custom(format!("存储后端错误：清理别名失败: {e}")))?;
         Ok(())
     }
 
@@ -367,6 +406,289 @@ impl StorageBackend for SqliteBackend {
             .map_err(|e| TianyanError::Custom(format!("存储后端错误：追加内容失败: {e}")))?;
         Ok(())
     }
+
+    // ── 关系派生索引（ADR-058）──────────────────────────────────────────
+
+    /// SQLite 后端支持关系派生索引（`vfs_relations` 表随 schema 初始化）。
+    fn supports_relations(&self) -> bool {
+        true
+    }
+
+    /// 覆盖式写入某来源的全部出边：同事务内先删后插（抽取是全量的）。
+    async fn replace_relations(&self, from: &str, edges: &[VfsRelation]) -> Result<usize> {
+        let mut conn = self.db.lock().await;
+        let tx = conn
+            .transaction()
+            .map_err(|e| TianyanError::Custom(format!("存储后端错误：关系索引事务失败: {e}")))?;
+        // 别名解析（ADR-058）：正文里的引用不会随移动改写，写入前必须把 from/to
+        // 解析到最新 URI——否则懒抽取会把 move_relations 改写好的边覆盖回旧 URI。
+        // 别名表通常只有几十条，整表读进内存比逐条查询简单且更快。
+        let mut aliases: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        {
+            let mut stmt = tx
+                .prepare("SELECT old_uri, new_uri FROM vfs_aliases")
+                .map_err(|e| {
+                    TianyanError::Custom(format!("存储后端错误：准备别名读取失败: {e}"))
+                })?;
+            let mut rows = stmt
+                .query([])
+                .map_err(|e| TianyanError::Custom(format!("存储后端错误：读取别名失败: {e}")))?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| TianyanError::Custom(format!("存储后端错误：解析别名行失败: {e}")))?
+            {
+                let old: String = row.get(0).unwrap_or_default();
+                let new: String = row.get(1).unwrap_or_default();
+                if !old.is_empty() && !new.is_empty() {
+                    aliases.insert(old, new);
+                }
+            }
+        }
+        let resolve =
+            |uri: &str| -> String { aliases.get(uri).cloned().unwrap_or_else(|| uri.to_string()) };
+        let from = resolve(from);
+        tx.execute(
+            "DELETE FROM vfs_relations WHERE from_uri = ?1",
+            rusqlite::params![&from],
+        )
+        .map_err(|e| TianyanError::Custom(format!("存储后端错误：清理旧关系失败: {e}")))?;
+        {
+            let mut stmt = tx
+                .prepare(
+                    "INSERT INTO vfs_relations
+                        (from_uri, to_uri, kind, weight, occurrences, evidence, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now'))
+                     ON CONFLICT(from_uri, to_uri, kind) DO UPDATE SET
+                        weight      = excluded.weight,
+                        occurrences = excluded.occurrences,
+                        evidence    = excluded.evidence,
+                        updated_at  = excluded.updated_at",
+                )
+                .map_err(|e| {
+                    TianyanError::Custom(format!("存储后端错误：准备关系写入失败: {e}"))
+                })?;
+            for edge in edges {
+                let to = resolve(&edge.to);
+                stmt.execute(rusqlite::params![
+                    &from,
+                    &to,
+                    edge.kind.as_str(),
+                    edge.weight as f64,
+                    edge.occurrences as i64,
+                    edge.evidence,
+                ])
+                .map_err(|e| TianyanError::Custom(format!("存储后端错误：写入关系失败: {e}")))?;
+            }
+        }
+        tx.commit()
+            .map_err(|e| TianyanError::Custom(format!("存储后端错误：提交关系索引失败: {e}")))?;
+        Ok(edges.len())
+    }
+
+    /// 删除条目时级联清理关系（`uri` 本身 + 子条目前缀）。
+    async fn delete_relations(&self, uri: &str) -> Result<usize> {
+        let conn = self.db.lock().await;
+        let prefix = format!("{uri}/");
+        conn.execute(
+            "DELETE FROM vfs_relations
+             WHERE from_uri = ?1 OR substr(from_uri, 1, length(?2)) = ?2
+                OR to_uri = ?1 OR substr(to_uri, 1, length(?2)) = ?2",
+            rusqlite::params![uri, prefix],
+        )
+        .map_err(|e| TianyanError::Custom(format!("存储后端错误：清理关系失败: {e}")))
+    }
+
+    /// 条目移动时改写关系端点（冲突时保留既有行，不让整次移动失败）。
+    async fn move_relations(&self, from: &str, to: &str) -> Result<usize> {
+        let mut conn = self.db.lock().await;
+        let tx = conn
+            .transaction()
+            .map_err(|e| TianyanError::Custom(format!("存储后端错误：关系迁移事务失败: {e}")))?;
+        // 记别名：正文里的旧引用不会随移动改写，抽取/查询靠它解析到最新 URI。
+        tx.execute(
+            "INSERT OR REPLACE INTO vfs_aliases(old_uri, new_uri) VALUES(?1, ?2)",
+            rusqlite::params![from, to],
+        )
+        .map_err(|e| TianyanError::Custom(format!("存储后端错误：写入别名失败: {e}")))?;
+        // 链式移动（A→B 后又 B→C）：指向旧目标的别名改指新目标，避免一层解析断链。
+        tx.execute(
+            "UPDATE vfs_aliases SET new_uri = ?2 WHERE new_uri = ?1",
+            rusqlite::params![from, to],
+        )
+        .map_err(|e| TianyanError::Custom(format!("存储后端错误：修正别名链失败: {e}")))?;
+        let out_rows = tx
+            .execute(
+                "UPDATE OR IGNORE vfs_relations SET from_uri = ?2 WHERE from_uri = ?1",
+                rusqlite::params![from, to],
+            )
+            .map_err(|e| TianyanError::Custom(format!("存储后端错误：改写出边失败: {e}")))?;
+        // 冲突被 IGNORE 跳过的旧行（目标已有同 (from,to,kind) 边）直接清掉，
+        // 否则会留下指向旧 URI 的悬空边。
+        tx.execute(
+            "DELETE FROM vfs_relations WHERE from_uri = ?1",
+            rusqlite::params![from],
+        )
+        .map_err(|e| TianyanError::Custom(format!("存储后端错误：清理旧出边失败: {e}")))?;
+        let in_rows = tx
+            .execute(
+                "UPDATE OR IGNORE vfs_relations SET to_uri = ?2 WHERE to_uri = ?1",
+                rusqlite::params![from, to],
+            )
+            .map_err(|e| TianyanError::Custom(format!("存储后端错误：改写入边失败: {e}")))?;
+        tx.execute(
+            "DELETE FROM vfs_relations WHERE to_uri = ?1",
+            rusqlite::params![from],
+        )
+        .map_err(|e| TianyanError::Custom(format!("存储后端错误：清理旧入边失败: {e}")))?;
+        tx.commit()
+            .map_err(|e| TianyanError::Custom(format!("存储后端错误：提交关系迁移失败: {e}")))?;
+        Ok(out_rows.max(in_rows))
+    }
+
+    /// 解析别名（单层：链式移动在 [`Self::move_relations`] 里已把别名改指最终目标）。
+    async fn resolve_alias(&self, uri: &str) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        let conn = self.db.lock().await;
+        conn.query_row(
+            "SELECT new_uri FROM vfs_aliases WHERE old_uri = ?1",
+            rusqlite::params![uri],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map_err(|e| TianyanError::Custom(format!("存储后端错误：解析别名失败: {e}")))
+    }
+
+    /// 多跳关系切片：递归 CTE 求节点与距离，再取两端都在集合内的边。
+    ///
+    /// `kinds` 用「逗号拼接 + instr」过滤（避免动态 IN 列表）；`None` 表示不过滤。
+    /// 节点上限 +1 多取一个用于判断 `truncated`。
+    async fn relations_slice(
+        &self,
+        root: &str,
+        depth: u8,
+        kinds: Option<&[String]>,
+        max_nodes: usize,
+    ) -> Result<RelationSlice> {
+        let depth = depth.clamp(1, 3);
+        let max_nodes = max_nodes.clamp(1, 200);
+        let kinds_csv = kinds.map(|k| k.join(",")).filter(|k| !k.is_empty());
+        let conn = self.db.lock().await;
+
+        let mut nodes: Vec<RelationNode> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "WITH RECURSIVE walk(uri, depth) AS (
+                         SELECT ?1, 0
+                         UNION
+                         SELECT CASE WHEN r.from_uri = walk.uri THEN r.to_uri ELSE r.from_uri END,
+                                walk.depth + 1
+                         FROM vfs_relations r
+                         JOIN walk ON (r.from_uri = walk.uri OR r.to_uri = walk.uri)
+                         WHERE walk.depth < ?2
+                           AND (?3 IS NULL OR instr(',' || ?3 || ',', ',' || r.kind || ',') > 0)
+                     )
+                     SELECT uri, MIN(depth) AS d
+                     FROM walk GROUP BY uri
+                     ORDER BY d ASC, uri ASC
+                     LIMIT ?4",
+                )
+                .map_err(|e| {
+                    TianyanError::Custom(format!("存储后端错误：准备关系查询失败: {e}"))
+                })?;
+            let mut rows = stmt
+                .query(rusqlite::params![
+                    root,
+                    depth as i64,
+                    kinds_csv,
+                    (max_nodes + 1) as i64
+                ])
+                .map_err(|e| {
+                    TianyanError::Custom(format!("存储后端错误：执行关系查询失败: {e}"))
+                })?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| TianyanError::Custom(format!("存储后端错误：读取关系节点失败: {e}")))?
+            {
+                let uri: String = row.get(0).map_err(|e| {
+                    TianyanError::Custom(format!("存储后端错误：关系节点列失败: {e}"))
+                })?;
+                let d: i64 = row.get(1).map_err(|e| {
+                    TianyanError::Custom(format!("存储后端错误：关系距离列失败: {e}"))
+                })?;
+                nodes.push(RelationNode {
+                    kind: tianyan::vfs::node_kind(&uri).to_string(),
+                    uri,
+                    score: 0,
+                    depth: d.max(0) as u32,
+                });
+            }
+        }
+        let truncated = nodes.len() > max_nodes;
+        nodes.truncate(max_nodes);
+        if nodes.is_empty() {
+            return Ok(RelationSlice::default());
+        }
+
+        // 两端都在节点集合内的边（集合外的不输出，否则 text 里会缺节点定义）。
+        let placeholders = vec!["?"; nodes.len()].join(",");
+        let sql = format!(
+            "SELECT from_uri, to_uri, kind, weight, occurrences, evidence
+             FROM vfs_relations
+             WHERE from_uri IN ({placeholders}) AND to_uri IN ({placeholders})"
+        );
+        let mut edges: Vec<VfsRelation> = Vec::new();
+        {
+            let mut stmt = conn.prepare(&sql).map_err(|e| {
+                TianyanError::Custom(format!("存储后端错误：准备关系边查询失败: {e}"))
+            })?;
+            let params = nodes
+                .iter()
+                .map(|n| n.uri.clone())
+                .chain(nodes.iter().map(|n| n.uri.clone()));
+            let mut rows = stmt
+                .query(rusqlite::params_from_iter(params))
+                .map_err(|e| {
+                    TianyanError::Custom(format!("存储后端错误：执行关系边查询失败: {e}"))
+                })?;
+            while let Some(row) = rows
+                .next()
+                .map_err(|e| TianyanError::Custom(format!("存储后端错误：读取关系边失败: {e}")))?
+            {
+                let kind_raw: String = row.get(2).unwrap_or_default();
+                // 未知 kind（老数据）跳过——不能因为一条边让整次查询失败。
+                let Some(kind) = RelationKind::parse(&kind_raw) else {
+                    continue;
+                };
+                edges.push(VfsRelation {
+                    from: row.get(0).unwrap_or_default(),
+                    to: row.get(1).unwrap_or_default(),
+                    kind,
+                    weight: row.get::<_, f64>(3).unwrap_or(1.0) as f32,
+                    occurrences: row.get::<_, i64>(4).unwrap_or(1).max(1) as u32,
+                    evidence: row.get(5).ok(),
+                });
+            }
+        }
+
+        // 度数（入 + 出）用于排序：先按距离，再按度数降序（中心性近似）。
+        for edge in &edges {
+            if let Some(n) = nodes.iter_mut().find(|n| n.uri == edge.from) {
+                n.score += 1;
+            }
+            if let Some(n) = nodes.iter_mut().find(|n| n.uri == edge.to) {
+                n.score += 1;
+            }
+        }
+        nodes.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| b.score.cmp(&a.score)));
+
+        Ok(RelationSlice {
+            nodes,
+            edges,
+            truncated,
+        })
+    }
 }
 
 // ============================================================================
@@ -388,6 +710,301 @@ mod tests {
 
     fn knowledge_uri(path: &str) -> TianyanUri {
         TianyanUri::new(ContextNamespace::Knowledge, vec![path.to_string()])
+    }
+
+    // ── 关系派生索引（ADR-058）──────────────────────────────────────────
+
+    fn edge(from: &str, to: &str, kind: RelationKind, evidence: &str) -> VfsRelation {
+        VfsRelation {
+            from: from.to_string(),
+            to: to.to_string(),
+            kind,
+            weight: kind_weight(kind),
+            occurrences: 1,
+            evidence: Some(evidence.to_string()),
+        }
+    }
+
+    fn kind_weight(kind: RelationKind) -> f32 {
+        match kind {
+            RelationKind::Cites => 1.0,
+            RelationKind::Mentions => 0.6,
+        }
+    }
+
+    #[tokio::test]
+    async fn test_relations_replace_and_slice_depth() {
+        let be = setup().await;
+        let a = "tianyan://knowledge/a.md";
+        let b = "tianyan://memory/cases/b";
+        let c = "tianyan://agent/learned/c";
+        be.replace_relations(a, &[edge(a, b, RelationKind::Cites, "a.md:L1")])
+            .await
+            .unwrap();
+        be.replace_relations(b, &[edge(b, c, RelationKind::Cites, "b:L2")])
+            .await
+            .unwrap();
+
+        let one = be.relations_slice(a, 1, None, 20).await.unwrap();
+        assert_eq!(one.nodes.len(), 2, "1 跳应只有 a 与 b：{:?}", one.nodes);
+        assert!(one.nodes.iter().any(|n| n.uri == a));
+        assert!(one.nodes.iter().any(|n| n.uri == b));
+        assert!(!one.nodes.iter().any(|n| n.uri == c));
+        assert_eq!(one.edges.len(), 1);
+
+        let two = be.relations_slice(a, 2, None, 20).await.unwrap();
+        assert_eq!(two.nodes.len(), 3, "2 跳应含 c：{:?}", two.nodes);
+        assert!(two.edges.iter().any(|e| e.from == b && e.to == c));
+        // 方向与出处必须保留（模型据此定位）
+        let ab = two
+            .edges
+            .iter()
+            .find(|e| e.from == a)
+            .expect("a→b 边应存在");
+        assert_eq!(ab.to, b);
+        assert_eq!(ab.evidence.as_deref(), Some("a.md:L1"));
+    }
+
+    #[tokio::test]
+    async fn test_relations_kinds_filter() {
+        let be = setup().await;
+        let a = "tianyan://knowledge/a.md";
+        let b = "tianyan://memory/cases/b";
+        let c = "code://core/src/vfs/vfs_impl.rs";
+        be.replace_relations(
+            a,
+            &[
+                edge(a, b, RelationKind::Cites, "a.md:L1"),
+                edge(a, c, RelationKind::Mentions, "a.md:L2"),
+            ],
+        )
+        .await
+        .unwrap();
+
+        let all = be.relations_slice(a, 1, None, 20).await.unwrap();
+        assert_eq!(all.nodes.len(), 3);
+
+        let only_cites = be
+            .relations_slice(a, 1, Some(&["cites".to_string()]), 20)
+            .await
+            .unwrap();
+        assert_eq!(only_cites.nodes.len(), 2, "kinds=cites 只保留引用边");
+        assert!(only_cites.nodes.iter().any(|n| n.uri == b));
+        assert!(!only_cites.nodes.iter().any(|n| n.uri == c));
+    }
+
+    #[tokio::test]
+    async fn test_relations_truncates_at_max_nodes() {
+        let be = setup().await;
+        let a = "tianyan://knowledge/a.md";
+        be.replace_relations(
+            a,
+            &[
+                edge(a, "tianyan://memory/cases/1", RelationKind::Cites, "a:L1"),
+                edge(a, "tianyan://memory/cases/2", RelationKind::Cites, "a:L2"),
+                edge(a, "tianyan://memory/cases/3", RelationKind::Cites, "a:L3"),
+            ],
+        )
+        .await
+        .unwrap();
+        let slice = be.relations_slice(a, 1, None, 2).await.unwrap();
+        assert_eq!(slice.nodes.len(), 2, "应按 max_nodes 截断");
+        assert!(slice.truncated, "截断必须显式标记");
+    }
+
+    #[tokio::test]
+    async fn test_relations_replace_is_full_overwrite() {
+        let be = setup().await;
+        let a = "tianyan://knowledge/a.md";
+        be.replace_relations(
+            a,
+            &[
+                edge(
+                    a,
+                    "tianyan://memory/cases/old-1",
+                    RelationKind::Cites,
+                    "a:L1",
+                ),
+                edge(
+                    a,
+                    "tianyan://memory/cases/old-2",
+                    RelationKind::Cites,
+                    "a:L2",
+                ),
+            ],
+        )
+        .await
+        .unwrap();
+        be.replace_relations(
+            a,
+            &[edge(
+                a,
+                "tianyan://memory/cases/new",
+                RelationKind::Cites,
+                "a:L9",
+            )],
+        )
+        .await
+        .unwrap();
+
+        let slice = be.relations_slice(a, 1, None, 20).await.unwrap();
+        assert_eq!(
+            slice.nodes.len(),
+            2,
+            "旧边必须被整体替换：{:?}",
+            slice.nodes
+        );
+        assert!(slice.nodes.iter().any(|n| n.uri.ends_with("/new")));
+        assert!(!slice.nodes.iter().any(|n| n.uri.contains("old-")));
+    }
+
+    #[tokio::test]
+    async fn test_delete_entry_cascades_relations() {
+        let be = setup().await;
+        let a = "tianyan://knowledge/a.md";
+        let b = "tianyan://memory/cases/b";
+        let c = "tianyan://agent/learned/c";
+        let a_child = "tianyan://knowledge/a.md/child";
+        be.replace_relations(a, &[edge(a, b, RelationKind::Cites, "a:L1")])
+            .await
+            .unwrap();
+        be.replace_relations(b, &[edge(b, a, RelationKind::Cites, "b:L1")])
+            .await
+            .unwrap();
+        be.replace_relations(c, &[edge(c, b, RelationKind::Cites, "c:L1")])
+            .await
+            .unwrap();
+        be.replace_relations(
+            a_child,
+            &[edge(a_child, b, RelationKind::Cites, "child:L1")],
+        )
+        .await
+        .unwrap();
+
+        let uri_a = TianyanUri::parse(a).unwrap();
+        be.write_entry(&ContextEntry::new_file(uri_a.clone()))
+            .await
+            .unwrap();
+        be.delete_entry(&uri_a).await.unwrap();
+
+        // A 的出入边、以及 A 子条目的出边都必须消失；无关的 C→B 保留。
+        let a_slice = be.relations_slice(a, 1, None, 20).await.unwrap();
+        assert!(
+            a_slice.edges.is_empty(),
+            "A 已删除，不应还连着任何边：{a_slice:?}"
+        );
+        let b_slice = be.relations_slice(b, 1, None, 20).await.unwrap();
+        assert!(
+            b_slice.nodes.iter().all(|n| n.uri == b || n.uri == c),
+            "B 的邻域不应再含 A 或其子条目：{:?}",
+            b_slice.nodes
+        );
+        assert!(
+            !b_slice
+                .edges
+                .iter()
+                .any(|e| e.from == a || e.from == a_child),
+            "悬空边必须清理：{:?}",
+            b_slice.edges
+        );
+    }
+
+    #[tokio::test]
+    async fn test_move_relations_rewrites_both_endpoints() {
+        let be = setup().await;
+        let a = "tianyan://knowledge/a.md";
+        let a2 = "tianyan://knowledge/moved.md";
+        let b = "tianyan://memory/cases/b";
+        be.replace_relations(a, &[edge(a, b, RelationKind::Cites, "a:L1")])
+            .await
+            .unwrap();
+        be.replace_relations(b, &[edge(b, a, RelationKind::Cites, "b:L1")])
+            .await
+            .unwrap();
+
+        be.move_relations(a, a2).await.unwrap();
+
+        let out = be.relations_slice(a2, 1, None, 20).await.unwrap();
+        assert!(
+            out.edges.iter().any(|e| e.from == a2 && e.to == b),
+            "出边应改写到新 URI：{:?}",
+            out.edges
+        );
+        assert!(
+            out.edges.iter().any(|e| e.from == b && e.to == a2),
+            "入边也应改写到新 URI：{:?}",
+            out.edges
+        );
+        let old = be.relations_slice(a, 1, None, 20).await.unwrap();
+        assert!(old.edges.is_empty(), "旧 URI 不应再有任何关系：{old:?}");
+    }
+
+    #[tokio::test]
+    async fn test_move_relations_conflict_keeps_existing_edge() {
+        let be = setup().await;
+        let a = "tianyan://knowledge/a.md";
+        let a2 = "tianyan://knowledge/moved.md";
+        let b = "tianyan://memory/cases/b";
+        be.replace_relations(a, &[edge(a, b, RelationKind::Cites, "a:L1")])
+            .await
+            .unwrap();
+        be.replace_relations(a2, &[edge(a2, b, RelationKind::Cites, "moved:L1")])
+            .await
+            .unwrap();
+
+        be.move_relations(a, a2).await.unwrap();
+
+        let slice = be.relations_slice(a2, 1, None, 20).await.unwrap();
+        let to_b: Vec<_> = slice.edges.iter().filter(|e| e.to == b).collect();
+        assert_eq!(to_b.len(), 1, "冲突时只应保留一条边：{:?}", slice.edges);
+        assert!(
+            !slice.edges.iter().any(|e| e.from == a),
+            "旧 URI 的边必须清掉：{:?}",
+            slice.edges
+        );
+    }
+
+    #[tokio::test]
+    async fn test_replace_relations_resolves_alias() {
+        // 正文里的引用不会随移动改写：抽取写入时必须把旧 URI 解析到新条目，
+        // 否则懒抽取会把 move_relations 改写的边覆盖回旧 URI。
+        let be = setup().await;
+        let old = "tianyan://knowledge/old.md";
+        let new = "tianyan://knowledge/new.md";
+        let citer = "tianyan://memory/cases/c";
+        be.move_relations(old, new).await.unwrap();
+        be.replace_relations(citer, &[edge(citer, old, RelationKind::Cites, "c:L1")])
+            .await
+            .unwrap();
+
+        let slice = be.relations_slice(new, 1, None, 20).await.unwrap();
+        assert!(
+            slice.edges.iter().any(|e| e.from == citer && e.to == new),
+            "引用旧 URI 的边应落到新 URI：{:?}",
+            slice.edges
+        );
+        // 别名本身可解析
+        assert_eq!(be.resolve_alias(old).await.unwrap().as_deref(), Some(new));
+    }
+
+    #[tokio::test]
+    async fn test_delete_entry_cleans_alias_pointing_to_it() {
+        let be = setup().await;
+        let old = "tianyan://knowledge/old.md";
+        let new = "tianyan://knowledge/new.md";
+        be.move_relations(old, new).await.unwrap();
+        assert!(be.resolve_alias(old).await.unwrap().is_some());
+
+        let uri_new = TianyanUri::parse(new).unwrap();
+        be.write_entry(&ContextEntry::new_file(uri_new.clone()))
+            .await
+            .unwrap();
+        be.delete_entry(&uri_new).await.unwrap();
+
+        assert!(
+            be.resolve_alias(old).await.unwrap().is_none(),
+            "目标被删除后，指向它的别名必须清理（否则会解析到不存在的条目）"
+        );
     }
 
     #[tokio::test]

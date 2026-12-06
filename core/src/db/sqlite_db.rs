@@ -388,6 +388,32 @@ const SCHEMA_SQL: &str = "
         last_accessed    TEXT
     );
 
+    -- 关系派生索引（ADR-058）：从条目正文抽取的显式引用（`tianyan://` / 代码路径）。
+    -- **可重建**：`related` 查询时按正文懒抽取 + 覆盖式写入，不是内容权威；
+    -- 删表重抽不丢任何用户数据（内容仍在 vfs_entries）。反向关系不重复存。
+    CREATE TABLE IF NOT EXISTS vfs_relations (
+        from_uri    TEXT    NOT NULL,
+        to_uri      TEXT    NOT NULL,
+        kind        TEXT    NOT NULL,
+        weight      REAL    NOT NULL DEFAULT 1.0,
+        occurrences INTEGER NOT NULL DEFAULT 1,
+        evidence    TEXT,
+        updated_at  TEXT    NOT NULL DEFAULT (datetime('now')),
+        PRIMARY KEY (from_uri, to_uri, kind)
+    );
+    CREATE INDEX IF NOT EXISTS idx_vfs_relations_from ON vfs_relations(from_uri, kind);
+    CREATE INDEX IF NOT EXISTS idx_vfs_relations_to ON vfs_relations(to_uri, kind);
+
+    -- 条目别名（ADR-058）：移动/归档后「旧 URI → 新 URI」。正文里的引用不会随
+    -- 移动改写（不改用户内容），抽取与查询靠它把旧引用解析到最新条目——
+    -- 否则懒抽取会把 move 时改写好的边又覆盖回旧 URI。
+    CREATE TABLE IF NOT EXISTS vfs_aliases (
+        old_uri  TEXT PRIMARY KEY,
+        new_uri  TEXT NOT NULL,
+        moved_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+    CREATE INDEX IF NOT EXISTS idx_vfs_aliases_new ON vfs_aliases(new_uri);
+
     -- 后台任务状态（ADR-013：任务实体化——状态脱离调用栈持久化，
     -- 重启可查询可恢复；Running/Pending 任务重启后标记为 Failed）
     CREATE TABLE IF NOT EXISTS background_tasks (

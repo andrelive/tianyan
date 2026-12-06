@@ -17,6 +17,7 @@ use async_trait::async_trait;
 
 use crate::common::error::Result;
 use crate::common::types::{ContentLevel, TianyanUri};
+use crate::vfs::relations::{RelationSlice, VfsRelation};
 use crate::vfs::types::ContextEntry;
 
 /// 结构化存储后端 —— VFS 内容存储的 adapter seam。
@@ -61,6 +62,64 @@ pub trait StorageBackend: Send + Sync {
         level: ContentLevel,
         content: &str,
     ) -> Result<()>;
+
+    // ── 关系派生索引（ADR-058）───────────────────────────────────────────
+    //
+    // 关系是**可重建的派生索引**（内容权威仍是条目正文），所以默认实现全部是
+    // 「不支持 / 空」——文件后端没有 SQL 表，能力标记返回 false，工具层据此
+    // 明确报「当前存储后端不支持关系查询」，而不是返回空图让模型误判「没有关系」。
+
+    /// 本后端是否支持关系派生索引（SQLite 后端为 `true`）。
+    fn supports_relations(&self) -> bool {
+        false
+    }
+
+    /// 覆盖式写入某来源的全部出边（抽取是全量的）。
+    ///
+    /// 实现方必须在**同一事务**内先删 `from_uri = from` 的旧边再插入——增量合并
+    /// 会让「正文里已删掉的引用」永远留在索引里。
+    async fn replace_relations(&self, _from: &str, _edges: &[VfsRelation]) -> Result<usize> {
+        Ok(0)
+    }
+
+    /// 从 `root` 出发取 `depth` 跳内的关系切片。
+    ///
+    /// 节点按「距根距离升序、度数降序」排序；超过 `max_nodes` 即截断并置
+    /// [`RelationSlice::truncated`]。
+    async fn relations_slice(
+        &self,
+        _root: &str,
+        _depth: u8,
+        _kinds: Option<&[String]>,
+        _max_nodes: usize,
+    ) -> Result<RelationSlice> {
+        Ok(RelationSlice::default())
+    }
+
+    /// 删除条目时级联清理关系（`uri` 本身及其子条目前缀），返回清理行数。
+    ///
+    /// **一致性要求**：不清理会留下悬空边——`related` 会把已删除的条目当作
+    /// 邻居返回（模型据此 `vfs_read` 才撞 not_found）。实现方应在删除条目后
+    /// 立即调用（或直接在 `delete_entry` 内联，二者必须覆盖同一前缀口径）。
+    async fn delete_relations(&self, _uri: &str) -> Result<usize> {
+        Ok(0)
+    }
+
+    /// 条目移动时改写关系端点（`from_uri` / `to_uri` 等于 `from` 的行），
+    /// 返回改写行数。目标已存在同 `(from, to, kind)` 边时保留既有行
+    /// （不因主键冲突让整次移动失败）。
+    async fn move_relations(&self, _from: &str, _to: &str) -> Result<usize> {
+        Ok(0)
+    }
+
+    /// 解析条目别名（移动后的旧 URI → 新 URI）；无别名返回 `None`。
+    ///
+    /// 用途：正文里的引用不会随移动改写（不改用户内容），抽取与查询都必须
+    /// 把旧 URI 解析到最新条目——否则懒抽取会把 [`Self::move_relations`]
+    /// 改写好的边又覆盖回旧 URI。
+    async fn resolve_alias(&self, _uri: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 /// 共享 SQLite 连接（VFS 与 UsageStats 共用，ADR-005 单连接）。

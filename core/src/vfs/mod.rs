@@ -41,6 +41,7 @@
 //! ```
 
 pub mod backend;
+pub mod relations;
 mod summary;
 mod traits;
 mod types;
@@ -49,10 +50,14 @@ mod vector;
 mod vfs_impl;
 
 #[cfg(test)]
-mod test_utils;
+pub(crate) mod test_utils;
 
 // 重新导出公共 API
 pub use backend::StorageBackend;
+pub use relations::{
+    extract_relations, first_line_summary, node_kind, render_relations_text, RelationKind,
+    RelationNode, RelationSlice, VfsRelation,
+};
 #[cfg(test)]
 pub use summary::MockSummaryEngine;
 pub use summary::{

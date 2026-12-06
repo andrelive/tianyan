@@ -10,6 +10,7 @@ use crate::common::types::{
 };
 use crate::model::EmbeddingService;
 use crate::vfs::backend::StorageBackend;
+use crate::vfs::relations::{RelationSlice, VfsRelation};
 use crate::vfs::traits::{
     ContentMetadata, ContentStore, VectorReconcileStats, VfsCore, VfsSearch, VirtualFileSystem,
 };
@@ -284,6 +285,16 @@ impl VfsCore for VirtualFileSystemImpl {
         dst_entry.metadata.uri = destination.clone();
         dst_entry.metadata.touch();
         self.storage.write_entry(&dst_entry).await?;
+        // 关系派生索引：端点改写必须在删除源条目**之前**——`delete_entry` 会级联
+        // 清理该 URI 的全部边，先删后改会把边丢光。失败只告警：关系可重抽，
+        // 不该让一次移动失败（内容已经搬完）。
+        if let Err(e) = self
+            .storage
+            .move_relations(source.as_str(), destination.as_str())
+            .await
+        {
+            tracing::warn!(error = %e, source = %source, destination = %destination, "改写关系端点失败");
+        }
         self.storage.delete_entry(source).await?;
         // 迁移向量点：克隆源点（保留 abstract/overview/visual 向量与 payload 元数据），
         // 强制 id = destination.to_point_id()——LanceDB 以 id 为主键 merge_insert，
@@ -596,6 +607,34 @@ fn should_touch_access(entry: &ContextEntry) -> bool {
 
 #[async_trait]
 impl VirtualFileSystem for VirtualFileSystemImpl {
+    /// 关系派生索引能力：委托后端（文件后端不支持 → 工具层明确降级）。
+    fn supports_relations(&self) -> bool {
+        self.storage.supports_relations()
+    }
+
+    /// 覆盖式写入某来源的出边（ADR-058：派生索引，随查询懒重建）。
+    async fn replace_relations(&self, from: &str, edges: &[VfsRelation]) -> Result<usize> {
+        self.storage.replace_relations(from, edges).await
+    }
+
+    /// 多跳关系切片（委托后端 SQL；后端不支持时返回空切片）。
+    async fn relations_slice(
+        &self,
+        root: &str,
+        depth: u8,
+        kinds: Option<&[String]>,
+        max_nodes: usize,
+    ) -> Result<RelationSlice> {
+        self.storage
+            .relations_slice(root, depth, kinds, max_nodes)
+            .await
+    }
+
+    /// 别名解析：委托后端（文件后端无别名表 → `None`）。
+    async fn resolve_alias(&self, uri: &str) -> Result<Option<String>> {
+        self.storage.resolve_alias(uri).await
+    }
+
     /// 记录一次使用：读回条目元数据、累加计数后写回。
     ///
     /// 走 `read_entry` + `write_entry` 而不是新增 storage trait 方法——低频（每次注入

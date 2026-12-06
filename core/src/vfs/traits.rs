@@ -190,6 +190,38 @@ pub trait VirtualFileSystem: VfsCore + ContentStore + VfsSearch {
     async fn reconcile_vector_index(&self) -> Result<VectorReconcileStats> {
         Ok(VectorReconcileStats::default())
     }
+
+    // ── 关系派生索引（ADR-058）──────────────────────────────────────────
+
+    /// 本 VFS 是否支持关系派生索引（`related` 工具据此决定「可用 / 明确降级」）。
+    fn supports_relations(&self) -> bool {
+        false
+    }
+
+    /// 覆盖式写入某来源的全部出边（派生索引，可从正文重建）。
+    async fn replace_relations(
+        &self,
+        _from: &str,
+        _edges: &[super::relations::VfsRelation],
+    ) -> Result<usize> {
+        Ok(0)
+    }
+
+    /// 多跳关系切片（节点按距离升序、度数降序；超出即截断）。
+    async fn relations_slice(
+        &self,
+        _root: &str,
+        _depth: u8,
+        _kinds: Option<&[String]>,
+        _max_nodes: usize,
+    ) -> Result<super::relations::RelationSlice> {
+        Ok(super::relations::RelationSlice::default())
+    }
+
+    /// 解析条目别名（移动后的旧 URI → 新 URI）；无别名返回 `None`。
+    async fn resolve_alias(&self, _uri: &str) -> Result<Option<String>> {
+        Ok(None)
+    }
 }
 
 /// 向量-内容对账统计（T1-18）。

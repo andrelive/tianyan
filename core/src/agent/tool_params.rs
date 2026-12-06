@@ -210,6 +210,25 @@ pub struct SearchVfsParams {
     pub top_k: Option<usize>,
 }
 
+/// 知识关系查询参数（ADR-058）。
+///
+/// 与 [`SearchVfsParams`] 的分工：`search_vfs` 是**按语义找入口**，
+/// `related` 是**按结构关系从入口扩散**——两种边（相似度 vs 引用）不可混用。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RelatedParams {
+    /// 起点实体（`tianyan://...` 或 `code://<相对路径>`）。
+    pub uri: String,
+    /// 跳数：1（默认，直接邻居）或 2；3+ 需显式 `max_nodes`（≤60）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub depth: Option<u8>,
+    /// 只看某些关系种类（如 `["cites"]`）；缺省不过滤。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kinds: Option<Vec<String>>,
+    /// 节点上限（默认 20，上限 60）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_nodes: Option<usize>,
+}
+
 /// 读取 VFS 条目参数。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct VfsReadParams {

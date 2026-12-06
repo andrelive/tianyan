@@ -5,6 +5,27 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **`related` 工具：知识关系图**（ADR-058）：从起点按**结构关系**扩散邻域——显式引用
+  （正文里的 `tianyan://` URI）与代码路径提及（`core/src/...` 等），返回压缩文本
+  （每行带出处 `uri:L行号`）+ 结构化 `nodes`/`edges`。与 `search_vfs` 分工：后者按语义
+  相似度找入口，`related` 按引用关系从入口往外走。`depth` 默认 1、`kinds` 可过滤、
+  `max_nodes` 默认 20（上限 60），文本预算 1.5KB。
+- **`vfs_relations` 派生索引**：关系从条目正文懒抽取（查询时重建 + 覆盖写），
+  **不是内容权威**——删表重抽不丢任何用户数据；`StorageBackend` 增加能力标记
+  `supports_relations()`，文件后端明确降级而不是返回空图。
+- 实测背景：1,723 条 VFS 条目里正文出现 `tianyan://` 引用的只有 18 条（1%），
+  知识之间几乎没有显式关系——这是「多跳查询」缺口的真实规模。
+
+### Fixed
+
+- **关系索引随条目生命周期同步**：删除条目级联清理 `vfs_relations`（含子条目前缀）
+  与 `vfs_aliases`；移动条目改写关系端点并记别名，抽取时把正文里的旧 URI 解析到
+  新条目。此前移动后「引用它的文档」会失联，懒抽取还会把改写覆盖回旧 URI。
+
 ## [1.3.2] - 2026-12-05
 
 ### Changed

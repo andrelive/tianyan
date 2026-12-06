@@ -4,7 +4,7 @@
 > 手工修改将被覆盖；freshness 由 `scripts/gen-tool-catalog.ps1 -Check` 门禁。
 > 生成原则（DSH gen-tool-catalog 吸收）：运行时注册是 schema 唯一真相源。
 
-共 34 个工具。
+共 35 个工具。
 
 | 工具 | 展示意图 | 描述 |
 |------|---------|------|
@@ -25,6 +25,7 @@
 | `knowledge_ingest` | knowledge | 将文件或目录导入知识库：解析、摘要（L0 摘要 + L1 概览）、建立语义索引。接受文件或目录路径，可选指定分类。 |
 | `list_dir` | search | 列出单层目录下的条目。目录带尾部 '/'。支持 offset/limit 分页。 |
 | `read_file` | read | 读取 UTF-8 文本（源码/配置/日志/Markdown/CSV/JSON/XML/YAML/TOML），默认 2000 行/50KB，超出用 offset 续读，apply_edit 无需行号。编码：UTF-16（记事本“Unicode”）判为二进制，GBK 中文出现 �；目录自动转 list_dir。**不支持二进制**（docx/xlsx/pptx/pdf/zip/图片/音视频/可执行/数据库）：返回 binary/format/hint 无文本，别重试别猜 preview，按 hint 行事（图片→view_image），或告知用户无法直读。 |
+| `related` | search | 从起点按**结构关系**扩散邻域：显式引用（正文里的 `tianyan://` URI）与代码路径提及（`core/src/...` 等）。与 search_vfs 分工——search 按语义相似度找入口，本工具按引用关系从入口往外走。返回 `text`（压缩邻域，每行带出处 `uri:L行号`）与结构化 `nodes`/`edges`。`depth` 默认 1（直接邻居），2 为两跳（需配 `max_nodes`）；`kinds` 可过滤（如 `["cites"]` 只看显式引用）；`max_nodes` 默认 20（上限 60）。关系是**文本级派生**（只认显式 URI 与代码路径，不做语义推断），无出处的边不输出。 |
 | `repo_map` | code | 生成仓库结构地图：跨文件符号骨架，按「被引用次数」排序，一次调用替代多轮 grep 试探。用途：摸清代码布局与模块划分、定位某功能实现位置、重构前侦察影响面与耦合热点。每行 `路径:行 种类 名称(外部引用数)`；用 focus 聚焦关键字相关子图，用 path 限定子树。**引用度是文本级近似**（不做名称解析：宏展开/重导出/动态分发不可见），要精确影响面，改完跑 `cargo check`（编译器给精确清单）。 |
 | `schedule_task` | generic | 创建一个后台定时任务：到点在指定工作目录调用智能体完成给定指令。【两种调度】① 定点（推荐给「每天/每周某时刻」），如 `schedule={"kind":"daily","at":"15:30"}`（本地时间），也支持 weekly / once；② 间隔，如 `schedule={"kind":"every","secs":1800}` 或旧参数 `interval_secs`（距上次执行达到间隔即触发，最小 60 秒）。【错过策略】`missed` 决定「时刻点已过但服务没在跑」时怎么办：`{"kind":"skip"}` 只在准点跑、错过等下一个（**收盘后/盘中不能跑的定点任务必须用它**）；`{"kind":"within","grace_secs":28800}` 时刻点后 8 小时内可补、超出跳过；`{"kind":"run_once"}` 错过立即补跑一次（缺省，维护类任务用）。注意 `run_once` + 间隔制的旧组合会在服务重启后立刻补跑，定点任务请显式指定 schedule 与 missed=skip/within。 |
 | `search_vfs` | search | 语义化搜索整个 VFS（所有命名空间：文档/记忆/规则/技能），向量 RRF 融合。返回每条结果的 abstract + overview + URI。需要完整详情时用 vfs_read 加载。发现可用技能、检索相关规则/记忆也用本工具。 |

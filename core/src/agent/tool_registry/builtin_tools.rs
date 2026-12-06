@@ -19,7 +19,7 @@ use super::ToolRegistry;
 use crate::agent::tool_params::{
     AskUserParams, CallSkillParams, CompressContextParams, ContextStatusParams,
     DelegateToAgentParams, DelegationStatsParams, ExecuteCommandParams, ExecutionDetailParams,
-    ExecutionStatsParams, KnowledgeIngestParams, SearchVfsParams, SelfCheckParams,
+    ExecutionStatsParams, KnowledgeIngestParams, RelatedParams, SearchVfsParams, SelfCheckParams,
     SessionRecallParams, SuggestRoleParams, TaskCancelParams, TaskStatusParams, VfsListParams,
     VfsReadParams,
 };
@@ -118,6 +118,7 @@ builtin_adapter!(
     sub
 );
 builtin_adapter!(exec_search_vfs, execute_search_vfs, args);
+builtin_adapter!(exec_related, execute_related, args);
 builtin_adapter!(exec_vfs_read, execute_vfs_read, args);
 builtin_adapter!(exec_vfs_list, execute_vfs_list, args);
 builtin_adapter!(exec_call_skill, execute_call_skill, args);
@@ -191,6 +192,13 @@ fn def_search_vfs(name: &'static str) -> ToolDefinition {
     ToolDefinition::function(FunctionDefinition::from_schema::<SearchVfsParams>(
         name,
         "语义化搜索整个 VFS（所有命名空间：文档/记忆/规则/技能），向量 RRF 融合。返回每条结果的 abstract + overview + URI。需要完整详情时用 vfs_read 加载。发现可用技能、检索相关规则/记忆也用本工具。",
+    ))
+}
+
+fn def_related(name: &'static str) -> ToolDefinition {
+    ToolDefinition::function(FunctionDefinition::from_schema::<RelatedParams>(
+        name,
+        "从起点按**结构关系**扩散邻域：显式引用（正文里的 `tianyan://` URI）与代码路径提及（`core/src/...` 等）。与 search_vfs 分工——search 按语义相似度找入口，本工具按引用关系从入口往外走。返回 `text`（压缩邻域，每行带出处 `uri:L行号`）与结构化 `nodes`/`edges`。`depth` 默认 1（直接邻居），2 为两跳（需配 `max_nodes`）；`kinds` 可过滤（如 `[\"cites\"]` 只看显式引用）；`max_nodes` 默认 20（上限 60）。关系是**文本级派生**（只认显式 URI 与代码路径，不做语义推断），无出处的边不输出。",
     ))
 }
 
@@ -318,6 +326,12 @@ pub(crate) static BUILTIN_TOOLS: &[BuiltinToolMeta] = &[
         def_search_vfs,
         ToolPresentation::Search,
         exec_search_vfs,
+    ),
+    tool(
+        "related",
+        def_related,
+        ToolPresentation::Search,
+        exec_related,
     ),
     tool(
         "vfs_read",
