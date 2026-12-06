@@ -572,6 +572,48 @@ impl ClientApp {
                     .border_color(rgb(colors::BORDER()))
                     .px_2()
                     .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    // 「已归档」入口（ADR-061）：左栏视图切换。归档视图里变成
+                    // 「返回会话列表」——同一位置的同一个按钮，不额外占空间。
+                    .child(
+                        div()
+                            .id("toggle-archived")
+                            .w_full()
+                            .px_2()
+                            .py_1()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .rounded_md()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgb(if self.session_archived_view {
+                                colors::ACCENT()
+                            } else {
+                                colors::TEXT_SECONDARY()
+                            }))
+                            .child(
+                                svg()
+                                    .path(if self.session_archived_view {
+                                        IconName::ArchiveRestore.path()
+                                    } else {
+                                        IconName::Archive.path()
+                                    })
+                                    .size(px(14.))
+                                    .text_color(rgb(colors::TEXT_SECONDARY())),
+                            )
+                            .child(if self.session_archived_view {
+                                "返回会话列表"
+                            } else {
+                                "已归档"
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_archived_view(cx);
+                            })),
+                    )
                     .child(
                         div()
                             .id("open-workspace")
@@ -694,10 +736,15 @@ impl ClientApp {
     /// 1.2.7 那次「侧边栏全空白」就是这么被用户察觉的）。
     fn render_session_list_empty(&self) -> AnyElement {
         let q = self.session_query.trim();
-        let (title, hint) = if q.is_empty() {
-            ("还没有会话", "点右上角 ＋，选一个目录开始")
-        } else {
+        let (title, hint) = if !q.is_empty() {
             ("没有匹配的会话", "换个关键词，或清空搜索框")
+        } else if self.session_archived_view {
+            (
+                "还没有已归档的会话",
+                "长期不用的会话可点行内归档按钮收进来（也可在设置里自动归档）",
+            )
+        } else {
+            ("还没有会话", "点右上角 ＋，选一个目录开始")
         };
         let mut col = div()
             .w_full()

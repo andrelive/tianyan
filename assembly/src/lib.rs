@@ -75,8 +75,8 @@
 //!      → web(web_search, web_fetch)
 //!
 //! ② 任务清单顺序 = 扫描顺序 = 同一轮到期任务的执行顺序
-//!    summary_generation → evolution → garbage_collection → usage_stats_flush
-//!      → [snapshot_gc] → [reminder]
+//!    summary_generation → evolution → garbage_collection → session_retention
+//!      → usage_stats_flush → [snapshot_gc] → [reminder]
 //!          ▲
 //!          └── splice(1..1)：**跨插件**位置，只有装配层知道
 //!              （task-builtin 不知道自己后面还有 evolution，

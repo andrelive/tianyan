@@ -300,8 +300,17 @@ impl SqliteDb {
 /// - 应用成功后写入 `schema_migrations`，失败则整体返回错误（服务起不来好过带着
 ///   半截 schema 跑）。
 const MIGRATIONS: &[(u32, &str)] = &[
-    // 示例（未来加列/加索引时照此追加）：
-    // (2, "ALTER TABLE session_meta ADD COLUMN example_col TEXT"),
+    // v2：会话归档列（ADR-061）。`NULL` = 未归档；`epoch 毫秒`。
+    //
+    // **为什么是独立列而不是 `header_json` 里的字段**：会话列表要在 SQL 里
+    // 过滤（默认不含归档）与排序，`json_extract(header_json, ...)` 必须逐行
+    // 解析 JSON——`first_request_tokens` 有过这个先例（52 会话 / 13.6 万条时
+    // 1802 ms，每次列表刷新都付）。独立列让过滤变成走 `archived_at` 的
+    // O(1) 判断，且为「归档 N 天后删除」提供可直接比较的时间戳。
+    //
+    // 不加索引：会话表规模是百～千行级（实测 62 条），全表扫的代价远低于
+    // 一条索引的写放大；等真的到万级再按实测加。
+    (2, "ALTER TABLE session_meta ADD COLUMN archived_at INTEGER"),
 ];
 
 /// 应用 `MIGRATIONS` 里尚未执行的迁移，并记录版本。
@@ -320,7 +329,21 @@ fn apply_versioned_migrations(conn: &Connection) -> Result<(), rusqlite::Error> 
         if i64::from(*version) <= current {
             continue;
         }
-        conn.execute_batch(sql)?;
+        // 可重入：`ALTER TABLE ... ADD COLUMN` 没有 `IF NOT EXISTS`，而
+        // 「DDL 已执行、写版本号前进程崩溃」会让下次启动重跑同一条语句。
+        // 只把「列已存在」当成功（幂等），其余错误照旧上抛——迁移失败
+        // 必须让服务起不来，不能带着半截 schema 跑。
+        match conn.execute_batch(sql) {
+            Ok(()) => {}
+            Err(e) if is_already_applied(&e) => {
+                tracing::warn!(
+                    version,
+                    error = %e,
+                    "db: schema 迁移语句已生效（按已应用处理，补写版本号）"
+                );
+            }
+            Err(e) => return Err(e),
+        }
         conn.execute(
             "INSERT INTO schema_migrations(version, applied_at) VALUES(?1, datetime('now'))",
             rusqlite::params![version],
@@ -328,6 +351,17 @@ fn apply_versioned_migrations(conn: &Connection) -> Result<(), rusqlite::Error> 
         tracing::info!(version, "db: schema 迁移已应用");
     }
     Ok(())
+}
+
+/// 迁移语句是否**已经生效**（重跑同一 DDL 时视为幂等成功）。
+///
+/// 判据只认 SQLite 对「重复加列」的固定报错文本：`duplicate column name`。
+/// 其余错误（语法、锁、磁盘）必须上抛——把未知失败当成功会静默留下一半 schema。
+fn is_already_applied(err: &rusqlite::Error) -> bool {
+    match err {
+        rusqlite::Error::SqliteFailure(_, Some(msg)) => msg.contains("duplicate column name"),
+        _ => false,
+    }
 }
 
 /// 把 `idx_session_messages_msgid` 升级为 UNIQUE（幂等；失败降级 + 告警）。
@@ -655,11 +689,21 @@ mod lock_tests {
         std::fs::rename(&probe, &db_path).unwrap();
     }
 
-    /// 版本化迁移（ADR-060）：基线版本记录为 1，重复初始化幂等。
+    /// 版本化迁移（ADR-060）：基线版本记录为 1，之后按 `MIGRATIONS` 逐条推进；
+    /// 重复初始化幂等。
+    ///
+    /// 断言按 **`MIGRATIONS` 的实际内容**算期望值，而不是写死 1——否则每加一条
+    /// 迁移这条测试都会红（ADR-061 加 v2 时正是如此）。
     #[tokio::test]
     async fn test_schema_migrations_records_baseline_and_is_idempotent() {
         let db = SqliteDb::open_in_memory().unwrap();
         db.init_all_schemas().await.unwrap();
+        let expected_max = MIGRATIONS
+            .iter()
+            .map(|(v, _)| i64::from(*v))
+            .max()
+            .unwrap_or(1)
+            .max(1);
         {
             let conn = db.lock().await;
             let version: i64 = conn
@@ -669,15 +713,31 @@ mod lock_tests {
                     |r| r.get(0),
                 )
                 .unwrap();
-            assert_eq!(version, 1, "SCHEMA_SQL 基线应记录为版本 1");
+            assert_eq!(
+                version, expected_max,
+                "台账最高版本应等于基线（或最后一条迁移）"
+            );
+            // 基线 1 必须在（新库与旧库都记）
+            let baseline: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM schema_migrations WHERE version = 1",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(baseline, 1, "SCHEMA_SQL 基线应记录为版本 1");
         }
-        // 幂等：重复初始化不报错，也不重复记录基线
+        // 幂等：重复初始化不报错，也不重复记录任何版本
         db.init_all_schemas().await.unwrap();
         let conn = db.lock().await;
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(count, 1, "重复初始化不应重复记录基线：{count}");
+        assert_eq!(
+            count as usize,
+            1 + MIGRATIONS.len(),
+            "版本数 = 基线 1 + 迁移条目数（重复初始化不新增）：{count}"
+        );
     }
 
     /// 回归（0.2.6 首版 bug）：旧库 session_meta 表无 parent_session_id 列时，
@@ -1001,5 +1061,101 @@ mod lock_tests {
             .unwrap();
         assert_eq!(n, 1, "迁移不得丢数据");
         assert_eq!(visible, None, "存量会话 = 全部可见");
+    }
+
+    /// 老库（1.3.2 及更早）`session_meta` 没有 `archived_at` 列时，迁移必须补上
+    /// （ADR-061 会话归档）。
+    ///
+    /// 漏了会怎样：`list_meta` / `set_archived` 的 SQL 直接
+    /// `no such column: archived_at` → 会话列表接口整体失败（与 1.2.7 的
+    /// `visible_from_seq` 同类事故：单测都在内存库上跑、走 `SCHEMA_SQL` 建表，
+    /// 测不出来的恰好是「老库缺列」这条升级路径）。
+    #[tokio::test]
+    async fn test_legacy_session_meta_gets_archived_at() {
+        let db = SqliteDb::open_in_memory().unwrap();
+        {
+            let conn = db.lock().await;
+            // 模拟 1.3.2 的 session_meta：有 visible_from_seq，没有 archived_at
+            conn.execute_batch(
+                "CREATE TABLE session_meta (
+                    session_id  TEXT PRIMARY KEY,
+                    header_json TEXT NOT NULL DEFAULT '{}',
+                    created_at  INTEGER,
+                    updated_at  TEXT DEFAULT (datetime('now')),
+                    parent_session_id TEXT,
+                    first_request_tokens INTEGER,
+                    visible_from_seq INTEGER
+                );
+                INSERT INTO session_meta (session_id, created_at) VALUES ('s-live', 1700000000000);",
+            )
+            .unwrap();
+        }
+        db.init_all_schemas().await.expect("旧库迁移应成功");
+
+        let conn = db.lock().await;
+        let has_col: bool = {
+            let mut stmt = conn.prepare("PRAGMA table_info(session_meta)").unwrap();
+            let cols = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            cols.iter().any(|c| c == "archived_at")
+        };
+        assert!(has_col, "老库必须补上 archived_at 列");
+        let (n, archived): (i64, Option<i64>) = conn
+            .query_row(
+                "SELECT COUNT(*), MAX(archived_at) FROM session_meta",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "迁移不得丢数据");
+        assert_eq!(archived, None, "存量会话 = 未归档");
+        let version: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, 2, "迁移版本应记到 v2");
+    }
+
+    /// 「DDL 已执行、写版本号前进程崩溃」→ 下次启动会重跑同一条 `ALTER TABLE`。
+    /// 此时必须**当已应用处理**并补写版本号，而不是让服务起不来。
+    #[tokio::test]
+    async fn test_migration_rerun_after_crash_is_idempotent() {
+        let db = SqliteDb::open_in_memory().unwrap();
+        {
+            let conn = db.lock().await;
+            // 列已存在（上次 ALTER 成功），但台账只记到 v1（写版本号前崩溃）
+            conn.execute_batch(
+                "CREATE TABLE session_meta (
+                    session_id  TEXT PRIMARY KEY,
+                    header_json TEXT NOT NULL DEFAULT '{}',
+                    archived_at INTEGER
+                );
+                INSERT INTO session_meta (session_id) VALUES ('s1');",
+            )
+            .unwrap();
+        }
+        db.init_all_schemas()
+            .await
+            .expect("重复 ALTER 应被当作已应用，而非致命错误");
+
+        let conn = db.lock().await;
+        let version: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(version, 2, "容错后仍要补记版本号，否则每次都重跑");
+        let archived: Option<i64> = conn
+            .query_row(
+                "SELECT archived_at FROM session_meta WHERE session_id='s1'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(archived, None);
     }
 }

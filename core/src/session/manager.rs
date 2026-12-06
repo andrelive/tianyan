@@ -152,6 +152,59 @@ pub trait SessionManager: Send + Sync {
     /// **不含消息条数**：那份统计只服务过已退役的 Web 端，留着要为此扫一遍消息表。
     /// 要条数请走 `get_session`（详情路径，那里本来就加载整条链）。
     async fn list_sessions(&self) -> Result<Vec<Session>>;
+
+    /// 列出**已归档**会话（轻量元数据，不加载消息；ADR-061）。
+    ///
+    /// 默认实现返回空——测试替身不涉及归档语义；生产实现
+    /// [`PersistentSessionManager`] 读 `session_meta.archived_at IS NOT NULL`。
+    async fn list_archived_sessions(&self) -> Result<Vec<Session>> {
+        Ok(Vec::new())
+    }
+
+    /// 归档 / 取消归档（幂等；ADR-061）。
+    ///
+    /// 默认实现返回 unsupported：归档是**会话生命周期**能力，不是每个实现都需要
+    /// （测试替身只关心读写）。生产实现见 [`PersistentSessionManager`]。
+    async fn set_session_archived(&self, session_id: &str, archived: bool) -> Result<()> {
+        let _ = (session_id, archived);
+        Err(TianyanError::Custom(
+            "session: 当前会话管理器实现不支持归档".to_string(),
+        ))
+    }
+
+    /// 归档「最后活动早于 `before_ms`」的主会话，返回本次归档的会话 ID。
+    ///
+    /// 默认实现空操作（同 [`Self::set_session_archived`] 的理由）。
+    async fn archive_idle_sessions(&self, before_ms: i64) -> Result<Vec<String>> {
+        let _ = before_ms;
+        Ok(Vec::new())
+    }
+
+    /// 物理删除「归档早于 `before_ms`」的会话（含级联子会话），返回真正删掉的 ID。
+    ///
+    /// 默认实现空操作（同 [`Self::set_session_archived`] 的理由）。
+    async fn purge_archived_sessions(&self, before_ms: i64) -> Result<Vec<String>> {
+        let _ = before_ms;
+        Ok(Vec::new())
+    }
+}
+
+/// 轻量列表元数据 → 会话（不加载消息链；`list_sessions` 与
+/// `list_archived_sessions` 共用同一映射，避免两个视图的字段口径漂移）。
+fn session_from_meta(meta: crate::session::types::SessionMeta) -> Session {
+    let mut session = Session::new(meta.session_id);
+    session.created_at = meta.header.created_at.unwrap_or(session.created_at);
+    session.title = meta.header.title.clone();
+    session.ended_at = meta.header.ended_at;
+    session.header = meta.header;
+    session.first_request_tokens = meta.first_request_tokens;
+    session.last_message_at = meta
+        .last_message_at
+        .map(|ts| chrono::DateTime::from_timestamp_millis(ts).unwrap_or(session.created_at));
+    session.archived_at = meta
+        .archived_at
+        .and_then(chrono::DateTime::from_timestamp_millis);
+    session
 }
 
 /// 基于会话权威存储（SQLite）的持久化会话管理器。
@@ -275,20 +328,24 @@ impl SessionManager for PersistentSessionManager {
 
     async fn list_sessions(&self) -> Result<Vec<Session>> {
         let metas = self.store.list_meta().await?;
-        let mut sessions = Vec::with_capacity(metas.len());
-        for meta in metas {
-            let mut session = Session::new(meta.session_id);
-            session.created_at = meta.header.created_at.unwrap_or(session.created_at);
-            session.title = meta.header.title.clone();
-            session.ended_at = meta.header.ended_at;
-            session.header = meta.header;
-            session.first_request_tokens = meta.first_request_tokens;
-            session.last_message_at = meta.last_message_at.map(|ts| {
-                chrono::DateTime::from_timestamp_millis(ts).unwrap_or(session.created_at)
-            });
-            sessions.push(session);
-        }
-        Ok(sessions)
+        Ok(metas.into_iter().map(session_from_meta).collect())
+    }
+
+    async fn list_archived_sessions(&self) -> Result<Vec<Session>> {
+        let metas = self.store.list_archived_meta().await?;
+        Ok(metas.into_iter().map(session_from_meta).collect())
+    }
+
+    async fn set_session_archived(&self, session_id: &str, archived: bool) -> Result<()> {
+        self.store.set_archived(session_id, archived).await
+    }
+
+    async fn archive_idle_sessions(&self, before_ms: i64) -> Result<Vec<String>> {
+        self.store.archive_idle_before(before_ms).await
+    }
+
+    async fn purge_archived_sessions(&self, before_ms: i64) -> Result<Vec<String>> {
+        self.store.purge_archived_before(before_ms).await
     }
 }
 

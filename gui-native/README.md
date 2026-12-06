@@ -420,6 +420,10 @@ Invoke-RestMethod http://127.0.0.1:3010/act -Method Post -ContentType applicatio
 `session_query_set`（写过滤词并重算派生行。**只写查询状态，不回填输入框**——
 `InputState` 没有 `set_value`，视觉值需真实键入才变）。
 
+归档（ADR-061）：`sessions_rows[].archived` 标出当前列表来自哪个视图（主列表 /
+已归档）；归档本身走会话行悬停区的归档按钮或 `POST` / `DELETE
+/api/v1/sessions/{id}/archive`，左栏底部「已归档 / 返回会话列表」切换视图。
+
 > 端口**默认不开**：没设 `TIANYAN_GUI_AUTOMATION_PORT` 就不监听（生产 MSI 不带该变量）。
 > 只绑 `127.0.0.1`，且 `state` 不含 `api_key`。
 

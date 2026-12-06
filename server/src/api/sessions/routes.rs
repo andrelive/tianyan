@@ -6,9 +6,9 @@ use axum::{
 };
 
 use crate::api::sessions::handlers::{
-    compress_session, delete_message, delete_session, get_session, get_session_messages,
-    get_session_model, list_sessions, update_session_model, update_session_title,
-    update_session_workspace,
+    archive_session, compress_session, delete_message, delete_session, get_session,
+    get_session_messages, get_session_model, list_sessions, unarchive_session,
+    update_session_model, update_session_title, update_session_workspace,
 };
 use crate::state::AppState;
 
@@ -19,6 +19,11 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/sessions/{id}", get(get_session).delete(delete_session))
         .route("/sessions/{id}/messages", get(get_session_messages))
         .route("/sessions/{id}/messages/delete", post(delete_message))
+        // ADR-061：归档（POST）/ 取消归档（DELETE）——同一资源路径的两种状态变更
+        .route(
+            "/sessions/{id}/archive",
+            post(archive_session).delete(unarchive_session),
+        )
         .route("/sessions/{id}/title", post(update_session_title))
         .route("/sessions/{id}/workspace", put(update_session_workspace))
         .route(

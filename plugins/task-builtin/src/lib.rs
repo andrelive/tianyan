@@ -1,4 +1,4 @@
-//! task-builtin 插件：5 个内置定时任务的实现（ADR-049 期 2 序 5a）。
+//! task-builtin 插件：6 个内置定时任务的实现（ADR-049 期 2 序 5a）。
 //!
 //! 迁入本 crate（**整文件搬移，含各自的内联测试**）：
 //!
@@ -7,12 +7,13 @@
 //! | `summary_task.rs` | 摘要生成（扫描 VFS 补 L0/L1 + 向量） | `summary_generation` | 6h |
 //! | `gc_task.rs` | 垃圾回收（规则归档 / 记忆 TTL / 向量-内容对账） | `garbage_collection` | 6h |
 //! | `usage_stats_flush_task.rs` | 使用统计刷盘（内存计数器 → SQLite） | `usage_stats_flush` | 60s |
+//! | `session_retention_task.rs` | 会话保留（未活动归档 / 归档过期删除；ADR-061） | `session_retention` | 24h |
 //! | `snapshot_gc_task.rs` | 快照垃圾回收（孤儿对象 + 孤儿重做缓存） | `snapshot_gc` | 12h |
 //! | `reminder_task.rs` | 主动提醒（LLM 评估记忆 → 通知 + 注入会话） | `reminder` | `interval_min*60` |
 //!
 //! ## 为什么搬（判据：变化原因）
 //!
-//! 这 5 个任务是**策略**，不是机制：摘要阈值、GC 的 TTL 白名单、提醒的 prompt 与
+//! 这些任务是**策略**，不是机制：摘要阈值、GC 的 TTL 白名单、提醒的 prompt 与
 //! 采样条数都会随需求变（ADR-049 D7「按变化原因切」）。搬走后改任务策略 / 新增内置
 //! 任务只重编**本 crate + 装配包**，server 库（13.4K 源码）与 core（49K）不动。
 //!
@@ -40,16 +41,18 @@
 //!
 //! **未装配工厂 = 不注册任何内置任务**（server 侧 `warn!` 一次指路，不静默、不报错）。
 //! 装配后，各任务自身的启用条件照旧在 [`tasks`] 里判定（与迁移前那 5 段
-//! `register_task` 逐字一致）：
+//! `register_task` 逐字一致；`session_retention` 是 ADR-061 新增的第六个）：
 //!
 //! - `snapshot_manager` 为 `None`（未配置工作区）→ **跳过** `snapshot_gc`；
 //! - `config.reminder.enabled == false` → **跳过** `reminder`；启用时间隔取整分钟且
 //!   至少 60s（`interval_secs.max(60) / 60 * 60`）；
-//! - 其余三个无条件注册（摘要 / GC / 统计刷盘）。
+//! - 其余四个无条件注册（摘要 / GC / 会话保留 / 统计刷盘）。
 //!
-//! 注册顺序固定 `summary_generation` → `garbage_collection` → `usage_stats_flush` →
-//! `snapshot_gc` → `reminder`（间隔制调度是「单一扫描循环按注册顺序串行执行」，
-//! 顺序即执行顺序，迁移前后一致）。
+//! 注册顺序固定 `summary_generation` → `garbage_collection` → `session_retention` →
+//! `usage_stats_flush` → `snapshot_gc` → `reminder`（间隔制调度是「单一扫描循环按
+//! 注册顺序串行执行」，顺序即执行顺序，迁移前后一致）。`session_retention`
+//! （ADR-061）插在 `garbage_collection` 之后：两项都是数据治理，同轮执行时先清
+//! 内容再清会话，日志读起来是一条线。
 //!
 //! **演化任务不在本清单里**（ADR-049 期 2 序 5b）：它由 `tianyan-task-evolution` 提供，
 //! 装配层把它 `splice` 到本清单**第 2 位**（紧跟 `summary_generation`，与迁移前一致）
@@ -59,6 +62,7 @@
 
 pub mod gc_task;
 pub mod reminder_task;
+pub mod session_retention_task;
 pub mod snapshot_gc_task;
 pub mod summary_task;
 pub mod usage_stats_flush_task;
@@ -69,6 +73,7 @@ use tianyan::scheduler::{TaskRegistration, TaskServices};
 
 pub use gc_task::GcTask;
 pub use reminder_task::ReminderTask;
+pub use session_retention_task::SessionRetentionTask;
 pub use snapshot_gc_task::SnapshotGcTask;
 pub use summary_task::SummaryTask;
 pub use usage_stats_flush_task::UsageStatsFlushTask;
@@ -102,6 +107,21 @@ pub fn tasks(services: &TaskServices) -> Vec<TaskRegistration> {
         "垃圾回收",
         6 * 3600,
         Arc::new(GcTask::new(&cfg.storage)),
+    ));
+
+    // 会话保留任务（每 24 小时；ADR-061：长期未活动 → 归档，归档过期 → 物理删除）。
+    //
+    // 无条件注册：`auto_cleanup = false` 时任务自己报 `skipped`（用户关闭了自动
+    // 清理，不是系统出错）。不注册的话，任务面板里连「为什么没清理会话」都看不到。
+    registrations.push(TaskRegistration::new(
+        "session_retention",
+        "会话保留",
+        24 * 3600,
+        Arc::new(SessionRetentionTask::new(
+            services.session_manager.clone(),
+            services.snapshot_manager.clone(),
+            &cfg.storage,
+        )),
     ));
 
     // 使用统计刷盘任务（每 1 分钟；内存计数器 → SQLite，
@@ -237,9 +257,10 @@ mod tests {
             vec![
                 ("summary_generation".to_string(), "摘要生成", 6 * 3600),
                 ("garbage_collection".to_string(), "垃圾回收", 6 * 3600),
+                ("session_retention".to_string(), "会话保留", 24 * 3600),
                 ("usage_stats_flush".to_string(), "使用统计刷盘", 60),
             ],
-            "默认配置下应注册 3 个无条件任务，顺序/显示名/间隔逐字保持"
+            "默认配置下应注册 4 个无条件任务，顺序/显示名/间隔逐字保持"
         );
         // 处理器自报的名字必须与注册名一致（`register_task` 以注册名为 ID，
         // 两者分叉会让状态面板与日志对不上号）。
@@ -265,6 +286,7 @@ mod tests {
             vec![
                 "summary_generation",
                 "garbage_collection",
+                "session_retention",
                 "usage_stats_flush",
                 "snapshot_gc",
             ],
@@ -320,7 +342,7 @@ mod tests {
         let services = make_services(config, Some(manager)).await;
 
         let names: Vec<String> = tasks(&services).into_iter().map(|r| r.name).collect();
-        assert_eq!(names.len(), 5, "全启用时应有 5 个任务：{names:?}");
+        assert_eq!(names.len(), 6, "全启用时应有 6 个任务：{names:?}");
         let mut unique = names.clone();
         unique.sort();
         unique.dedup();
@@ -330,6 +352,7 @@ mod tests {
             vec![
                 "summary_generation",
                 "garbage_collection",
+                "session_retention",
                 "usage_stats_flush",
                 "snapshot_gc",
                 "reminder",

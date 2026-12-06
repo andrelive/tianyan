@@ -83,6 +83,10 @@ pub fn test_storage_config_with_data_dir(data_dir: std::path::PathBuf) -> Storag
         max_storage_size: 5368709120,
         auto_cleanup: false,
         cleanup_days: 30,
+        // 测试库不跑保留任务（`auto_cleanup = false` 已是总否决）；
+        // 显式给 0 让「不会自动归档 / 不会自动删除」在配置里也一眼可见。
+        session_archive_after_days: 0,
+        session_delete_after_days: 0,
         vector: VectorStorageConfig {
             collection_name: "tianyan_test".to_string(),
             vector_dimension: 768,

@@ -241,10 +241,11 @@ impl ClientApp {
                     tasks,
                     awaiting,
                     selected,
+                    archived,
                 } => serde_json::json!({
                     "kind": "session", "id": id, "title": title,
                     "ws": ws, "meta": meta, "tasks": tasks, "selected": selected,
-                    "awaiting": awaiting,
+                    "awaiting": awaiting, "archived": archived,
                 }),
                 SessionListRow::More { hidden } => serde_json::json!({
                     "kind": "more", "hidden": hidden,

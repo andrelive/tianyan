@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **会话归档与保留策略**（ADR-061）：`session_meta.archived_at`（迁移 v2）给会话加了
+  「从列表拿掉但可找回」的中间态。新增 `POST` / `DELETE /sessions/{id}/archive` 与
+  `GET /sessions?archived=true`（主列表与归档视图互斥返回，归档视图按归档时间排序）；
+  新增定时任务 `session_retention`（每 24 小时）：最后活动早于
+  `storage.session_archive_after_days`（默认 90 天）自动归档，归档早于
+  `storage.session_delete_after_days`（默认 180 天）物理删除（级联消息 / FTS / 子会话，
+  并清快照目录）。`storage.auto_cleanup = false` 是总否决，两级都不做。
+  左栏会话行新增归档按钮、「已归档」视图入口（归档视图里同一按钮变「取消归档」），
+  删除确认框提示「只是不想让它留在列表里」可改用归档。
+  实测背景：库 1.08 GB 中 `session_messages` 197,608 行 / 约 575 MB，此前只增不减。
 - **结构层补齐机制**（ADR-059 §6）：摘要齐全但**没有任何实体关联**且正文 ≥400 字节的条目，
   下一轮扫描会走「只补结构」分支（不重生成摘要）；抽取/写入失败不记 processed，下轮重试。
   此前短内容跳过与结构写入失败都会让条目**永久无结构**。

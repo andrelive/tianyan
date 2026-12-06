@@ -144,6 +144,7 @@ impl ClientApp {
             sessions_shown: 0,
             session_query: String::new(),
             session_search,
+            session_archived_view: false,
             hovered_session: None,
             all_tasks: Vec::new(),
             app_ref: app_ref.clone(),

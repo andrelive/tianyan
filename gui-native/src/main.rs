@@ -117,6 +117,10 @@ struct ClientApp {
     pub(crate) sessions_shown: usize,
     /// 左栏搜索词（匹配标题与工作目录；空 = 不过滤，且**搜索时不折叠**）
     pub(crate) session_query: String,
+    /// 左栏是否处于「已归档」视图（ADR-061；`false` = 主列表）。
+    ///
+    /// 视图互斥：服务端两个列表分开返回，`sessions_data` 只装当前视图那一份。
+    pub(crate) session_archived_view: bool,
     /// 左栏搜索输入框实体（`InputState` 的当前值即 `session_query` 的来源）
     pub(crate) session_search: Entity<InputState>,
     /// 左栏当前鼠标悬停的会话 id —— 行内的「重命名 / 删除」只在悬停时出现

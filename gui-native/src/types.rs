@@ -468,6 +468,12 @@ pub(crate) enum SessionListRow {
         /// **同一份**判据：两处显示不一致比都不显示更糟。
         awaiting: bool,
         selected: bool,
+        /// 该行是否来自「已归档」视图（ADR-061）。
+        ///
+        /// 决定行内操作按钮：主列表给「归档」，归档视图给「取消归档」。
+        /// 归档状态**不放进 `SessionRow`**：它是视图属性而不是会话属性，
+        /// 同一个会话在两个视图里各出现一次（不会同时在）。
+        archived: bool,
     },
     /// 列表底部折叠的「查看更多 (n)」行
     More { hidden: usize },

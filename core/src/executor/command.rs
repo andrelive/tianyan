@@ -1750,6 +1750,13 @@ enum CommandWaitOutcome {
 
 /// 执行 ExecuteCommand 动作（无安全策略依赖，纯函数）。
 ///
+/// ⚠️ **非生产路径**（ADR-057 起）：`execute_command` 工具走
+/// [`CommandManager::spawn_with_wait`]（默认后台启动 + 前台等待窗口，
+/// **超窗转后台**）。本函数是「同步等满 `timeout_secs`、超时即报错」的旧语义，
+/// **没有任何生产调用者**（只有本模块的取消/超时测试在用）。保留它是为了那批
+/// 取消语义的测试覆盖；新增调用一律用 `spawn_with_wait`——两套超时语义并存
+/// 正是 ADR-057 要消除的东西。
+///
 /// 跨平台：Unix (Linux/macOS) 用 `sh -c`，Windows 用 `powershell -NoProfile -NonInteractive -Command`。
 /// 超时后**杀进程树**（不只 shell）：Windows taskkill /T /F，Unix 进程组 kill，
 /// 避免派生服务进程残留为孤儿（opencode #30868 同款问题）。

@@ -42,6 +42,20 @@ pub struct StorageConfig {
     /// 清理前数据保留天数。
     #[serde(default = "default_cleanup_days")]
     pub cleanup_days: u32,
+    /// 会话自动归档阈值（天；`0` = 不自动归档，ADR-061）。
+    ///
+    /// 「未活动」= 最后一条**可见**消息的时间早于阈值（无消息的会话看
+    /// `created_at`）。归档后会话从主列表消失、数据完整保留，可在「已归档」
+    /// 视图找回，或到期后由 `session_delete_after_days` 物理删除。
+    #[serde(default = "default_session_archive_after_days")]
+    pub session_archive_after_days: u32,
+    /// 归档会话的物理删除阈值（天；`0` = 永不删除，ADR-061）。
+    ///
+    /// 删除**不可逆**：消息链与 FTS 索引一并清掉（成本账本 `usage_logs` 保留——
+    /// 它按时间/provider 聚合，不随会话消失）。必须大于归档阈值，否则会话一
+    /// 归档就被删，等于没有软删除窗口（见 [`Self::validate`]）。
+    #[serde(default = "default_session_delete_after_days")]
+    pub session_delete_after_days: u32,
     /// 向量存储配置（嵌入式向量存储）。
     #[serde(default)]
     pub vector: VectorStorageConfig,
@@ -78,6 +92,14 @@ fn default_cleanup_days() -> u32 {
     365
 }
 
+fn default_session_archive_after_days() -> u32 {
+    90
+}
+
+fn default_session_delete_after_days() -> u32 {
+    180
+}
+
 fn default_collection_name() -> String {
     "tianyan_data".to_string()
 }
@@ -95,6 +117,8 @@ impl Default for StorageConfig {
             max_storage_size: 0,
             auto_cleanup: true,
             cleanup_days: 365,
+            session_archive_after_days: default_session_archive_after_days(),
+            session_delete_after_days: default_session_delete_after_days(),
             vector: VectorStorageConfig::default(),
         }
     }
@@ -116,6 +140,18 @@ impl StorageConfig {
             return Err("cleanup_days 必须大于 0".to_string());
         }
 
+        // ADR-061：删除阈值必须**晚于**归档阈值——否则「归档」这个软删除窗口
+        // 形同虚设（归档的下一轮任务就把它删了，用户没有找回的机会）。
+        // `archive = 0`（不自动归档）不在此列：手动归档仍受删除阈值治理。
+        if self.session_delete_after_days > 0
+            && self.session_delete_after_days <= self.session_archive_after_days
+        {
+            return Err(format!(
+                "session_delete_after_days（{}）必须大于 session_archive_after_days（{}）",
+                self.session_delete_after_days, self.session_archive_after_days
+            ));
+        }
+
         if self.vector.vector_dimension == 0 {
             return Err("vector_dimension 必须大于 0".to_string());
         }
@@ -135,6 +171,14 @@ mod tests {
         assert!(!config.data_dir.as_os_str().is_empty());
         assert_eq!(config.cleanup_days, 365);
         assert!(config.auto_cleanup);
+        assert_eq!(
+            config.session_archive_after_days, 90,
+            "默认 90 天未活动自动归档"
+        );
+        assert_eq!(
+            config.session_delete_after_days, 180,
+            "默认归档满 180 天物理删除"
+        );
         assert_eq!(config.vector.collection_name, "tianyan_data");
         assert_eq!(config.vector.vector_dimension, 1536);
     }
@@ -175,5 +219,18 @@ mod tests {
         config.cleanup_days = 365;
         config.vector.vector_dimension = 0;
         assert!(config.validate().is_err());
+
+        config.vector.vector_dimension = 1536;
+        // ADR-061：删除阈值必须晚于归档阈值（否则「归档」这个软删除窗口为 0）
+        config.session_archive_after_days = 90;
+        config.session_delete_after_days = 90;
+        assert!(config.validate().is_err(), "等于归档阈值 → 一归档就删");
+        config.session_delete_after_days = 30;
+        assert!(config.validate().is_err(), "早于归档阈值 → 更荒谬");
+        config.session_delete_after_days = 180;
+        assert!(config.validate().is_ok());
+        // 0 = 永不删除（手动归档仍合法，只是不会被自动清掉）
+        config.session_delete_after_days = 0;
+        assert!(config.validate().is_ok());
     }
 }

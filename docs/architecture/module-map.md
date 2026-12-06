@@ -146,3 +146,4 @@
 - [ADR-031: 乐观渲染 + user_message_id 确认 + 统一流式](decisions/031-optimistic-render-user-message-id.md)：消息落库确认回显；assistant 纯流式
 - [ADR-032: 流式事件转发统一](decisions/032-unified-stream-forward.md)：`spawn_stream_forwarder` 单点（建通道即消费，防死锁）
 - [ADR-033: 安全策略收敛：默认自主](decisions/033-security-policy-convergence.md)：`ApprovalMode` 三态 + `SafetyMode` 四态；旧开关自动归一
+| `session` | `core/src/session/` | 会话管理（⚠️ ADR-018 VFS 例外：`SessionStore` SQLite 权威存储，原子取号 + 失败上抛；**SQL 收敛于本模块**（会话专属存储，经 `db::Database` 单连接直接实现）；`PersistentSessionManager` 业务语义；`SessionRecall` FTS 回忆；`session_meta` 存 SessionHeader/injectable 快照；**归档与保留**（[ADR-061](decisions/061-session-archive-retention.md)：`archived_at` 独立列 + 主列表/归档视图互斥 + 两级软硬删除，执行者是 `session_retention` 定时任务））；存储层返回完整链（ADR-027），压缩点截断发生在组装层 | `store.rs`, `manager.rs`, `search.rs`, `types.rs` |

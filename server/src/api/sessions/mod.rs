@@ -5,6 +5,7 @@
 //! - 创建新会话
 //! - 获取会话消息
 //! - 删除会话
+//! - 归档 / 取消归档（ADR-061：从主列表拿掉但可找回）
 //! - 会话持久化
 
 /// 会话请求处理函数
@@ -18,5 +19,6 @@ pub mod types;
 
 pub use routes::routes;
 pub use types::{
-    DeleteSessionResponse, ListSessionsResponse, Session, SessionMessagesResponse, SessionMetadata,
+    ArchiveSessionResponse, DeleteSessionResponse, ListSessionsResponse, Session,
+    SessionMessagesResponse, SessionMetadata,
 };

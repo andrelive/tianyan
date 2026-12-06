@@ -36,6 +36,9 @@ pub struct Session {
     #[serde(skip_serializing_if = "Option::is_none")]
     /// 会话元数据
     pub metadata: Option<SessionMetadata>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    /// 归档时间（RFC3339；None = 未归档，ADR-061）
+    pub archived_at: Option<String>,
 }
 
 impl Session {
@@ -59,6 +62,7 @@ impl Session {
                 model: None,
                 tags: None,
             }),
+            archived_at: s.archived_at.map(|t| t.to_rfc3339()),
         }
     }
 }
@@ -101,6 +105,23 @@ pub struct ListSessionsResponse {
     pub sessions: Vec<Session>,
     /// 会话总数
     pub total: usize,
+}
+
+/// 列出会话的查询参数（ADR-061）。
+#[derive(Debug, Deserialize)]
+pub struct ListSessionsQuery {
+    /// `true` = 「已归档」视图；缺省 = 主列表（不含归档会话）。
+    #[serde(default)]
+    pub archived: bool,
+}
+
+/// 归档 / 取消归档响应（ADR-061）。
+#[derive(Debug, Serialize)]
+pub struct ArchiveSessionResponse {
+    /// 是否成功
+    pub success: bool,
+    /// 变更后的归档状态（`true` = 已归档）
+    pub archived: bool,
 }
 
 /// 会话消息响应
@@ -239,6 +260,7 @@ mod tests {
             first_request_tokens: Some(15091),
             working_directory: None,
             metadata: None,
+            archived_at: None,
         };
         let json = serde_json::to_string(&session).unwrap();
         assert!(json.contains("test-123"));

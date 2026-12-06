@@ -71,3 +71,4 @@
 | 058 | 知识关系图：`related` 工具 + `vfs_relations` 派生索引 | [058-knowledge-relations-graph.md](058-knowledge-relations-graph.md) |
 | 059 | 结构层：实体 / 事实 / 共享实体弱边（摘要任务一次调用产出） | [059-structure-layer-entities-facts.md](059-structure-layer-entities-facts.md) |
 | 060 | Schema 版本化迁移（单一 DDL 事实源） | [060-schema-versioned-migrations.md](060-schema-versioned-migrations.md) |
+| 061 | 会话归档与保留策略（两级软硬删除） | [061-session-archive-retention.md](061-session-archive-retention.md) |

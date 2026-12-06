@@ -93,7 +93,10 @@ impl ClientApp {
         let (heading, message, confirm_label, danger) = match &dialog {
             Dialog::DeleteSession { title, .. } => (
                 "删除会话".to_string(),
-                Some(format!("确定删除会话「{title}」吗？此操作不可恢复。")),
+                Some(format!(
+                    "确定删除会话「{title}」吗？此操作不可恢复。\
+                     若只是不想让它留在列表里，用行内的归档按钮即可（数据保留，可找回）。"
+                )),
                 "删除".to_string(),
                 true,
             ),

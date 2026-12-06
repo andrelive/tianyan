@@ -201,6 +201,32 @@ pub(crate) const FIELDS: &[FieldDef] = &[
     },
     FieldDef {
         tab: SettingsTab::Storage,
+        section: "容量与清理",
+        path: "storage.session_archive_after_days",
+        label: "会话自动归档",
+        hint: "多少天没有新消息的会话自动归档（从列表拿掉、数据保留，可随时取消归档；0 = 不自动归档）。",
+        kind: FieldKind::Int {
+            min: 0,
+            max: 3650,
+            unit: "天",
+        },
+        restart: false,
+    },
+    FieldDef {
+        tab: SettingsTab::Storage,
+        section: "容量与清理",
+        path: "storage.session_delete_after_days",
+        label: "归档会话保留",
+        hint: "归档满这么多天后**物理删除**（不可恢复；0 = 永不删除）。必须大于「会话自动归档」，否则归档等于直接删。",
+        kind: FieldKind::Int {
+            min: 0,
+            max: 3650,
+            unit: "天",
+        },
+        restart: false,
+    },
+    FieldDef {
+        tab: SettingsTab::Storage,
         section: "向量索引",
         path: "storage.vector.collection_name",
         label: "集合名",

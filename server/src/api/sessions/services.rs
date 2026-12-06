@@ -5,8 +5,8 @@ use tracing::{info, warn};
 use tianyan::session::SessionManager;
 
 use crate::api::sessions::types::{
-    DeleteSessionResponse, ListSessionsResponse, Session, SessionDetail, SessionMessagesResponse,
-    UpdateSessionModelRequest, UpdateTitleRequest,
+    ArchiveSessionResponse, DeleteSessionResponse, ListSessionsResponse, Session, SessionDetail,
+    SessionMessagesResponse, UpdateSessionModelRequest, UpdateTitleRequest,
 };
 use crate::api::shared::error::ApiError;
 use crate::api::shared::types::ChatMessage;
@@ -151,10 +151,18 @@ impl SessionService {
         Ok(())
     }
 
-    /// 列出所有会话
-    pub async fn list_sessions(&self) -> Result<ListSessionsResponse, ApiError> {
-        // 从会话管理器获取所有会话
-        let core_sessions = self.session_manager.list_sessions().await?;
+    /// 列出会话（`archived` 选择视图；ADR-061）。
+    ///
+    /// `false`（默认）= 主列表，**不含**已归档；`true` = 「已归档」视图。
+    /// 两个视图互斥、不提供混合：归档的意义就是「从时间线里拿掉但数据还在」，
+    /// 混在一起排会让用户分不清哪些是真的还在用。
+    pub async fn list_sessions(&self, archived: bool) -> Result<ListSessionsResponse, ApiError> {
+        // 从会话管理器获取对应视图
+        let core_sessions = if archived {
+            self.session_manager.list_archived_sessions().await?
+        } else {
+            self.session_manager.list_sessions().await?
+        };
 
         // 将核心 Session 转换为 API Session
         let sessions: Vec<Session> = core_sessions.iter().map(Session::from_core).collect();
@@ -162,6 +170,32 @@ impl SessionService {
         let total = sessions.len();
 
         Ok(ListSessionsResponse { sessions, total })
+    }
+
+    /// 归档 / 取消归档会话（幂等；ADR-061）。
+    ///
+    /// **不经会话工作集**：归档列（`session_meta.archived_at`）不参与工作集缓存
+    /// （它只缓存消息链与 header 镜像），改它没有需要失效的内存状态；而
+    /// `WorkingSetRegistry::ensure` 会把整条消息链读进内存（长会话实测 190 ms
+    /// 级），为一次状态位改动付这个代价没有意义。归档也不改消息链，不存在与
+    /// 追加写竞争的不变式。
+    pub async fn archive_session(
+        &self,
+        session_id: &str,
+        archived: bool,
+    ) -> Result<ArchiveSessionResponse, ApiError> {
+        info!(session = %session_id, archived, "会话归档状态变更");
+
+        if !self.session_manager.session_exists(session_id).await? {
+            return Err(ApiError::NotFound(format!("会话未找到: {session_id}")));
+        }
+        self.session_manager
+            .set_session_archived(session_id, archived)
+            .await?;
+        Ok(ArchiveSessionResponse {
+            success: true,
+            archived,
+        })
     }
 
     /// 获取会话详情
@@ -596,6 +630,70 @@ mod tests {
     #[test]
     fn test_session_service_creation() {
         // 编译时测试
+    }
+
+    /// ADR-061：归档把会话从一个视图搬到另一个视图，取消归档搬回来。
+    ///
+    /// 用**真实存储**（内存 SQLite）而不是 mock：归档的真值是
+    /// `session_meta.archived_at`，mock 返回空列表只能证明「方法被调了」，
+    /// 证明不了「两个列表真的分开了」。
+    #[tokio::test]
+    async fn test_archive_moves_session_between_views() {
+        let db = tianyan::db::Database::open_in_memory().unwrap();
+        db.init_schemas().await.unwrap();
+        let store = tianyan::session::store::SessionStore::new(db).unwrap();
+        store
+            .create("s1", &tianyan::session::SessionHeader::default())
+            .await
+            .unwrap();
+        store
+            .create("s2", &tianyan::session::SessionHeader::default())
+            .await
+            .unwrap();
+        let manager: Arc<dyn SessionManager> =
+            Arc::new(tianyan::session::PersistentSessionManager::new(store));
+        let service = SessionService::new(manager, None, None);
+
+        assert_eq!(service.list_sessions(false).await.unwrap().total, 2);
+        assert_eq!(service.list_sessions(true).await.unwrap().total, 0);
+
+        let resp = service.archive_session("s1", true).await.unwrap();
+        assert!(resp.success && resp.archived);
+
+        let main = service.list_sessions(false).await.unwrap();
+        assert_eq!(main.total, 1, "归档会话必须离开主列表");
+        assert_eq!(main.sessions[0].id, "s2");
+        let archived = service.list_sessions(true).await.unwrap();
+        assert_eq!(archived.total, 1, "归档视图应只含归档会话");
+        assert_eq!(archived.sessions[0].id, "s1");
+        assert!(
+            archived.sessions[0].archived_at.is_some(),
+            "API 响应必须带归档时间（前端要显示『归档于…』）"
+        );
+
+        service.archive_session("s1", false).await.unwrap();
+        assert_eq!(service.list_sessions(false).await.unwrap().total, 2);
+        assert_eq!(service.list_sessions(true).await.unwrap().total, 0);
+    }
+
+    /// 归档不存在的会话 → 404（幂等语义：不静默成功，否则前端以为归档了）。
+    #[tokio::test]
+    async fn test_archive_missing_session_is_not_found() {
+        let db = tianyan::db::Database::open_in_memory().unwrap();
+        db.init_schemas().await.unwrap();
+        let store = tianyan::session::store::SessionStore::new(db).unwrap();
+        let manager: Arc<dyn SessionManager> =
+            Arc::new(tianyan::session::PersistentSessionManager::new(store));
+        let service = SessionService::new(manager, None, None);
+
+        let err = service
+            .archive_session("missing", true)
+            .await
+            .expect_err("不存在的会话应报 404");
+        assert!(
+            matches!(err, crate::api::shared::error::ApiError::NotFound(_)),
+            "应为 NotFound 语义：{err:?}"
+        );
     }
 
     /// 回归：读会话级模型选择**只读 header**，不加载整条消息链。

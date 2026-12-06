@@ -54,8 +54,12 @@
 ## 4. 代价
 
 - 执行层两条路径并存：新的 `spawn_with_wait`（工具默认路径）与旧的
-  `execute_command_action_cancellable`（`run_tests` / `verify_build` /
-  `discover_tests` 的内部同步执行仍用它）。
+- 执行层曾有两条路径并存：新的 `spawn_with_wait`（工具默认路径）与旧的
+  `execute_command_action_cancellable`（**同步等满 `timeout_secs`、超时即报错**）。
+  后者的消费者当时是 `run_tests` / `verify_build` / `discover_tests` 的内部同步执行，
+  **这三个工具后来全部移除**，于是它已无任何生产调用者（只剩模块内的取消/超时测试）。
+  2026-12-06 复核：函数文档已标注「非生产路径，新增调用一律用 `spawn_with_wait`」，
+  两套超时语义的隐患收敛——生产路径只有一条，且语义是「超窗转后台」。
 - 注册表新增 `announced` 标志：窗口内完成的任务由 watcher 删除条目并回传结果；
   超窗由 `announce_background` 置位并发 running 事件。交付判定与提升在同一把
   `tasks` 锁内串行化，避免「窗口到点」与「进程恰好退出」的竞态。

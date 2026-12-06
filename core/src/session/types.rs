@@ -249,6 +249,12 @@ pub struct Session {
     /// 会话首条请求的输入 token（轻量列表时预填；≈ 系统前缀基线，压缩后占用估算用）。
     #[serde(default)]
     pub first_request_tokens: Option<u64>,
+    /// 归档时间（`None` = 未归档；ADR-061）。
+    ///
+    /// 归档会话不在主列表（`list_sessions`），只在归档视图
+    /// （`list_archived_sessions`）出现；取消归档即恢复。
+    #[serde(default)]
+    pub archived_at: Option<DateTime<Utc>>,
 }
 
 impl Session {
@@ -265,6 +271,7 @@ impl Session {
             header: SessionHeader::default(),
             message_count: None,
             first_request_tokens: None,
+            archived_at: None,
         }
     }
 
@@ -508,4 +515,9 @@ pub struct SessionMeta {
     /// 会话首条请求的输入 token（`tokens.input`；≈ 系统前缀基线——前端「压缩后
     /// 上下文」估算的取数点，与分页加载窗口无关）。None = 无带用量消息。
     pub first_request_tokens: Option<u64>,
+    /// 归档时间（epoch 毫秒；`None` = 未归档，ADR-061）。
+    ///
+    /// 归档 = 从主列表消失但数据完整保留的软删除窗口：可取消归档（置回 `None`），
+    /// 归档满 `storage.session_delete_after_days` 天后由保留任务物理删除。
+    pub archived_at: Option<i64>,
 }

@@ -8,18 +8,20 @@ use tracing::{error, info};
 
 use crate::api::sessions::services::SessionService;
 use crate::api::sessions::types::{
-    CompressSessionResponse, DeleteMessageRequest, DeleteMessageResponse, DeleteSessionResponse,
-    ListSessionsResponse, Session, SessionDetail, SessionMessagesQuery, SessionMessagesResponse,
-    SessionModelResponse, UpdateSessionModelRequest, UpdateTitleRequest, UpdateWorkspaceRequest,
+    ArchiveSessionResponse, CompressSessionResponse, DeleteMessageRequest, DeleteMessageResponse,
+    DeleteSessionResponse, ListSessionsQuery, ListSessionsResponse, Session, SessionDetail,
+    SessionMessagesQuery, SessionMessagesResponse, SessionModelResponse, UpdateSessionModelRequest,
+    UpdateTitleRequest, UpdateWorkspaceRequest,
 };
 use crate::api::shared::error::ApiError;
 use crate::state::AppState;
 
-/// 列出所有会话
+/// 列出会话（`?archived=true` = 已归档视图）
 pub async fn list_sessions(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<ListSessionsQuery>,
 ) -> Result<Json<ListSessionsResponse>, ApiError> {
-    info!("列出所有会话");
+    info!(archived = query.archived, "列出会话");
 
     let service = SessionService::new(
         state.session_manager(),
@@ -28,9 +30,57 @@ pub async fn list_sessions(
     );
 
     service
-        .list_sessions()
+        .list_sessions(query.archived)
         .await
         .inspect_err(|e| error!("列出会话失败: {}", e))
+        .map(Json)
+}
+
+/// 归档会话（ADR-061：从主列表拿掉，数据保留，可取消归档）
+pub async fn archive_session(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<String>,
+) -> Result<Json<ArchiveSessionResponse>, ApiError> {
+    if session_id.trim().is_empty() {
+        return Err(ApiError::BadRequest("会话ID不能为空".to_string()));
+    }
+
+    info!("归档会话: {}", session_id);
+
+    let service = SessionService::new(
+        state.session_manager(),
+        state.snapshot_manager(),
+        Some(state.working_sets()),
+    );
+
+    service
+        .archive_session(&session_id, true)
+        .await
+        .inspect_err(|e| error!("归档会话失败: {}", e))
+        .map(Json)
+}
+
+/// 取消归档会话（回到主列表；ADR-061）
+pub async fn unarchive_session(
+    State(state): State<Arc<AppState>>,
+    Path(session_id): Path<String>,
+) -> Result<Json<ArchiveSessionResponse>, ApiError> {
+    if session_id.trim().is_empty() {
+        return Err(ApiError::BadRequest("会话ID不能为空".to_string()));
+    }
+
+    info!("取消归档会话: {}", session_id);
+
+    let service = SessionService::new(
+        state.session_manager(),
+        state.snapshot_manager(),
+        Some(state.working_sets()),
+    );
+
+    service
+        .archive_session(&session_id, false)
+        .await
+        .inspect_err(|e| error!("取消归档会话失败: {}", e))
         .map(Json)
 }
 

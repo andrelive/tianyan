@@ -89,63 +89,66 @@ fn reborrow_window<'a>(window: &'a mut Option<&mut Window>) -> Option<&'a mut Wi
 impl ClientApp {
     pub(crate) fn load_sessions(&self, cx: &mut Context<Self>) {
         let port = self.port;
-        cx.spawn(async move |this, cx| {
-            match fetch_json(format!("http://{SERVER_HOST}:{port}/api/v1/sessions")).await {
-                Ok(body) => {
-                    let arr = body
-                        .get("sessions")
-                        .and_then(|v| v.as_array())
-                        .or_else(|| body.as_array())
-                        .cloned()
-                        .unwrap_or_default();
-                    let rows: Vec<SessionRow> = arr
-                        .iter()
-                        .map(|s| SessionRow {
-                            id: s
-                                .get("id")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_string(),
-                            title: s
-                                .get("title")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_string(),
-                            working_directory: s
-                                .get("working_directory")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_string(),
-                            updated_at: s
-                                .get("updated_at")
-                                .and_then(|v| v.as_str())
-                                .unwrap_or_default()
-                                .to_string(),
-                            first_request_tokens: s
-                                .get("first_request_tokens")
-                                .and_then(|v| v.as_u64()),
-                        })
-                        .collect();
-                    let n = rows.len();
-                    println!("[会话] 拉到 {n} 条");
-                    cx.update(|app| {
-                        let _ = this.update(app, |this, cx| {
-                            this.sessions_data = rows;
-                            this.session_count = n;
-                            this.set_status(format!("127.0.0.1:{port} · 会话 {n} 条"));
-                            this.rebuild_session_rows(cx);
-                        });
+        // ADR-061：视图切换只影响这一个查询参数（主列表 / 已归档），解析逻辑同一份。
+        let mut url = format!("http://{SERVER_HOST}:{port}/api/v1/sessions");
+        if self.session_archived_view {
+            url.push_str("?archived=true");
+        }
+        cx.spawn(async move |this, cx| match fetch_json(url).await {
+            Ok(body) => {
+                let arr = body
+                    .get("sessions")
+                    .and_then(|v| v.as_array())
+                    .or_else(|| body.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let rows: Vec<SessionRow> = arr
+                    .iter()
+                    .map(|s| SessionRow {
+                        id: s
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        title: s
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        working_directory: s
+                            .get("working_directory")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        updated_at: s
+                            .get("updated_at")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        first_request_tokens: s
+                            .get("first_request_tokens")
+                            .and_then(|v| v.as_u64()),
+                    })
+                    .collect();
+                let n = rows.len();
+                println!("[会话] 拉到 {n} 条");
+                cx.update(|app| {
+                    let _ = this.update(app, |this, cx| {
+                        this.sessions_data = rows;
+                        this.session_count = n;
+                        this.set_status(format!("127.0.0.1:{port} · 会话 {n} 条"));
+                        this.rebuild_session_rows(cx);
                     });
-                }
-                Err(e) => {
-                    println!("[会话] 拉取失败: {e}");
-                    cx.update(|app| {
-                        let _ = this.update(app, |this, cx| {
-                            this.set_error(format!("拉取会话失败：{e}"));
-                            cx.notify();
-                        });
+                });
+            }
+            Err(e) => {
+                println!("[会话] 拉取失败: {e}");
+                cx.update(|app| {
+                    let _ = this.update(app, |this, cx| {
+                        this.set_error(format!("拉取会话失败：{e}"));
+                        cx.notify();
                     });
-                }
+                });
             }
         })
         .detach();
@@ -209,6 +212,9 @@ impl ClientApp {
                 tasks: self.running_tasks_of(&s.id),
                 awaiting: self.session_awaiting_answer(&s.id),
                 selected: self.current_session.as_deref() == Some(s.id.as_str()),
+                // 归档状态是**视图属性**：整个列表要么全在主列表、要么全在归档
+                // （服务端两个视图互斥返回），所以直接取当前视图标记即可
+                archived: self.session_archived_view,
             });
         }
         let hidden = list.len().saturating_sub(visible);
@@ -936,6 +942,61 @@ impl ClientApp {
         .detach();
     }
 
+    /// 切换左栏视图：主列表 ⇄ 已归档（ADR-061）。
+    ///
+    /// 数据源只有一个（`sessions_data`），切换时**先清空再重拉**：两个视图由服务端
+    /// 互斥返回、不合并，所以切换瞬间列表为空是预期行为（不会出现「归档会话短暂
+    /// 出现在主列表」的错乱）。
+    pub(crate) fn toggle_archived_view(&mut self, cx: &mut Context<Self>) {
+        self.session_archived_view = !self.session_archived_view;
+        self.sessions_shown = 0;
+        self.sessions_data.clear();
+        self.hovered_session = None;
+        self.rebuild_session_rows(cx);
+        self.load_sessions(cx);
+    }
+
+    /// 归档 / 取消归档会话（ADR-061）：`POST` / `DELETE /sessions/{id}/archive`。
+    ///
+    /// 可逆操作，**不走确认框**；成功后从当前视图的列表里移除该行（归档离开主列表、
+    /// 取消归档离开归档视图）。真正的删除仍然走 [`Self::confirm_delete`]。
+    pub(crate) fn set_session_archived(
+        &mut self,
+        id: String,
+        archived: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let port = self.port;
+        cx.spawn(async move |this, cx| {
+            let url = format!("http://{SERVER_HOST}:{port}/api/v1/sessions/{id}/archive");
+            let result = if archived {
+                post_json(url, serde_json::json!({})).await.map(|_| ())
+            } else {
+                delete_json(url).await
+            };
+            match result {
+                Ok(()) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.sessions_data.retain(|s| s.id != id);
+                        this.rebuild_session_rows(cx);
+                        this.set_status(if archived {
+                            "已归档（数据保留，可在「已归档」里找回）".to_string()
+                        } else {
+                            "已取消归档".to_string()
+                        });
+                    });
+                }
+                Err(e) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.set_error(format!("归档操作失败：{e}"));
+                        cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
     /// 确认删除会话（`DELETE /sessions/{id}`）。
     ///
     /// 删除的是当前会话时清空主区（消息 / 统计 / 待办 / 目标），回到「选一个会话」空态。
@@ -1171,10 +1232,12 @@ impl ClientApp {
                 tasks,
                 awaiting,
                 selected,
+                archived,
             } => {
                 // 行内操作按钮要带走 id / 标题（`title` 随后会被 move 进标题节点）
                 let rename_id = id.clone();
                 let delete_id = id.clone();
+                let archive_id = id.clone();
                 let hover_id = id.clone();
                 let delete_title = title.clone();
                 // 悬停才显示行内操作（对齐 Web 版）；容器宽度固定，
@@ -1257,6 +1320,36 @@ impl ClientApp {
                                 .flex_row()
                                 .items_center()
                                 .gap_1()
+                                // 归档 / 取消归档（ADR-061）：**可逆**，所以不走确认框。
+                                // 图标随视图切换：主列表给「归档」、归档视图给「取消归档」。
+                                .child(
+                                    div()
+                                        .id(("archive", ix))
+                                        .size(px(22.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_md()
+                                        .cursor_pointer()
+                                        .child(
+                                            svg()
+                                                .path(if archived {
+                                                    IconName::ArchiveRestore.path()
+                                                } else {
+                                                    IconName::Archive.path()
+                                                })
+                                                .size(px(12.))
+                                                .text_color(rgb(colors::TEXT_TERTIARY())),
+                                        )
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.set_session_archived(
+                                                archive_id.clone(),
+                                                !archived,
+                                                cx,
+                                            );
+                                        })),
+                                )
                                 .child(
                                     div()
                                         .id(("rename", ix))

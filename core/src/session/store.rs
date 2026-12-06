@@ -671,9 +671,29 @@ impl SessionStore {
     ///
     /// ADR-026：子智能体会话（parent_session_id 非空）不进会话列表。
     ///
+    /// ADR-061：**已归档会话不在本列表**（见 [`Self::list_archived_meta`]）。
+    ///
     /// # Errors
     /// * SQLite 查询失败时返回 TianyanError。
     pub async fn list_meta(&self) -> Result<Vec<SessionMeta>, TianyanError> {
+        self.list_meta_filtered(false).await
+    }
+
+    /// 轻量列出**已归档**会话（ADR-061）。
+    ///
+    /// 归档是从主列表消失、但数据完整保留的软删除窗口：用户可在「已归档」视图
+    /// 找回（取消归档即恢复），`storage.session_delete_after_days` 到期后由保留
+    /// 任务物理删除。排序用 `archived_at DESC`——归档视图里「什么时候归档的」
+    /// 才是用户关心的顺序（最后消息时间在那个视图里是次要信息）。
+    ///
+    /// # Errors
+    /// * SQLite 查询失败时返回 TianyanError。
+    pub async fn list_archived_meta(&self) -> Result<Vec<SessionMeta>, TianyanError> {
+        self.list_meta_filtered(true).await
+    }
+
+    /// 列表查询的单一实现（`archived` 只切换谓词与排序键，其余逐字共用）。
+    async fn list_meta_filtered(&self, archived: bool) -> Result<Vec<SessionMeta>, TianyanError> {
         let conn = self.db.lock().await;
         // 第 6 列：会话首条请求的输入 token（`first_request_tokens`）——**缓存列**，
         // 由 `append_message`（首条带用量的 assistant 落库时固化一次）与 `rewrite`
@@ -703,14 +723,25 @@ impl SessionStore {
         // working_directory/updated_at，server 内部只取 session_id）。要条数请看
         // 详情接口（它本来就加载了整条链，`messages.len()` 是白给的）。
         const VISIBLE: &str = "AND m.seq < COALESCE(sm.visible_from_seq, 9223372036854775807)";
+        // 归档过滤（ADR-061）：两个视图互斥——主列表 `archived_at IS NULL`，
+        // 归档视图 `IS NOT NULL`。写成一对字符串而不是把谓词当参数，是因为
+        // SQLite 的 `?N` 无法承载「列/常量谓词」；两半的差别只有这一处。
+        let (archived_pred, order) = if archived {
+            ("sm.archived_at IS NOT NULL", "sm.archived_at DESC")
+        } else {
+            (
+                "sm.archived_at IS NULL",
+                "COALESCE(last_ts, sm.created_at) DESC",
+            )
+        };
         let sql = format!(
             "SELECT sm.session_id, sm.header_json, sm.created_at, \
              (SELECT m.ts FROM session_messages m WHERE m.session_id = sm.session_id {VISIBLE} \
               ORDER BY m.seq DESC LIMIT 1) AS last_ts, \
-             sm.first_request_tokens \
-             FROM session_meta sm WHERE sm.parent_session_id IS NULL \
+             sm.first_request_tokens, sm.archived_at \
+             FROM session_meta sm WHERE sm.parent_session_id IS NULL AND {archived_pred} \
              AND sm.session_id NOT LIKE 'evolution-%' \
-             ORDER BY COALESCE(last_ts, sm.created_at) DESC"
+             ORDER BY {order}"
         );
         let mut stmt = conn
             .prepare(&sql)
@@ -726,22 +757,151 @@ impl SessionStore {
                     r.get::<_, Option<i64>>(3)?,
                     // first_request_tokens：NULL = 无带用量消息（旧数据 / 空会话）
                     r.get::<_, Option<i64>>(4)?,
+                    // archived_at（ADR-061）：NULL = 未归档；epoch 毫秒
+                    r.get::<_, Option<i64>>(5)?,
                 ))
             })
             .map_err(|e| sqlite_error("会话列表查询执行失败", e))?;
         let mut out = Vec::new();
         for row in rows {
-            let (session_id, header_json, created_at, last_message_at, first_request_tokens) =
-                row.map_err(|e| sqlite_error("会话列表行读取失败", e))?;
+            let (
+                session_id,
+                header_json,
+                created_at,
+                last_message_at,
+                first_request_tokens,
+                archived_at,
+            ) = row.map_err(|e| sqlite_error("会话列表行读取失败", e))?;
             out.push(SessionMeta {
                 session_id,
                 header: serde_json::from_str(&header_json).unwrap_or_default(),
                 created_at,
                 last_message_at,
                 first_request_tokens: first_request_tokens.map(|v| v.max(0) as u64),
+                archived_at,
             });
         }
         Ok(out)
+    }
+
+    /// 归档 / 取消归档（幂等；ADR-061）。
+    ///
+    /// **重复归档不刷新时间戳**（`COALESCE(archived_at, ?2)`）：否则保留任务每跑
+    /// 一遍就把「归档满 N 天后删除」的倒计时往后推，归档会话永远删不掉。
+    ///
+    /// # Errors
+    /// * 会话不存在 → `not_found`（与 [`Self::update_header`] 同语义，不静默成功）。
+    pub async fn set_archived(&self, session_id: &str, archived: bool) -> Result<(), TianyanError> {
+        let conn = self.db.lock().await;
+        let changed = if archived {
+            let now = chrono::Utc::now().timestamp_millis();
+            conn.execute(
+                "UPDATE session_meta SET archived_at = COALESCE(archived_at, ?2) \
+                 WHERE session_id = ?1",
+                rusqlite::params![session_id, now],
+            )
+        } else {
+            conn.execute(
+                "UPDATE session_meta SET archived_at = NULL WHERE session_id = ?1",
+                rusqlite::params![session_id],
+            )
+        }
+        .map_err(|e| sqlite_error("会话归档状态写入失败", e))?;
+        if changed == 0 {
+            return Err(TianyanError::not_found(format!(
+                "session: session_store: 会话未找到：{session_id}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// 归档「最后活动早于 `before_ms`」的主会话，返回本次归档的会话 ID（ADR-061）。
+    ///
+    /// 「最后活动」= 最后一条**可见**消息的 ts，无消息时退回 `created_at`
+    /// （与 [`Self::list_meta`] 的排序键同一口径）。只处理未归档的主会话：
+    /// 子智能体会话随主会话走（不单独进列表，也不单独归档）；`evolution-%`
+    /// 是任务内部产物（不在主列表，不该由保留策略管）。
+    ///
+    /// # Errors
+    /// * SQLite 读写失败时返回 TianyanError。
+    pub async fn archive_idle_before(&self, before_ms: i64) -> Result<Vec<String>, TianyanError> {
+        /// 「最后活动时间」子查询（可见性条件必须与列表查询同源，ADR-056）。
+        const LAST_TS: &str = "COALESCE((SELECT m.ts FROM session_messages m \
+             WHERE m.session_id = sm.session_id \
+               AND m.seq < COALESCE(sm.visible_from_seq, 9223372036854775807) \
+             ORDER BY m.seq DESC LIMIT 1), sm.created_at, 0)";
+        let ids: Vec<String> = {
+            let conn = self.db.lock().await;
+            let sql = format!(
+                "SELECT sm.session_id FROM session_meta sm \
+                 WHERE sm.archived_at IS NULL AND sm.parent_session_id IS NULL \
+                   AND sm.session_id NOT LIKE 'evolution-%' \
+                   AND {LAST_TS} < ?1"
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| sqlite_error("待归档会话查询准备失败", e))?;
+            let mapped = stmt
+                .query_map(rusqlite::params![before_ms], |r| r.get::<_, String>(0))
+                .map_err(|e| sqlite_error("待归档会话查询执行失败", e))?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| sqlite_error("待归档会话行读取失败", e))?
+        };
+        if ids.is_empty() {
+            return Ok(ids);
+        }
+        let now = chrono::Utc::now().timestamp_millis();
+        let conn = self.db.lock().await;
+        for id in &ids {
+            conn.execute(
+                "UPDATE session_meta SET archived_at = ?2 \
+                 WHERE session_id = ?1 AND archived_at IS NULL",
+                rusqlite::params![id, now],
+            )
+            .map_err(|e| sqlite_error("会话归档写入失败", e))?;
+        }
+        Ok(ids)
+    }
+
+    /// 物理删除「归档时间早于 `before_ms`」的会话，返回真正删掉的会话 ID（ADR-061）。
+    ///
+    /// 只按**根会话**取候选：子会话由 [`Self::delete`] 的递归级联一并清掉
+    /// （单事务、含 FTS）。逐会话独立事务而不是一个大事务——单会话可能有
+    /// 十几万条消息，长事务会把整个库锁住（删到一半失败也只影响那一个会话，
+    /// 下轮重试）。
+    ///
+    /// # Errors
+    /// * 候选查询失败时返回 TianyanError；**单个**会话删除失败只告警并跳过
+    ///   （返回的列表如实反映删掉了哪些）。
+    pub async fn purge_archived_before(&self, before_ms: i64) -> Result<Vec<String>, TianyanError> {
+        let ids: Vec<String> = {
+            let conn = self.db.lock().await;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT session_id FROM session_meta \
+                     WHERE archived_at IS NOT NULL AND archived_at < ?1 \
+                       AND parent_session_id IS NULL \
+                     ORDER BY archived_at ASC",
+                )
+                .map_err(|e| sqlite_error("待清理会话查询准备失败", e))?;
+            let mapped = stmt
+                .query_map(rusqlite::params![before_ms], |r| r.get::<_, String>(0))
+                .map_err(|e| sqlite_error("待清理会话查询执行失败", e))?;
+            mapped
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| sqlite_error("待清理会话行读取失败", e))?
+        };
+        let mut removed = Vec::with_capacity(ids.len());
+        for id in ids {
+            match self.delete(&id).await {
+                Ok(()) => removed.push(id),
+                Err(e) => {
+                    tracing::warn!(session = %id, error = %e, "会话清理失败（下轮重试）");
+                }
+            }
+        }
+        Ok(removed)
     }
 
     /// 会话是否存在。
@@ -2208,5 +2368,207 @@ mod tests {
             .append_message("s2", &msg("dup", MessageRole::User, "另一会话"))
             .await
             .unwrap();
+    }
+
+    // ── 会话归档与保留（ADR-061）───────────────────────────────────
+
+    /// 用指定 `created_at` 建空会话（无消息 → 「最后活动」取 `created_at`）。
+    async fn create_with_created_at(store: &SessionStore, id: &str, created_ms: i64) {
+        let header = SessionHeader {
+            created_at: chrono::DateTime::from_timestamp_millis(created_ms),
+            ..Default::default()
+        };
+        store.create(id, &header).await.unwrap();
+    }
+
+    /// 归档：从主列表消失、出现在归档视图、取消归档后回到主列表。
+    #[tokio::test]
+    async fn test_archive_hides_from_main_list_and_restores() {
+        let store = make_store().await;
+        store.create("s1", &SessionHeader::default()).await.unwrap();
+        store.create("s2", &SessionHeader::default()).await.unwrap();
+
+        assert_eq!(store.list_meta().await.unwrap().len(), 2);
+        assert!(store.list_archived_meta().await.unwrap().is_empty());
+
+        store.set_archived("s1", true).await.unwrap();
+        let main = store.list_meta().await.unwrap();
+        assert_eq!(main.len(), 1, "归档会话必须从主列表消失");
+        assert_eq!(main[0].session_id, "s2");
+        let archived = store.list_archived_meta().await.unwrap();
+        assert_eq!(archived.len(), 1, "归档视图应只含归档会话");
+        assert_eq!(archived[0].session_id, "s1");
+        assert!(archived[0].archived_at.is_some(), "归档时间必须落库");
+
+        store.set_archived("s1", false).await.unwrap();
+        assert_eq!(
+            store.list_meta().await.unwrap().len(),
+            2,
+            "取消归档应回到主列表"
+        );
+        assert!(store.list_archived_meta().await.unwrap().is_empty());
+    }
+
+    /// 不存在的会话归档 → not_found（不静默成功：否则前端把「没归档」当已归档）。
+    #[tokio::test]
+    async fn test_set_archived_missing_session_is_not_found() {
+        let store = make_store().await;
+        let err = store
+            .set_archived("missing", true)
+            .await
+            .expect_err("不存在的会话应报错");
+        assert!(err.is_not_found(), "错误语义应为 not_found：{err}");
+    }
+
+    /// 重复归档**不刷新**时间戳：否则保留任务每轮都把「归档满 N 天删除」的
+    /// 倒计时推后，归档会话永远删不掉。
+    #[tokio::test]
+    async fn test_repeated_archive_keeps_first_timestamp() {
+        let store = make_store().await;
+        store.create("s1", &SessionHeader::default()).await.unwrap();
+        store.set_archived("s1", true).await.unwrap();
+        assert!(store.list_archived_meta().await.unwrap()[0]
+            .archived_at
+            .is_some());
+
+        // 手工把归档时间推到 10 天前（模拟「归档已久」）；再归档一次不得改动它
+        let past = chrono::Utc::now().timestamp_millis() - 10 * 86_400_000;
+        {
+            let conn = store.db.lock().await;
+            conn.execute(
+                "UPDATE session_meta SET archived_at = ?1 WHERE session_id = 's1'",
+                rusqlite::params![past],
+            )
+            .unwrap();
+        }
+        store.set_archived("s1", true).await.unwrap();
+
+        let readback = store.list_archived_meta().await.unwrap()[0]
+            .archived_at
+            .unwrap();
+        let now = chrono::Utc::now().timestamp_millis();
+        assert!(
+            readback < now - 9 * 86_400_000,
+            "重复归档不得刷新时间戳（读回 {readback}，now {now}）"
+        );
+    }
+
+    /// 自动归档只碰「闲置未归档的主会话」：新鲜的不动、子会话不单独动、
+    /// 演化任务产物不动、已归档的不重复处理。
+    #[tokio::test]
+    async fn test_archive_idle_before_only_touches_idle_unarchived_roots() {
+        let store = make_store().await;
+        let now = chrono::Utc::now().timestamp_millis();
+        let long_ago = now - 200 * 86_400_000;
+
+        create_with_created_at(&store, "s-idle", long_ago).await;
+        create_with_created_at(&store, "s-fresh", now).await;
+        // 子会话（即使很旧也不单独归档——随主会话走）
+        let child_header = SessionHeader {
+            created_at: chrono::DateTime::from_timestamp_millis(long_ago),
+            parent_session_id: Some("s-fresh".to_string()),
+            ..Default::default()
+        };
+        store.create("s-child", &child_header).await.unwrap();
+        // 演化任务产物（不在主列表，也不归保留策略管）
+        create_with_created_at(&store, "evolution-123", long_ago).await;
+        // 已归档（不同轮次重复处理）
+        create_with_created_at(&store, "s-archived", long_ago).await;
+        store.set_archived("s-archived", true).await.unwrap();
+
+        let archived = store
+            .archive_idle_before(now - 90 * 86_400_000)
+            .await
+            .unwrap();
+        assert_eq!(archived, vec!["s-idle".to_string()], "只有闲置主会话被归档");
+
+        let ids: Vec<String> = store
+            .list_archived_meta()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| m.session_id)
+            .collect();
+        assert!(ids.contains(&"s-idle".to_string()));
+        assert!(ids.contains(&"s-archived".to_string()), "原有归档保持不变");
+        assert!(!ids.contains(&"s-fresh".to_string()), "新鲜会话不得归档");
+        assert!(!ids.contains(&"s-child".to_string()), "子会话不单独归档");
+        assert!(
+            !ids.contains(&"evolution-123".to_string()),
+            "演化产物不进保留策略"
+        );
+    }
+
+    /// 删除只清「归档过期」的会话，且**级联**子会话；未到期的归档必须留着。
+    #[tokio::test]
+    async fn test_purge_archived_before_deletes_expired_with_cascade() {
+        let store = make_store().await;
+        let now = chrono::Utc::now().timestamp_millis();
+
+        store
+            .create("s-root", &SessionHeader::default())
+            .await
+            .unwrap();
+        store
+            .append_message("s-root", &msg("m1", MessageRole::User, "根会话"))
+            .await
+            .unwrap();
+        let child_header = SessionHeader {
+            parent_session_id: Some("s-root".to_string()),
+            ..Default::default()
+        };
+        store.create("s-child", &child_header).await.unwrap();
+        store
+            .append_message("s-child", &msg("m2", MessageRole::User, "子会话"))
+            .await
+            .unwrap();
+        // 归档但未到期
+        store
+            .create("s-recent", &SessionHeader::default())
+            .await
+            .unwrap();
+        store.set_archived("s-recent", true).await.unwrap();
+
+        store.set_archived("s-root", true).await.unwrap();
+        let past = now - 200 * 86_400_000;
+        {
+            let conn = store.db.lock().await;
+            conn.execute(
+                "UPDATE session_meta SET archived_at = ?1 WHERE session_id = 's-root'",
+                rusqlite::params![past],
+            )
+            .unwrap();
+        }
+
+        let removed = store
+            .purge_archived_before(now - 180 * 86_400_000)
+            .await
+            .unwrap();
+        assert_eq!(removed, vec!["s-root".to_string()]);
+
+        assert!(
+            store.load("s-root").await.unwrap().is_none(),
+            "归档过期的根会话应被物理删除"
+        );
+        assert!(
+            store.load("s-child").await.unwrap().is_none(),
+            "子会话必须级联删除"
+        );
+        assert!(
+            store.load("s-recent").await.unwrap().is_some(),
+            "未到期的归档会话必须保留"
+        );
+    }
+
+    /// 未归档的会话永不被删除（删除只认 `archived_at`，不认「老」）。
+    #[tokio::test]
+    async fn test_purge_never_touches_unarchived_sessions() {
+        let store = make_store().await;
+        let now = chrono::Utc::now().timestamp_millis();
+        create_with_created_at(&store, "s-old-but-live", now - 1000 * 86_400_000).await;
+
+        let removed = store.purge_archived_before(now).await.unwrap();
+        assert!(removed.is_empty(), "未归档的会话不得被 purge 删除");
+        assert!(store.exists("s-old-but-live").await.unwrap());
     }
 }
