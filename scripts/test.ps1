@@ -49,6 +49,14 @@ function Test-Lint {
     Write-Host "  - 工具目录 freshness 校验 (A3)..."
     & "$PSScriptRoot\gen-tool-catalog.ps1" -Check
     if ($LASTEXITCODE -ne 0) { throw "工具目录已漂移，请运行 scripts/gen-tool-catalog.ps1" }
+
+    # 依赖铁律（ADR-049）：插件只依赖 core、插件零互赖、core/server 不认识能力插件。
+    # 此前只靠人肉——一次「顺手加个依赖」就能让拆包收益静默回吐。
+    Write-Host "  - 插件依赖铁律校验..."
+    $py = if (Get-Command python -ErrorAction SilentlyContinue) { "python" } else { "python3" }
+    & $py "$PSScriptRoot\check-plugin-deps.py"
+    if ($LASTEXITCODE -ne 0) { throw "插件依赖违反 ADR-049 铁律（见上方输出）" }
+
     # 产品版本多处副本的钉死点：主 workspace / gui-native / MSI 清单。
     # 实测漂过一次（主 workspace 1.0.1 与 GUI 1.1.0 并存 →「关于」页与 /health 各报一个号）。
     Write-Host "  - 产品版本一致性校验..."

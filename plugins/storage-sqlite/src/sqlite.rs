@@ -50,11 +50,12 @@ impl SqliteBackend {
         Self { db }
     }
 
-    // ── VFS 表扩展 Schema ─────────────────────────────────────────────────
-    //   在现有 init_all_schemas 基础上追加 vfs_entries 表。
-    //   如果 SqliteDb 尚未包含此表，调用此方法。
-
-    /// 确保 vfs_entries 表存在。
+    /// 确保 `vfs_entries` 表存在（历史兼容 + 插件独立使用兜底）。
+    ///
+    /// **单一事实源是 core 的 `SCHEMA_SQL` + 版本化迁移**（ADR-060）：`initialize()`
+    /// 会先调 `Database::init_schemas()`，这里只兜底「插件被单独使用」的场景。
+    /// 此前 relations / aliases / entities 的 DDL 在 core 与插件各写一份，改一处
+    /// 漏一处（本次改造前实际发生过）。
     pub async fn ensure_schema(&self) -> Result<()> {
         let conn = self.db.lock().await;
         conn.execute_batch(
@@ -69,52 +70,7 @@ impl SqliteBackend {
                 importance       REAL NOT NULL DEFAULT 0.5,
                 access_count     INTEGER NOT NULL DEFAULT 0,
                 last_accessed    TEXT
-            );
-            -- 关系派生索引（ADR-058）：可重建，不是内容权威（内容在 vfs_entries）。
-            CREATE TABLE IF NOT EXISTS vfs_relations (
-                from_uri    TEXT    NOT NULL,
-                to_uri      TEXT    NOT NULL,
-                kind        TEXT    NOT NULL,
-                weight      REAL    NOT NULL DEFAULT 1.0,
-                occurrences INTEGER NOT NULL DEFAULT 1,
-                evidence    TEXT,
-                updated_at  TEXT    NOT NULL DEFAULT (datetime('now')),
-                PRIMARY KEY (from_uri, to_uri, kind)
-            );
-            CREATE INDEX IF NOT EXISTS idx_vfs_relations_from ON vfs_relations(from_uri, kind);
-            CREATE INDEX IF NOT EXISTS idx_vfs_relations_to ON vfs_relations(to_uri, kind);
-            CREATE TABLE IF NOT EXISTS vfs_aliases (
-                old_uri  TEXT PRIMARY KEY,
-                new_uri  TEXT NOT NULL,
-                moved_at TEXT NOT NULL DEFAULT (datetime('now'))
-            );
-            CREATE INDEX IF NOT EXISTS idx_vfs_aliases_new ON vfs_aliases(new_uri);
-            CREATE TABLE IF NOT EXISTS vfs_entities (
-                id         TEXT PRIMARY KEY,
-                kind       TEXT NOT NULL DEFAULT 'other',
-                name       TEXT NOT NULL,
-                aliases    TEXT NOT NULL DEFAULT '[]',
-                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-            );
-            CREATE TABLE IF NOT EXISTS vfs_entry_entities (
-                uri        TEXT NOT NULL,
-                entity_id  TEXT NOT NULL,
-                salience   REAL NOT NULL DEFAULT 1.0,
-                updated_at TEXT NOT NULL DEFAULT (datetime('now')),
-                PRIMARY KEY (uri, entity_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_vfs_entry_entities_entity ON vfs_entry_entities(entity_id);
-            CREATE TABLE IF NOT EXISTS vfs_facts (
-                id         INTEGER PRIMARY KEY AUTOINCREMENT,
-                subject    TEXT NOT NULL,
-                predicate  TEXT NOT NULL,
-                object     TEXT NOT NULL,
-                source_uri TEXT NOT NULL,
-                confidence REAL NOT NULL DEFAULT 0.6,
-                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
-            );
-            CREATE INDEX IF NOT EXISTS idx_vfs_facts_source ON vfs_facts(source_uri);
-            CREATE INDEX IF NOT EXISTS idx_vfs_facts_subject ON vfs_facts(subject, predicate);",
+            );",
         )
         .map_err(|e| TianyanError::Custom(format!("存储后端错误：创建 vfs_entries 表失败: {e}")))?;
         Ok(())
@@ -123,8 +79,10 @@ impl SqliteBackend {
 
 #[async_trait]
 impl StorageBackend for SqliteBackend {
-    /// 初始化 SQLite VFS 后端，确保 vfs_entries 表存在。
+    /// 初始化 SQLite VFS 后端：先跑 core 的 schema + 版本化迁移（单一事实源），
+    /// 再兜底 `vfs_entries`（插件被单独使用时）。
     async fn initialize(&self) -> Result<()> {
+        self.db.init_schemas().await?;
         self.ensure_schema().await?;
         tracing::info!("SQLite VFS 后端已初始化");
         Ok(())
@@ -803,6 +761,19 @@ impl StorageBackend for SqliteBackend {
         }
 
         Ok(overview)
+    }
+
+    /// 该条目是否已有结构（实体关联）。
+    async fn has_structure(&self, uri: &str) -> Result<bool> {
+        let conn = self.db.lock().await;
+        let exists: i64 = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM vfs_entry_entities WHERE uri = ?1)",
+                rusqlite::params![uri],
+                |r| r.get(0),
+            )
+            .map_err(|e| TianyanError::Custom(format!("存储后端错误：检查结构存在性失败: {e}")))?;
+        Ok(exists != 0)
     }
 
     /// 多跳关系切片：递归 CTE 求节点与距离，再取两端都在集合内的边。

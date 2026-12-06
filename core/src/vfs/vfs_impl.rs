@@ -650,6 +650,11 @@ impl VirtualFileSystem for VirtualFileSystemImpl {
         self.storage.structure_overview(max_items).await
     }
 
+    /// 是否已有结构：委托后端（文件后端无结构表 → false）。
+    async fn has_structure(&self, uri: &str) -> Result<bool> {
+        self.storage.has_structure(uri).await
+    }
+
     /// 记录一次使用：读回条目元数据、累加计数后写回。
     ///
     /// 走 `read_entry` + `write_entry` 而不是新增 storage trait 方法——低频（每次注入

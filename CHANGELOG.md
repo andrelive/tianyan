@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **结构层补齐机制**（ADR-059 §6）：摘要齐全但**没有任何实体关联**且正文 ≥400 字节的条目，
+  下一轮扫描会走「只补结构」分支（不重生成摘要）；抽取/写入失败不记 processed，下轮重试。
+  此前短内容跳过与结构写入失败都会让条目**永久无结构**。
+- **Schema 版本化迁移**（ADR-060）：新增 `schema_migrations` 台账与有序 `MIGRATIONS`
+  列表（`SCHEMA_SQL` 为 v1 基线），未来的加列/加索引不再往 init 函数里堆
+  「PRAGMA 探测 + ALTER」补丁；插件 `ensure_schema` 只兜底 `vfs_entries`，
+  DDL 收敛到 core 单一事实源。
+- **插件依赖铁律 CI 校验**（`scripts/check-plugin-deps.py`，接入 `test.ps1 lint`）：
+  插件 `[dependencies]` 只允许 core 与 `provider-client`；core / server 不得直接依赖
+  能力插件。此前只靠人肉，一次「顺手加个依赖」就能让拆包收益静默回吐。
 
 - **结构层：实体 / 事实 / 共享实体弱边**（ADR-059）：摘要任务对长内容改为**一次调用**
   同时产出 L0 摘要与 `entities` / `facts`（新增 `generate_structured`，失败降级为纯摘要）；

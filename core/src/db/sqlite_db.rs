@@ -279,12 +279,55 @@ impl SqliteDb {
             }
         }
         conn.execute_batch(SCHEMA_SQL)?;
+        apply_versioned_migrations(&conn)?;
         // 幂等迁移：`idx_session_messages_msgid` 升级为 UNIQUE（见函数文档）。
         // 必须在 SCHEMA_SQL 之后：它要读 `sqlite_master` 里实际建成的索引定义
         // （`CREATE UNIQUE INDEX IF NOT EXISTS` 对**已存在的同名普通索引**会短路）。
         ensure_msgid_unique_index(&conn)?;
         Ok(())
     }
+}
+
+/// 有序版本化迁移（ADR-060）。
+///
+/// `SCHEMA_SQL` 是 **v1 基线**（全部 `IF NOT EXISTS`，新库与旧库都能跑）；基线之后
+/// 的 schema 变更只加在本列表，不再往 [`SqliteDb::init_all_schemas_inner`] 里堆
+/// 「PRAGMA table_info 探测 + ALTER」的历史补丁。
+///
+/// 约定：
+/// - 版本号从 2 起，单调递增，**只增不改**（已应用的条目不得修改 SQL）；
+/// - 每条 SQL 必须幂等或可重入（迁移可能因进程崩溃在中途中断，下次重跑）；
+/// - 应用成功后写入 `schema_migrations`，失败则整体返回错误（服务起不来好过带着
+///   半截 schema 跑）。
+const MIGRATIONS: &[(u32, &str)] = &[
+    // 示例（未来加列/加索引时照此追加）：
+    // (2, "ALTER TABLE session_meta ADD COLUMN example_col TEXT"),
+];
+
+/// 应用 `MIGRATIONS` 里尚未执行的迁移，并记录版本。
+fn apply_versioned_migrations(conn: &Connection) -> Result<(), rusqlite::Error> {
+    // 基线版本固定为 1：SCHEMA_SQL 已执行过即视为已应用（幂等，不重复记录）。
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_migrations(version, applied_at) VALUES(1, datetime('now'))",
+        [],
+    )?;
+    let current: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+        [],
+        |r| r.get(0),
+    )?;
+    for (version, sql) in MIGRATIONS {
+        if i64::from(*version) <= current {
+            continue;
+        }
+        conn.execute_batch(sql)?;
+        conn.execute(
+            "INSERT INTO schema_migrations(version, applied_at) VALUES(?1, datetime('now'))",
+            rusqlite::params![version],
+        )?;
+        tracing::info!(version, "db: schema 迁移已应用");
+    }
+    Ok(())
 }
 
 /// 把 `idx_session_messages_msgid` 升级为 UNIQUE（幂等；失败降级 + 告警）。
@@ -340,6 +383,14 @@ fn ensure_msgid_unique_index(conn: &Connection) -> Result<(), rusqlite::Error> {
 
 /// 统一的数据库 Schema。
 const SCHEMA_SQL: &str = "
+    -- 版本化迁移台账（ADR-060）：SCHEMA_SQL 是 v1 基线（幂等），之后的 schema
+    -- 变更走 `MIGRATIONS` 有序列表 + 本表记录，避免继续往 init 函数里堆
+    -- 「PRAGMA table_info 探测 + ALTER」的历史补丁。
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+        version    INTEGER PRIMARY KEY,
+        applied_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
     -- 技能调用统计
     CREATE TABLE IF NOT EXISTS skill_calls (
         id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -602,6 +653,31 @@ mod lock_tests {
         let probe = dir.path().join("t2.db");
         std::fs::rename(&db_path, &probe).unwrap();
         std::fs::rename(&probe, &db_path).unwrap();
+    }
+
+    /// 版本化迁移（ADR-060）：基线版本记录为 1，重复初始化幂等。
+    #[tokio::test]
+    async fn test_schema_migrations_records_baseline_and_is_idempotent() {
+        let db = SqliteDb::open_in_memory().unwrap();
+        db.init_all_schemas().await.unwrap();
+        {
+            let conn = db.lock().await;
+            let version: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(version, 1, "SCHEMA_SQL 基线应记录为版本 1");
+        }
+        // 幂等：重复初始化不报错，也不重复记录基线
+        db.init_all_schemas().await.unwrap();
+        let conn = db.lock().await;
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "重复初始化不应重复记录基线：{count}");
     }
 
     /// 回归（0.2.6 首版 bug）：旧库 session_meta 表无 parent_session_id 列时，

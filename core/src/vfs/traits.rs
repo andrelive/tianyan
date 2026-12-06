@@ -237,6 +237,11 @@ pub trait VirtualFileSystem: VfsCore + ContentStore + VfsSearch {
     async fn structure_overview(&self, _max_items: usize) -> Result<super::StructureOverview> {
         Ok(super::StructureOverview::default())
     }
+
+    /// 该条目是否已有结构（实体关联）。
+    async fn has_structure(&self, _uri: &str) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// 向量-内容对账统计（T1-18）。

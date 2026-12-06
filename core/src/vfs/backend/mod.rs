@@ -142,6 +142,15 @@ pub trait StorageBackend: Send + Sync {
     async fn structure_overview(&self, _max_items: usize) -> Result<crate::vfs::StructureOverview> {
         Ok(crate::vfs::StructureOverview::default())
     }
+
+    /// 该条目是否已有结构（实体关联）。
+    ///
+    /// 摘要任务据此判断「摘要齐全但结构缺失」的条目要不要补结构——没有这条判据，
+    /// 短内容跳过与结构写入失败都会让条目**永久无结构**（摘要齐全后
+    /// `needs_summary` 不再返回 true）。
+    async fn has_structure(&self, _uri: &str) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// 共享 SQLite 连接（VFS 与 UsageStats 共用，ADR-005 单连接）。

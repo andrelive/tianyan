@@ -16,6 +16,14 @@ use tianyan::vfs::{ContextEntry, ABSTRACT_TOKEN_LIMIT};
 /// 已处理 URI 缓存的最大容量，超过后清理最旧的记录防止内存泄漏。
 const PROCESSED_CACHE_LIMIT: usize = 10000;
 
+/// 「值得抽结构」的最小正文字节数（ADR-059 补齐机制）。
+///
+/// 与 [`ABSTRACT_TOKEN_LIMIT`] 的 token 阈值大致对齐（中文约 1.5 字节/token，
+/// 400 字节 ≈ 260 token），但**按字节判**是为了在扫描阶段不读正文
+/// （`get_all_content_metadata` 已给 size）。短内容仍跳过结构抽取——保住
+/// 「短内容零 LLM 调用」的契约。
+const STRUCTURE_MIN_BYTES: usize = 400;
+
 /// 摘要生成任务。
 ///
 /// 扫描 VFS 中缺少摘要的内容并自动生成摘要。
@@ -163,6 +171,15 @@ impl SummaryTask {
             }
         }
 
+        // 结构补齐（ADR-059）：摘要齐全、内容未变，但**没有任何实体关联**且正文够长
+        // → 需要补结构（只补结构，不重生成摘要）。没有这条判据，短内容跳过与结构
+        // 写入失败都会让条目永久无结构——摘要齐全后本函数不再返回 true。
+        if detail_meta.size >= STRUCTURE_MIN_BYTES as u64
+            && !ctx.vfs.has_structure(entry.metadata.uri.as_str()).await?
+        {
+            return Ok(true);
+        }
+
         // 摘要齐全且内容未变：processed 缓存防重复处理
         let uri_str = entry.metadata.uri.to_string();
         let is_processed = {
@@ -178,12 +195,78 @@ impl SummaryTask {
         Ok(false)
     }
 
+    /// 摘要是否已齐全且不过期（Detail 不比摘要新）。
+    ///
+    /// 与 [`Self::needs_summary`] 的前两条判据同源：缺层、或 Detail 更新 → 未齐。
+    async fn summary_is_fresh(
+        &self,
+        ctx: &TaskContext,
+        uri: &TianyanUri,
+    ) -> tianyan::common::error::Result<bool> {
+        let metadata = ctx.vfs.get_all_content_metadata(uri).await?;
+        let Some(detail) = metadata.get(&ContentLevel::Detail) else {
+            return Ok(false);
+        };
+        let (Some(abstract_meta), Some(overview_meta)) = (
+            metadata.get(&ContentLevel::Abstract),
+            metadata.get(&ContentLevel::Overview),
+        ) else {
+            return Ok(false);
+        };
+        Ok(!(detail.updated_at > abstract_meta.updated_at
+            || detail.updated_at > overview_meta.updated_at))
+    }
+
+    /// 只补结构：读正文 → 一次调用抽实体/事实 → 覆盖写。
+    ///
+    /// - 短内容（< [`STRUCTURE_MIN_BYTES`]）：直接记 processed，保住「短内容零 LLM
+    ///   调用」的契约，不反复进队列；
+    /// - 抽取或写入失败：**不记 processed**，下一轮扫描会再次命中（否则条目永久无结构）。
+    async fn fill_structure_only(
+        &self,
+        ctx: &TaskContext,
+        uri: &TianyanUri,
+    ) -> tianyan::common::error::Result<()> {
+        let detail_content = ctx.vfs.read_content(uri, ContentLevel::Detail).await?;
+        if detail_content.len() < STRUCTURE_MIN_BYTES {
+            self.record_processed(uri.as_str()).await;
+            return Ok(());
+        }
+        match ctx
+            .summary_engine
+            .generate_structured(&detail_content)
+            .await
+        {
+            Ok(structured) => {
+                if let Err(e) = ctx
+                    .vfs
+                    .replace_structure(uri.as_str(), &structured.entities, &structured.facts)
+                    .await
+                {
+                    tracing::warn!(uri = %uri, error = %e, "结构补齐写入失败，下轮重试");
+                    return Ok(());
+                }
+                self.record_processed(uri.as_str()).await;
+                tracing::info!("结构补齐完成：{}", uri);
+                Ok(())
+            }
+            Err(e) => {
+                tracing::warn!(uri = %uri, error = %e, "结构补齐抽取失败，下轮重试");
+                Ok(())
+            }
+        }
+    }
+
     /// 处理单个 URI。
     async fn process_uri(
         &self,
         ctx: &TaskContext,
         uri: &TianyanUri,
     ) -> tianyan::common::error::Result<()> {
+        // 摘要已齐全且未过期 → 只补结构（不重生成摘要/向量）。
+        if self.summary_is_fresh(ctx, uri).await? {
+            return self.fill_structure_only(ctx, uri).await;
+        }
         // 读取 Detail 内容
         let detail_content = ctx
             .vfs
@@ -247,15 +330,16 @@ impl SummaryTask {
         ctx.vfs.write_abstract(uri, &abstract_content).await?;
         ctx.vfs.write_overview(uri, &overview_content).await?;
 
-        // 结构写入（提交点之后）：实体/事实是派生索引，失败只告警——摘要与向量
-        // 已经落地，下一轮扫描不会因此重跑整个条目。
+        // 结构写入（提交点之后）：实体/事实是派生索引，失败不回滚摘要——但**不记
+        // processed**，让下一轮扫描命中「摘要齐全 + 无结构」并走只补结构分支重试。
         if let Some(s) = structured {
             if let Err(e) = ctx
                 .vfs
                 .replace_structure(uri.as_str(), &s.entities, &s.facts)
                 .await
             {
-                tracing::warn!(uri = %uri, error = %e, "结构写入失败（不影响摘要）");
+                tracing::warn!(uri = %uri, error = %e, "结构写入失败（摘要已落库，下轮补结构）");
+                return Ok(());
             }
         }
 
@@ -461,6 +545,58 @@ mod tests {
             overview_content, content,
             "短中文应全文直接作为 L1 Overview"
         );
+    }
+
+    /// 结构补齐（ADR-059）：摘要已齐全但无结构的长内容 → 只补结构（再调一次 LLM）。
+    #[tokio::test]
+    async fn test_structure_backfill_when_summary_fresh_but_no_structure() {
+        let content = long_chinese();
+        let mut chat = MockChatService::new();
+        chat.expect_chat_completion().times(1).returning(|_| {
+            Ok(mock_chat_response(
+                r#"{"abstract":"不应覆盖已有摘要","entities":[{"name":"实体B","kind":"concept"}],"facts":[]}"#,
+            ))
+        });
+        let vfs = Arc::new(MockVfs::new());
+        let uri = TianyanUri::new(ContextNamespace::Knowledge, vec!["backfill".into()]);
+        vfs.set_content(&uri, ContentLevel::Detail, &content);
+        // 模拟「摘要早已生成且内容未变」
+        vfs.set_content(&uri, ContentLevel::Abstract, "既有摘要");
+        vfs.set_content(&uri, ContentLevel::Overview, "既有概览");
+        vfs.add_content_metadata(&uri, ContentLevel::Detail);
+        vfs.add_content_metadata(&uri, ContentLevel::Abstract);
+        vfs.add_content_metadata(&uri, ContentLevel::Overview);
+        let ctx = make_context(vfs, chat);
+
+        SummaryTask::new().process_uri(&ctx, &uri).await.unwrap();
+
+        // 既有摘要不得被补结构调用覆盖（只写结构）
+        let abstract_content = ctx
+            .vfs
+            .read_content(&uri, ContentLevel::Abstract)
+            .await
+            .unwrap();
+        assert_eq!(abstract_content, "既有摘要", "补结构不应改写摘要");
+    }
+
+    /// 短内容 + 摘要已齐：补结构分支也必须零 LLM 调用（守住既有契约）。
+    #[tokio::test]
+    async fn test_short_content_with_fresh_summary_skips_structure_llm() {
+        let content = short_chinese();
+        // 不设期望：任何 chat 调用都会让 mockall panic
+        let chat = MockChatService::new();
+        let vfs = Arc::new(MockVfs::new());
+        let uri = TianyanUri::new(ContextNamespace::Knowledge, vec!["short-fresh".into()]);
+        vfs.set_content(&uri, ContentLevel::Detail, &content);
+        vfs.set_content(&uri, ContentLevel::Abstract, "既有摘要");
+        vfs.set_content(&uri, ContentLevel::Overview, "既有概览");
+        vfs.add_content_metadata(&uri, ContentLevel::Detail);
+        vfs.add_content_metadata(&uri, ContentLevel::Abstract);
+        vfs.add_content_metadata(&uri, ContentLevel::Overview);
+        let ctx = make_context(vfs, chat);
+
+        SummaryTask::new().process_uri(&ctx, &uri).await.unwrap();
+        assert!(content.len() < 400, "前置：短内容应低于结构抽取的字节阈值");
     }
 
     /// 长内容 + 结构化输出：一次调用同时拿到摘要与实体（ADR-059）。
