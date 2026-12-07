@@ -128,6 +128,10 @@ impl ClientApp {
                         first_request_tokens: s
                             .get("first_request_tokens")
                             .and_then(|v| v.as_u64()),
+                        archived_at: s
+                            .get("archived_at")
+                            .and_then(|v| v.as_str())
+                            .map(|t| t.to_string()),
                     })
                     .collect();
                 let n = rows.len();
@@ -136,7 +140,14 @@ impl ClientApp {
                     let _ = this.update(app, |this, cx| {
                         this.sessions_data = rows;
                         this.session_count = n;
-                        this.set_status(format!("127.0.0.1:{port} · 会话 {n} 条"));
+                        // 状态栏文案跟随视图：归档视图里说「会话 N 条」会让人以为
+                        // 主列表只剩 N 条（ADR-061 两个视图互斥）。
+                        let label = if this.session_archived_view {
+                            "已归档"
+                        } else {
+                            "会话"
+                        };
+                        this.set_status(format!("127.0.0.1:{port} · {label} {n} 条"));
                         this.rebuild_session_rows(cx);
                     });
                 });
@@ -208,7 +219,17 @@ impl ClientApp {
                 } else {
                     Some(group_label(&s.working_directory))
                 },
-                meta: format_relative(&s.updated_at),
+                // 副行时间：主列表 = 最后消息时间；归档视图 = **归档时间**
+                // （服务端该视图按 `archived_at DESC` 排序，显示最后消息时间
+                // 会得到一个「按时间排却不按显示时间排」的列表）。
+                meta: if self.session_archived_view {
+                    s.archived_at
+                        .as_deref()
+                        .map(|t| format!("归档于 {}", format_relative(t)))
+                        .unwrap_or_else(|| format_relative(&s.updated_at))
+                } else {
+                    format_relative(&s.updated_at)
+                },
                 tasks: self.running_tasks_of(&s.id),
                 awaiting: self.session_awaiting_answer(&s.id),
                 selected: self.current_session.as_deref() == Some(s.id.as_str()),

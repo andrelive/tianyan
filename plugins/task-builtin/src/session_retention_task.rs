@@ -84,6 +84,21 @@ impl TaskHandler for SessionRetentionTask {
             return TaskResult::skipped("auto_cleanup 已关闭（用户关闭了自动清理）");
         }
 
+        // 运行期防御：`StorageConfig::validate` 会拒绝「删除阈值 ≤ 归档阈值」，
+        // 但用户手改 TOML 可以绕过 HTTP 校验。这里直接判并跳过——「一归档就删」
+        // 等于没有软删除窗口，宁可这一轮什么都不做，也不要把归档变成删除。
+        if self.delete_after_days > 0 && self.delete_after_days <= self.archive_after_days {
+            tracing::warn!(
+                archive_days = self.archive_after_days,
+                delete_days = self.delete_after_days,
+                "会话保留：删除阈值不大于归档阈值，本轮跳过（归档窗口为 0）"
+            );
+            return TaskResult::skipped(format!(
+                "配置异常：删除阈值（{} 天）不大于归档阈值（{} 天）",
+                self.delete_after_days, self.archive_after_days
+            ));
+        }
+
         // ── 归档（软删除）───────────────────────────────────────────
         let mut archived = 0usize;
         if self.archive_after_days > 0 {
@@ -317,5 +332,28 @@ mod tests {
         assert!(!result.success, "归档失败必须上报失败");
         let err = result.error.map(|e| e.to_string()).unwrap_or_default();
         assert!(err.contains("归档失败"), "错误消息应说明阶段：{err}");
+    }
+
+    /// 手改 TOML 绕过配置校验时（删除阈值 ≤ 归档阈值）→ 本轮直接跳过，
+    /// 不能「一归档就被下一轮删掉」。
+    #[tokio::test]
+    async fn test_misconfigured_thresholds_skip_everything() {
+        let manager = RecordingManager::new(&["s1"], &["s2"]);
+        // 删除阈值 = 归档阈值：归档窗口为 0
+        let task = SessionRetentionTask::new(manager.clone(), None, &config_with(true, 90, 90));
+        let result = task.execute(&ctx()).await;
+
+        assert!(result.success, "配置异常是跳过而非失败");
+        assert!(
+            result
+                .skipped
+                .as_deref()
+                .unwrap_or_default()
+                .contains("不大于归档阈值"),
+            "应说明跳过原因：{:?}",
+            result.skipped
+        );
+        assert_eq!(manager.archive_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(manager.purge_calls.load(Ordering::SeqCst), 0);
     }
 }

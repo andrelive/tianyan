@@ -1187,6 +1187,19 @@ impl ClientApp {
                 self.sessions_shown = 0;
                 self.rebuild_session_rows(cx);
             }
+            // 归档 / 取消归档（ADR-061）：与行内归档按钮调用**同一个方法**
+            // （按钮回调只多一步「从行数据取 id」），满足 ADR-052 的「动作复用真实路径」。
+            "archive_session" => {
+                let id = arg_str(cmd, "id")?;
+                // 缺省 true = 归档；显式 `false` = 取消归档
+                let archived = cmd
+                    .get("archived")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                self.set_session_archived(id, archived, cx);
+            }
+            // 左栏「已归档 / 返回会话列表」入口的同一个方法
+            "toggle_archived_view" => self.toggle_archived_view(cx),
             // ---- 目录选择器 ----
             "open_picker" => {
                 let target = match arg_str(cmd, "target")?.as_str() {

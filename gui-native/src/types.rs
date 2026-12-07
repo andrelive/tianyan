@@ -435,6 +435,11 @@ pub(crate) struct SessionRow {
     /// 压缩摘要消息的 `prompt_tokens` 是压缩请求的输入（≈ 压缩前上下文），
     /// 压缩后占用只能估：基线 + 摘要输出。见 `ClientApp::ctx_usage()`。
     pub(crate) first_request_tokens: Option<u64>,
+    /// 归档时间（RFC3339；`None` = 未归档，ADR-061）。
+    ///
+    /// 「已归档」视图按它排序（服务端口径），所以副行也必须显示它——显示最后
+    /// 消息时间会得到一个「按时间排却不按显示时间排」的列表。
+    pub(crate) archived_at: Option<String>,
 }
 
 /// 左栏的一行 —— **会话行 / 「查看更多」行**。

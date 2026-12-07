@@ -196,3 +196,4 @@ core/src/agent/tool_registry/mod.rs        # DynamicToolExecutor（仅 trait 定
 - `ContentLevel` 属契约（VFS 三层的入参）；而 `truncate`（截断）属工具，**语义与字节操作分家**。
 
 > 小计：契约面 2,633 行 / 工具面 1,389 行 ≈ 4,022 行（`common` 文件口径 4,040 行，差额为测试与空行）。
+| 14 | `SessionManager` | `core/src/session/manager.rs:19` | kernel-api | 循环（每轮读写会话）；含归档生命周期方法（ADR-061，**默认实现降级**——测试替身不必实现） |
