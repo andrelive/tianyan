@@ -252,6 +252,7 @@ Harness 工程（外部资料整理，非天演机制）→ [`docs/reference/har
 ## 常见陷阱
 
 - `tianyan` 和 `tianyan-core` 是同一个包（lib name: `tianyan`），导入用 `tianyan::...`
+- **本地出包不升版本号**（用户已反复纠正过，别再犯）：改完代码直接用**当前版本号**重新构建 MSI 并安装即可——`gui-native/installer/tianyan.wxs` 固定开着 `AllowSameVersionUpgrades="yes"`，同版本重新构建走 MajorUpgrade 序（先卸旧、再装新），ARP 恒单条目，实测 3.3 秒；不开则报 1638（WiX 每次 build 生成新 ProductCode，MSI 把「同版本 + 不同 ProductCode」判成另一个产品）。**不要因为「同版本号不同内容」建议升版本**：版本号只在真发布（推 `v*` tag）时才动。出处：`docs/operations/release-msi.md` §2.1（含实测表与 1638 成因）
 - **`plugins/storage-sqlite/src/{sqlite,local}.rs`、`plugins/policy-approval/src/workflow.rs`、`plugins/policy-context/src/context/**` 内禁止 `crate::…`**（只允许 `tianyan::…`；`policy-context` 额外允许 `crate::context::…`，它自己的模块树，详见其 crate 文档）：core 单测以 `#[cfg(test)] #[path]` **同源包含**这些文件（dev-dep 会让 core 编译两份 → `StorageBackend`/`ApprovalGate`/`ContextPort` 等 trait 出现两个不兼容实例，实测 22 处 E0308/E0277）。写 `crate::` 时它解析到 core 而非插件，报错位置完全不相干。改文件布局须同步 `core/src/vfs/backend/mod.rs`、`core/src/executor/approval/mod.rs` 与 `core/src/context/mod.rs` 的 `#[path]`
   （provider 三件套**不在此列**：它们的测试随文件整体迁移，core 里没有残留的单测需要同源包含，见 ADR-049 期 2 序 6；`plugins/tool-pipeline/src/**` 同此：观测/落盘/目录的测试全部随迁，core 无 `#[path]` 引用）
 - **dev-dependency 环是允许的，别和上一条混为一谈**：`server --dev--> tianyan-assembly --> server`（集成测试用 `tianyan_assembly::policies()`，而 assembly 依赖 server 取 `AssemblyServices` 与 10 个插槽类型别名）。Cargo 允许：dev-dep 不参与**构建**图的环检测，测试目标的依赖图里 server lib 只编一份。与 `#[path]` 同源包含的区别：那里同一批源文件被编进**两个** crate（trait 出现两个不兼容实例），这里是两个独立 crate 的正常依赖。代价：`cargo test -p tianyan-server` 会连带编译 LanceDB 链（首次变慢，换来「9 个工厂只有一份实现」）
