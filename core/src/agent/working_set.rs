@@ -264,6 +264,27 @@ impl SessionWorkingSet {
         Ok(())
     }
 
+    /// 固化「本轮实际生效」的会话级模型选择（不存在则创建会话行）。
+    ///
+    /// 为什么单独一个方法而不是让调用方自己 `update_header`：会话行可能**尚未落库**
+    /// —— 首轮就是这种情形（模型/思考强度在第一轮就已确定，而 `session_meta` 要等
+    /// 第一条消息写入才出现）。`update_header` 走纯 UPDATE，这里会对不存在的行返回
+    /// not_found，用户的选择就只留在内存里（重启回落 default）。
+    ///
+    /// 值未变化时**不写**：`update_header` 会落库并可能触发前缀快照同步，值没变时
+    /// 不该产生写放大（每轮都会调用一次）。
+    pub async fn upsert_model_selection(
+        &self,
+        selection: crate::session::types::SessionModelSelection,
+    ) -> Result<()> {
+        let mut h = self.header.write().await;
+        if h.model_selection.as_ref() == Some(&selection) {
+            return Ok(());
+        }
+        h.model_selection = Some(selection);
+        self.store.upsert_header(&self.session_id, &h).await
+    }
+
     /// 追加消息（写入收口 ①，ADR-035 §3）：落库（原子取号）→ 更新缓存 → 返回 seq。
     ///
     /// `index_fts = false` 用于子智能体会话（ADR-026：不索引 FTS）。

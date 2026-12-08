@@ -4,10 +4,11 @@
 `[patch.crates-io]` 接入。**上游 crates.io 版本被替换成了这份代码** ——
 它不再是「可随时 `cargo update` 的依赖」，而是一份需要维护的分叉。
 
-## 现状：3 处行为修改（1.3.0，2026-12-01）
+## 现状：3 处滚动行为修改 + 3 处尺寸表钩子（2026-12-07 追加）
 
-改动集中在 `src/elements/list.rs`，共 **4 个 `[天演 patch]` 标记**（3 处行为修改 +
-1 处 `#[allow(dead_code)]`）。检索：
+改动集中在 `src/elements/list.rs`，共 **8 个 `[天演 patch]` 标记**：3 处滚动行为修改 +
+1 处 `#[allow(dead_code)]` + 尺寸表钩子 4 个（1 处 splice 行为 + 2 个 API + 1 处字段
+声明）。检索：
 
 ```powershell
 Select-String -Path (Get-ChildItem -Recurse gui-native\vendor\gpui-pre -Filter *.rs |
@@ -21,6 +22,9 @@ Select-String -Path (Get-ChildItem -Recurse gui-native\vendor\gpui-pre -Filter *
 | `scroll()` | **先钳到 `scroll_max` 再减 delta** | 原式先减后钳：跟随态下 `scroll_top()` 是「末尾之后」的绝对像素（= 内容总高），比 `scroll_max`（总高 − 视口高）还大 ⇒ 任何上滚都被钳回贴底，滚一格纹丝不动 |
 | `scroll()` | **跟随只由用户滚动驱动**：上滚停跟随，**向下滚到内容末尾**才重新跟随 | 上游只做了「上滚停跟随」，没有「下滚到末尾才重新跟随」；缺了它，用户回到底部后不再跟随新内容 |
 | `layout_items()` | **删除布局阶段的「位置回到末尾 ⇒ 重新跟随」判据** | 它用 `summary().height` 推算底部（未测量项按 size_hint 计），上滚 1px 后位置恰在 `total − 1` 内 ⇒ 被判成「又回到末尾」⇒ 整表贴底 |
+| `splice_focusable()` | 新项的 `size_hint` 取**应用层尺寸表**（原来一律 `None` ⇒ 高度按 `px(0.)` 计） | 上游把 `splice` 进来的项一律建成 `Unmeasured { size_hint: None }`，没有"预先提供尺寸"的入口 |
+| `set_size_hint_provider()` | **新增 API**：注册「新项初始高度」来源 | 同上 |
+| `known_heights()` | **新增 API**：导出全表已知高度，供应用层回写尺寸表 | `bounds_for_item()` 只覆盖 `ix >= scroll_top` 的已渲染项，拿不到视口上方那些正是需要缓存的 |
 
 判别回路：`gui-native/scroll-probe` 的
 `one_pixel_scroll_up_does_not_re_engage_follow`（删掉第 3 处必红）。
@@ -45,12 +49,25 @@ Select-String -Path (Get-ChildItem -Recurse gui-native\vendor\gpui-pre -Filter *
 `seed_viewport_height` / `set_uniform_item_height` / `average_item_height` /
 `suppress_autoscroll_once`。
 
-### 仍未重打、靠手工验证的一条
+### 2026-12-07：用「尺寸表」替代当年的逐项行走定位
 
-**逐项行走定位**（当年把 `items.find(&Height(new_scroll_top))` 换成逐项行走，
-避免「全表累计高度误差线性放大」）。0.3.15 仍用 `find::<ListItemSummary, _>(&Height(...))`；
-我们先按官方口径跑 —— `scroll-probe` 的「上滚经过高元素 / 用户消息不跳过」不在它
-自动覆盖的 7 条里，**需要人工验**（见下方自测第 3 条）。若复现再重打。
+当年那条**逐项行走定位**没有再打 —— 换了一条更彻底的路：**给未测量项提供真实高度**。
+
+为什么逐项行走不够：它只消除"累计求和的误差放大"，但走过的项**如果本身还没测量**，
+拿到的仍然是 0 高 —— 上滚经过从未看过的高元素照样跳。
+
+尺寸表（`SessionData::msg_heights` + 上面三个钩子）等价于官方 `VirtualList` 的
+"预先提供每项尺寸"：
+
+- **回写**：渲染时用 `known_heights()` 把上一帧测出的真实高度记进 `seq → 高度`；
+- **注入**：`splice` 时经 provider 按 `seq` 取回，作为新项的 `size_hint`；
+- **兜底**：从未渲染过的项按已有样本均值估值（官方口径 *"If your items are
+  genuinely unmeasurable until drawn, compute a good estimate"*）；
+- **失效**：视口**宽度**变化会改变换行行数 ⇒ 整表清空重测。
+
+官方在 `VirtualList` 文档里把这条路的代价写死：measure-as-you-scroll 就是
+"scrollbar jumps; scroll position drifts"，要精确只能预先给尺寸。实测复现位置：
+上滚经过「用户消息（短）+ 长输出（很高）」。
 
 ## 应用层的对应面（不在 vendor 里）
 
@@ -74,11 +91,16 @@ patch 只保证「引擎不主动改坏位置」。应用层按 `gpui_component:
 4. 跑行为自测（顺序无关，全部通过才算同步完成）：
    - 切回一个**上滚过**的会话：位置不跳、不贴底、不闪
    - 滚到长回复**内部**再切走切回：位置保持
+   - 上滚经过「用户消息 + 长输出」：**不跳**（尺寸表命中）；首次经过从未渲染过的
+     区域允许一次测量修正，之后往返不再跳
+   - **在会话底部**切走再切回：仍在底部（贴底时锚点带 `offset > 0` 是 0.3.15 的
+     正常表示，应用层不得用「偏移 > 0」反推「用户上滚过」——1.3.x 的「切回偏几百 px」
+     正是这条判据失效，修法见 `sessions.rs::restore_is_exact`）
    - 向上滚动经过高元素 / 用户消息：不跳过、不往返跳
    - 首次打开会话：不闪（首帧不落到「总高 − overdraw」）
    - 流式输出中上滚：不被拽回底部；回到底部后继续跟随
 5. 门禁：`cargo fmt --check` / `cargo clippy -- -D warnings` / `cargo test`
-   （gui-native 75 个单测）+ 一次 `build-msi.ps1` 出包冒烟。
+   （gui-native 157 个单测）+ `scroll-probe` 11 条 + 一次 `build-msi.ps1` 出包冒烟。
 
 **漏同步的后果是静默的**：编译照过、测试照绿（单测覆盖不到滚动引擎内部），
 只有用户切回会话时才表现为「又跳了」。

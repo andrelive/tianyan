@@ -893,6 +893,52 @@ impl ClientApp {
             )
             .child({
                 let items = self.data().messages.clone();
+                // ── 尺寸表：回写 + 注入 ────────────────────────────────────────
+                //
+                // 列表是 measure-as-you-scroll 的：未测量项在上游按 `px(0.)` 计入累计
+                // 高度，而滚轮滚动是「绝对像素 ⇄ item」换算 ⇒ 上滚经过「短消息 +
+                // 长输出」这种高度差极大的区域时落点错项，测量完成后位置跳一下
+                // （用户实测）。这里维护一份 `seq → 高度` 的尺寸表，等价于官方
+                // `VirtualList` 的"预先提供每项尺寸"（见 `SessionData::msg_heights`）。
+                let w = f32::from(self.msg_list_state.viewport_bounds().size.width);
+                let last_w = self.data().msg_heights_w.get();
+                let width_changed = last_w > 0. && (w - last_w).abs() > 0.5;
+                if width_changed {
+                    // 宽度变了 ⇒ 换行行数变了 ⇒ 整表高度失效。本帧不回写（这批高度是
+                    // 按旧宽度测的），等下一帧新布局出来再记。
+                    self.data().msg_heights.borrow_mut().clear();
+                }
+                self.data().msg_heights_w.set(w);
+                if !width_changed {
+                    // 回写：上一帧 layout 出来的真实高度。`known_heights()` 一次取全表
+                    // （O(n)，n 受 `MAX_LOADED_MESSAGES` 约束）。
+                    let heights = self.msg_list_state.known_heights();
+                    let cache = self.data().msg_heights.clone();
+                    let mut c = cache.borrow_mut();
+                    for (ix, h) in heights.iter().enumerate() {
+                        if let (Some(h), Some(m)) = (h, items.get(ix)) {
+                            c.insert(m.seq, f32::from(*h));
+                        }
+                    }
+                }
+                // 注入：新 splice 进来的项按尺寸表设初始高度；从未渲染过的项用已有
+                // 样本的均值兜底（官方口径："compute a good estimate"）。
+                {
+                    let items_for_hint = items.clone();
+                    let cache = self.data().msg_heights.clone();
+                    self.msg_list_state.set_size_hint_provider(move |ix| {
+                        let m = items_for_hint.get(ix)?;
+                        let c = cache.borrow();
+                        if let Some(h) = c.get(&m.seq) {
+                            return Some(px(*h));
+                        }
+                        if c.is_empty() {
+                            return None;
+                        }
+                        let sum: f32 = c.values().sum();
+                        Some(px(sum / c.len() as f32))
+                    });
+                }
                 let expand = self.data().expand.clone();
                 let app = self.app_ref.clone();
                 // 回退需要会话 id（消息操作按钮用）

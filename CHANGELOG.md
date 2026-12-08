@@ -8,6 +8,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **会话内容块体系统**（皮肤参数化 + 与配色正交）：同一会话里此前是**三种可折叠块
+  三种长相** —— 思考块（1px 边框 + 三级面填充）、工具卡（1px 边框 + 二级面填充 +
+  内部还有第二个折叠头）、后台事件行（无底无框，自成一套），互相衬得难看。
+  现在四个块（含压缩标记）共用唯一外壳 `msg::render_block_shell(skin, status,
+  header, body)`，各块只提供「头部」与「展开内容」两段，边框 / 填充 / 圆角 / 竖线 /
+  头部内边距 / 段间分隔线一律由外壳按 **`theme::BlockSkin`** 画。
+  皮肤是**纯几何**参数（描边宽、填充、圆角、缩进、头 padding、分隔线、块间距），
+  **不含任何色值**，取色一律走 `colors::*()` 的角色（`BORDER` / `TEXT_TERTIARY` /
+  `ERROR` / `SUCCESS`）—— 因此与配色天然正交：3 主题 × 3 皮肤 = 9 组合，不需要为
+  任何一格单独调色。三档：**细边框**（U2，默认）/ **扁平**（U1，无容器）/
+  **竖线轨道**（U3）。默认取细边框：用户实测三档里只有它观感成立，扁平太散、
+  竖线在长会话里抢视线。
+  U3 的轨道画在**块自己**身上（2px）；「连续步骤一条线」靠**间距内化进块内 padding**
+  实现 —— 相邻块紧贴时两根 `border-left` 直接相接，遇到正文自然断开。
+  （试过把轨道画在消息宿主容器上：容器是整条消息，会把 assistant 的正文和代码块
+  一起圈进去 —— 用户截图指出后改回块级。）
+  四个块的头部统一栅格 `chevron(12) + gap(8) + 语义图标(14) + gap(8) + 名称`：事件行
+  是 chevron + 状态图标、思考块没有语义图标（同宽空槽占位）、工具卡此前**用工具图标
+  代替了 chevron** —— 三块文字起点各不相同，整列看着是歪的。`BlockSkin::body_pad_x`
+  一律等于 `head_pad.x`：展开内容从**箭头列**起步，工具结果的箭头与工具卡头部的箭头
+  落在同一条竖线上（用户要的"上下对齐"是**层级指示列贯穿**）。试过对齐名称列
+  （`head_pad.x + 42`），子箭头会右移 42px、箭头列反而断开。
+  设置 → 外观新增「块体风格」，选中即写 `gui_prefs.json` 的 `block_skin` 键；
+  `/state` 暴露 `skin` / `skins` 供自动化断言正交性。偏好文件因此改成「读-改-写」
+  合并（早先整份覆盖会互相抹掉两个维度）。
 - **会话归档与保留策略**（ADR-061）：`session_meta.archived_at`（迁移 v2）给会话加了
   「从列表拿掉但可找回」的中间态。新增 `POST` / `DELETE /sessions/{id}/archive` 与
   `GET /sessions?archived=true`（主列表与归档视图互斥返回，归档视图按归档时间排序）；
@@ -50,6 +75,87 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   知识之间几乎没有显式关系——这是「多跳查询」缺口的真实规模。
 
 ### Fixed
+
+- **上滚经过「用户消息 + 长输出」时位置跳一下**：列表是 measure-as-you-scroll 的 ——
+  未测量项按 `px(0.)` 计入累计高度，而滚轮滚动是「绝对像素 ⇄ item」换算，于是上滚
+  经过高度差极大的区域时落点会错项；等该项真正测量完成、累计高度跳变，同一锚点对应
+  的像素随之改变，画面就跳一下。0.3.15 的 `ScrollAnchor` 解决的是「测量后不漂回」，
+  并不覆盖「滚动定位」这一步（官方在 `VirtualList` 文档里把 measure-as-you-scroll 的
+  代价写死为 "scrollbar jumps; scroll position drifts"，要精确只能**预先提供每项尺寸**）。
+  本轮实装**尺寸表**：`SessionData::msg_heights`（`seq → 高度`）+ vendor 三个钩子
+  （`splice` 注入 `size_hint`、`set_size_hint_provider`、`known_heights`）——渲染时回写
+  真实高度、下次 `splice` 时注入、从未渲染过的项按样本均值兜底、视口宽度变化整表失效
+  重测。详见 `gui-native/vendor/gpui-pre/PATCHES.md`。
+
+- **旧工具卡「显重」+ 块粘连 + 失败错误重复 + 事件行错位**：四处独立问题。
+  ① 工具卡内部原本是**双层折叠**（头部展开参数 + 第二条 `border-top` 的「工具结果」
+  折叠头），外加参数段、错误段各自再画分隔线，视觉堆成三层；现在结果入口降级为
+  展开面内的一行小链接，段间改用 gap 而不是分隔线，展开面统一为**一个浅面**。
+  ② `msg_pad_y` 的同轮后续步骤一直是 **1px** —— 那是为「有边框的卡片」定的，边框
+  本身提供分界。换成无容器皮肤（U1 扁平 / U3 竖线）后 1px 等于没有分界，连续两次
+  工具调用会粘成一行，读者看不出那是两步。现在间距跟着皮肤走（`pad_y_for`）：
+  有面状容器仍 1px，无面状容器取 `skin.block_gap`（8px）。判别力：
+  `flat_skin_never_collapses_to_one_pixel` 注入旧的 1px 必红。
+  ③ 失败时 `tool.error` 单独渲染一块红字，而 `tool.result` 在多数工具里**就是同一段**
+  错误文本（apply_patch 失败即如此），加上头部 ✗ 与红色边框/竖线，同一句话被念三遍。
+  现在只有「有 error 且**没有** result」才单独画错误块（`shows_error_block` 纯函数），
+  且失败卡的结果**缺省展开**（错误原因就在里面，收起等于让人看不到为什么失败）；
+  三态展开抽成 `tool_result_is_open` 一处实现，渲染与点击同源。
+  判别力：`error_block_only_when_no_result`、`tool_result_three_states`。
+  ④ 事件行在 `render_msg_body` 里是**提前 return** 的，漏了 assistant / tool 那层
+  宿主容器 —— 整行比旁边的块**靠左 16px**（溢出到消息列左边界之外），上下间距也不跟
+  皮肤走。现在补上同一层 `.px_4()` + `msg_pad_y`：块的外壳统一了，宿主容器也必须统一。
+
+- **长工具调用收起态丢关键参数**：旧口径是「取常见字段 → 从头截 80 字」，长命令被
+  切在中间，尾部的 `-OutputDir …` / 重定向 / `-Configuration Release` 全丢，而它
+  往往正是「这条命令在干什么」的答案。改为 L4：命令类按 shell 分词（尊重引号）→
+  形态取脚本 basename、参数数 = 开关数、关键参数优先**带取值**的开关（并跳过取值
+  就是形态本身的 `-File xxx.ps1`，避免与形态重复）；文件类取 basename +
+  `offset=1300` 这类分页字段；完整命令与全部参数留在展开体。
+  判别力：`l4_long_command_yields_shape_and_key_parameter` 断言形态不含空格且关键
+  参数带取值 —— 旧的截断实现必红。
+
+- **思考强度重启后回落 `default`**：输入区选的思考强度（`max` 等）只在新建会话时
+  写进前端内存，之后既没随每轮请求发出、也从未落进会话头 —— 内核里
+  `thinking_effort` 一直只是**本轮请求参数**（`loop.rs` 直接
+  `request.with_thinking_effort`），而 `GET /sessions/{id}/model` 读的正是会话头，
+  于是重启 / 重开会话必然回落到 `default`（用户实测：最近两个会话选的是 `max`，
+  重启后变 `default`）。修法：① 前端**每一轮**的 chat body 都带 `thinking`
+  （用户可能中途改档位，只在首轮带等于把中途修改丢掉）；② 内核在
+  `process_message` / `process_message_stream` 的 `load_and_build_state` 之后固化
+  「本轮实际生效」的选择（`Agent::persist_turn_model_selection`）—— 判据是**请求
+  是否显式带了偏好**，三个字段都没带就不写（否则默认值会被界面显示成「用户选择」）；
+  ③ 首轮要能写：此时 `session_meta` 行还不存在（它本来要等第一条消息落库才出现），
+  纯 `UPDATE` 会以 `not_found` 静默失败（内核只 `warn!`，界面看不出异常），新增
+  `SessionStore::upsert_header`（不存在则 INSERT）与 `WorkingSet::upsert_model_selection`
+  （值未变化不写，避免每轮一次写放大）。固化失败只记 `warn!`，本轮仍按该选择运行。
+  回归测试 `test_upsert_header_creates_missing_session_row` 同时钉住两端：`update_header`
+  对不存在的会话仍报错（既有契约不变）、`upsert_header` 建行且幂等不产生重复行。
+
+- **后台事件通知改为「事件行 + 尾部直出」**：`[后台命令完成]` / `[后台命令失败]` /
+  `[后台命令已取消]` / `[后台服务就绪]` / `[后台任务…]` 这些注入到会话里的 system 消息，
+  此前按普通 Markdown 正文渲染 —— **单个换行被 Markdown 吞掉**，于是 4KB 终端尾部挤成
+  一整段连续文字，与上方工具卡抢视觉权重。现在走专用渲染（`gui-native/src/notice.rs`）：
+  收起是**一行**事件行（状态图标 + 事件名 + 等宽对象 + 任务号 + 「还有 N 个进行中」）；
+  展开给命令原文 + **尾部 6 行直出**（后台命令的结论几乎都在尾部，不点开也能判断成败），
+  其余收进「全部 N 行」（再点一次，320px 限高滚动）。取消态用中性色并保留「勿重试」
+  说明的附注位；失败态用红色 + 退出码。识别口径复用 core 的 `EVENT_NOTICE_PREFIXES`
+  （通知生成与识别同源），不新增字符串判据；解析为纯函数，8 条单测钉住五类通知与两条
+  反例（普通 system 文案、用户正文里出现同样字样）。
+
+- **切会话「定位偏了」回归**（1.3.x 引入）：在会话**底部**切走再切回，落在原处附近但偏
+  几十~几百 px（偏量 = 切走期间最后几条消息长高的量）。根因是 1.3.0 的 gpui-pre 整代
+  升级把「贴底」的锚点表示从 `(count, 0)` 改成归一化后的具体项 —— 贴底时
+  `logical_scroll_top()` 是 `(11, 1860px)`，**偏移恒 > 0**；而应用层
+  `restore_view_state` 一直用 `scrolled_up_at_park || anchor_offset > 0` 判断「用户离开时
+  在上滚看历史」，于是把「在底部」读成了「在上滚」，走像素精确恢复 —— 内容一变，落点就
+  与贴底错开（scroll-probe 实测 200px）。修法：`SessionSnapshot` 记录 park 那一刻引擎的
+  跟随状态（`followed_tail`），判据收敛为纯函数 `restore_is_exact`
+  （`!followed_tail && (scrolled_up || anchor_offset > 0)`）—— 贴底一律走 `scroll_to_end()`，
+  非贴底才按 `(seq, offset)` 精确恢复（保留 1.2.10 「长消息内部切走切回」的语义）。
+  判别力：`pinned_bottom_park_never_restores_exactly` 注入旧判据必红；scroll-probe 新增
+  `pinned_bottom_park_anchor_has_positive_offset`（把「贴底锚点带偏移」这一引擎事实钉住，
+  下次升级表示再变会立刻报警）与 `pinned_bottom_park_restore_stays_pinned`。
 
 - **关系索引随条目生命周期同步**：删除条目级联清理 `vfs_relations`（含子条目前缀）
   与 `vfs_aliases`；移动条目改写关系端点并记别名，抽取时把正文里的旧 URI 解析到

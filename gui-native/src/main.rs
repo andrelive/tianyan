@@ -43,6 +43,7 @@ mod dialogs;
 mod format;
 mod hotkey;
 mod msg;
+mod notice;
 mod notify;
 mod pages;
 mod scroll_diag;
@@ -662,6 +663,22 @@ pub(crate) const MAX_PARKED_SESSIONS: usize = 12;
 pub(crate) struct SessionData {
     /// 消息列表（`Rc` 共享：park/restore 时代价是拷指针）
     pub(crate) messages: Rc<Vec<MsgRow>>,
+    /// 消息高度缓存（`seq → 高度 px`）：measure-as-you-scroll 的**尺寸表**。
+    ///
+    /// 未测量的列表项在上游按 `px(0.)` 计入累计高度，滚轮滚动又是「绝对像素 ⇄ item」
+    /// 换算，于是上滚经过「短消息 + 长输出」这种高度差极大的区域时落点会错项，
+    /// 等测量完成、累计高度跳变，画面就跳一下（用户实测复现）。官方 `VirtualList`
+    /// 文档把这条路线的代价写死为 "scrollbar jumps; scroll position drifts"，
+    /// 根治办法是**预先提供每项尺寸** —— 这份缓存就是那份尺寸表。
+    ///
+    /// 失效规则：按 `seq` 记（全局单调，跨会话不冲突，切会话不必清）；窗口**宽度**
+    /// 变化会改变换行行数 ⇒ 整表高度失效，由 `ClientApp` 在宽度变化时清空。
+    pub(crate) msg_heights: Rc<std::cell::RefCell<std::collections::HashMap<i64, f32>>>,
+    /// 记录尺寸表是按哪个**视口宽度**测出来的（0 = 未知）。
+    ///
+    /// 消息高度依赖换行行数，宽度一变整表失效 —— 不清理的话，滚动定位会拿旧宽度
+    /// 的高度当 hint，比"按 0 计"更容易把落点算歪。
+    pub(crate) msg_heights_w: Rc<std::cell::Cell<f32>>,
     /// 已加载条数（与 `messages.len()` 同步；标题与「加载更早」判据都用它）
     pub(crate) message_total: usize,
     /// 上滚游标：窗口最早一条的 `seq`（`None` = 到链首）
@@ -799,6 +816,18 @@ pub(crate) struct SessionSnapshot {
     /// 意图是用户行为的结果（`scroll` handler 里按 `visible_range` 判定），
     /// 存下来才是真的。见 `restore_view_state`。
     pub(crate) msg_scrolled_up: bool,
+    /// park 那一刻**引擎**是否处于「贴底跟随」（`ListState::is_following_tail`）。
+    ///
+    /// 这是「用户离开时在底部」的唯一权威判据，`restore_view_state` 据此决定
+    /// 「贴底」还是「按像素锚点精确恢复」。
+    ///
+    /// 为什么不能再用 `anchor_offset > 0` 推导：gpui-pre 0.3.15（1.3.0 整代升级）
+    /// 把**贴底**的锚点表示改成了归一化后的具体项 —— 贴底时
+    /// `logical_scroll_top()` 是 `(11, 1860px)` 而不是 `(count, 0)`。于是
+    /// 「偏移 > 0」在贴底时也成立，判据把「在底部」误读成「在上滚看历史」，
+    /// 按像素精确恢复；切走期间最后几条长高多少（markdown 重排 / 工具结果 /
+    /// 图片加载），切回就偏多少（实测 200px，用户报「偏几十~几百 px」）。
+    pub(crate) followed_tail: bool,
     // ── 输入区 ──
     /// 待发送图片（文本草稿在**每会话一个输入框实体**里，见 `ClientApp::inputs`）
     pub(crate) composer_images: Vec<String>,
@@ -1146,6 +1175,8 @@ fn main() {
         // `ThemeMode`，不一起切就会出现「天演是羊皮纸、输入框还是深灰」。
         let theme = load_theme_pref();
         set_theme(theme);
+        // 块体风格是**另一个正交维度**，独立持久化：读不到就回 U1 扁平
+        set_skin(load_skin_pref());
         Theme::change(
             match theme {
                 ThemeKind::Parchment => ThemeMode::Light,

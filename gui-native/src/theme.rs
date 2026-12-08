@@ -150,6 +150,177 @@ impl ThemeKind {
     }
 }
 
+/// 会话内容块的**几何皮肤**：只描述形状，不含任何色值。
+///
+/// # 为什么单独一个维度
+///
+/// 块体三套候选（扁平 / 细边框 / 左竖线）的差别**全在几何上**：描边宽、填充有无、
+/// 圆角、左缩进、竖线宽、段间分隔线。一个色值都不含，取色一律走 [`colors`] 的
+/// **角色**（`BORDER` / `TEXT_TERTIARY` / `ERROR` / `SUCCESS`），因此它与
+/// [`ThemeKind`] 天然正交：3 主题 × 3 皮肤 = 9 组合，不需要为任何一格单独调色。
+///
+/// # 硬约束（防止退化成本质上还是硬编码）
+///
+/// 本结构里**不许出现 `u32` 色值**。一旦有人往里塞一个
+/// `error: 0xf87171`，"主题化"就变成 9 份硬编码，正交性当场失效。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct BlockSkin {
+    /// 容器描边宽度（0 = 无容器）。
+    pub(crate) border_w: f32,
+    /// 是否用次级面（`BG_SECONDARY`）填充容器。
+    pub(crate) filled: bool,
+    /// 容器圆角。
+    pub(crate) radius: f32,
+    /// 块左侧竖线宽度（0 = 无）。**画在块自己身上**，不画在宿主容器上。
+    ///
+    /// 画在宿主容器的版本会把 assistant 的正文（含代码块）一起圈进去 —— 宿主容器是
+    /// 整条消息，而一条消息里既有块也有正文（用户截图指出）。
+    pub(crate) rail_w: f32,
+    /// 展开内容的左右内边距。
+    ///
+    /// **必须等于 `head_pad.0`**（展开内容从**箭头列**起步）。这样 body 里的子折叠行
+    /// （「工具结果」）箭头、以及代码面的左边缘，都落在与头部 chevron 同一条竖线上。
+    ///
+    /// 这里试过对齐「名称列」（`head_pad.0 + HEAD_GRID_W`），结果是子箭头右移 42px、
+    /// 层级指示列断开 —— 用户两次圈出来否掉。名称列不参与对齐。
+    /// 一致性由 `body_indent_aligns_with_chevron_column` 单测钉住。
+    pub(crate) body_pad_x: f32,
+    /// 头部内边距（水平, 垂直）。
+    pub(crate) head_pad: (f32, f32),
+    /// 展开内容与头部之间是否画分隔线。
+    pub(crate) divider: bool,
+    /// 无容器时，块与块之间的纵向呼吸（容器本身有边界时不需要）。
+    pub(crate) block_gap: f32,
+}
+
+/// U1 扁平：去掉容器，靠间距与缩进组织层级。
+///
+/// `body_pad_x = head_pad.0`：展开内容从**箭头列**起步（子折叠行的箭头与头部 chevron
+/// 同一条竖线）。`block_gap = 8` 是无容器的**必要条件** —— 见 [`crate::msg::pad_y_for`]。
+const SKIN_FLAT: BlockSkin = BlockSkin {
+    border_w: 0.,
+    filled: false,
+    radius: 0.,
+    rail_w: 0.,
+    body_pad_x: 2.,
+    head_pad: (2., 3.),
+    divider: false,
+    block_gap: 8.,
+};
+
+/// U2 细边框无填充：只留一条 1px 边界，不铺底色。
+const SKIN_HOLLOW: BlockSkin = BlockSkin {
+    border_w: 1.,
+    filled: false,
+    radius: 8.,
+    rail_w: 0.,
+    body_pad_x: 10.,
+    head_pad: (10., 4.),
+    divider: true,
+    block_gap: 0.,
+};
+/// U3 竖线轨道：块自身左侧一条 2px 竖线（其余几何同 U1）。
+///
+/// 轨道**画在块上**而不是宿主容器上：容器是整条消息，会把正文也圈进去。
+/// 「连续步骤一条线」靠**间距进块内 padding** 实现 —— 相邻块紧贴，两根 border-left
+/// 直接相接；遇到正文（没有 border-left）自然断开。见 [`crate::msg::rail_inline`]。
+const SKIN_RAIL: BlockSkin = BlockSkin {
+    border_w: 0.,
+    filled: false,
+    radius: 0.,
+    rail_w: 2.,
+    body_pad_x: 2.,
+    head_pad: (2., 3.),
+    divider: false,
+    block_gap: 8.,
+};
+
+/// 块体风格的稳定标识（配置文件与自动化 API 的契约值）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockSkinKind {
+    /// U1 扁平
+    Flat,
+    /// U2 细边框
+    Hollow,
+    /// U3 竖线轨道
+    Rail,
+}
+
+impl BlockSkinKind {
+    /// 全部可选皮肤（设置页按此顺序列出）。
+    /// 顺序即设置页的列出顺序；**Hollow 排第一**（默认档，用户实测三档里只有细边框
+    /// 边框观感成立，扁平与竖线都不好看）。
+    pub(crate) const ALL: [BlockSkinKind; 3] = [
+        BlockSkinKind::Hollow,
+        BlockSkinKind::Flat,
+        BlockSkinKind::Rail,
+    ];
+
+    /// 稳定标识。
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            BlockSkinKind::Flat => "flat",
+            BlockSkinKind::Hollow => "hollow",
+            BlockSkinKind::Rail => "rail",
+        }
+    }
+
+    /// 中文名（设置页展示）。
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            BlockSkinKind::Flat => "扁平",
+            BlockSkinKind::Hollow => "细边框",
+            BlockSkinKind::Rail => "竖线轨道",
+        }
+    }
+
+    /// 一句话说明（设置页副标题）。
+    pub(crate) fn hint(self) -> &'static str {
+        match self {
+            BlockSkinKind::Flat => "去掉容器，只靠间距与缩进分层（最轻）",
+            BlockSkinKind::Hollow => "只留一条细边界，不铺底色（默认）",
+            BlockSkinKind::Rail => "左侧一条贯穿整组步骤的轨道（块自身无容器）",
+        }
+    }
+
+    /// 对应几何参数。
+    pub(crate) fn skin(self) -> BlockSkin {
+        match self {
+            BlockSkinKind::Flat => SKIN_FLAT,
+            BlockSkinKind::Hollow => SKIN_HOLLOW,
+            BlockSkinKind::Rail => SKIN_RAIL,
+        }
+    }
+
+    /// 由标识反查。
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|s| s.key() == key)
+    }
+}
+
+/// 当前块体皮肤（无锁原子索引，理由同 [`ACTIVE_THEME`]）。
+pub(crate) static ACTIVE_SKIN: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(BlockSkinKind::Hollow as u8);
+
+/// 当前块体皮肤。
+pub(crate) fn current_skin() -> BlockSkinKind {
+    match ACTIVE_SKIN.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => BlockSkinKind::Hollow,
+        2 => BlockSkinKind::Rail,
+        _ => BlockSkinKind::Flat,
+    }
+}
+
+/// 当前皮肤对应的几何参数（渲染热路径每帧调用，所以直接读原子）。
+pub(crate) fn skin() -> BlockSkin {
+    current_skin().skin()
+}
+
+/// 切换块体皮肤（只改变量；调用方负责 `cx.notify()` 触发重绘）。
+pub(crate) fn set_skin(kind: BlockSkinKind) {
+    ACTIVE_SKIN.store(kind as u8, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// 当前外观（**无锁原子索引**：`colors::*()` 每帧被调几百次，连读锁都嫌重）。
 pub(crate) static ACTIVE_THEME: std::sync::atomic::AtomicU8 =
     std::sync::atomic::AtomicU8::new(ThemeKind::Graphite as u8);
@@ -287,21 +458,72 @@ pub(crate) fn gui_prefs_path() -> std::path::PathBuf {
         .join("gui_prefs.json")
 }
 
-/// 读上次选的外观（缺失/损坏一律回落默认，不报错）。
-pub(crate) fn load_theme_pref() -> ThemeKind {
+/// 读整份客户端偏好（缺失 / 损坏一律当空对象，不报错）。
+///
+/// 偏好文件里现在有**两个正交维度**（`theme` 配色、`block_skin` 块体风格），
+/// 写任一维度都必须走「读-改-写」：早先 `save_theme_pref` 直接写
+/// `{"theme": ...}` 整份覆盖，加了第二个键之后就会把另一个维度抹掉
+/// （用户切配色 → 块体风格回默认，反之亦然）。
+fn load_prefs() -> serde_json::Value {
     std::fs::read_to_string(gui_prefs_path())
         .ok()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get("theme").and_then(|t| t.as_str()).map(str::to_string))
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}))
+}
+
+/// 读一个字符串偏好（缺失 / 损坏取 `None`，由调用方给默认值）。
+fn pref_str(key: &str) -> Option<String> {
+    load_prefs()
+        .get(key)
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+/// 把一对键值合并进偏好的 JSON（保留其它键）。
+///
+/// 抽成纯函数是为了可测：两个正交维度共用一个文件，**互相抹掉**是最容易复发的一类
+/// bug（切配色 → 块体风格回默认）。文件读写在 [`save_pref`] 里，这里只管合并。
+fn merge_pref(mut v: serde_json::Value, key: &str, value: &str) -> serde_json::Value {
+    if !v.is_object() {
+        v = serde_json::json!({});
+    }
+    if let Some(obj) = v.as_object_mut() {
+        obj.insert(key.to_string(), serde_json::json!(value));
+    }
+    v
+}
+
+/// 合并写一个字符串偏好，保留其它键（失败静默：丢了只是回默认值）。
+fn save_pref(key: &str, value: &str) {
+    let merged = merge_pref(load_prefs(), key, value);
+    if let Ok(text) = serde_json::to_string_pretty(&merged) {
+        let _ = std::fs::write(gui_prefs_path(), text);
+    }
+}
+
+/// 读上次选的外观（缺失/损坏一律回落默认，不报错）。
+pub(crate) fn load_theme_pref() -> ThemeKind {
+    pref_str("theme")
         .and_then(|k| ThemeKind::from_key(&k))
         .unwrap_or(ThemeKind::Graphite)
 }
 
 /// 写外观偏好（失败静默：丢了只是回默认主题，不值得打扰用户）。
 pub(crate) fn save_theme_pref(kind: ThemeKind) {
-    if let Ok(text) = serde_json::to_string_pretty(&serde_json::json!({ "theme": kind.key() })) {
-        let _ = std::fs::write(gui_prefs_path(), text);
-    }
+    save_pref("theme", kind.key());
+}
+
+/// 读上次选的块体风格（缺失/损坏一律回落**细边框**，即默认档）。
+pub(crate) fn load_skin_pref() -> BlockSkinKind {
+    pref_str("block_skin")
+        .and_then(|k| BlockSkinKind::from_key(&k))
+        .unwrap_or(BlockSkinKind::Hollow)
+}
+
+/// 写块体风格偏好（与配色互不覆盖，见 [`load_prefs`]）。
+pub(crate) fn save_skin_pref(kind: BlockSkinKind) {
+    save_pref("block_skin", kind.key());
 }
 
 /// 天演主题色（**运行时读全局色板**，见 [`Palette`]）。
@@ -382,4 +604,105 @@ pub(crate) mod colors {
     /// 三者必须同宽同左边界——`原 Web 端` 的 `ChatPanel` 用 `w-full max-w-4xl mx-auto px-4`，
     /// `ChatInput` 用 `mx-auto max-w-4xl`，靠同一个 max-width 对齐。
     pub const CHAT_MAX_W: f32 = 896.;
+}
+
+#[cfg(test)]
+mod preference_tests {
+    //! 偏好的**合并语义**与皮肤标识的稳定性。
+    //!
+    //! 为什么值得单测：偏好文件里现在有两个**正交**维度（配色 / 块体风格），而
+    //! 早先 `save_theme_pref` 是整份覆盖写 `{"theme": …}` —— 加上第二个键之后，
+    //! 切配色就会把块体风格抹掉（反之亦然）。这种损坏**不报错**，只表现为
+    //! 「重启后设置回默认」，靠肉眼极难定位。
+    //!
+    //! ⚠️ 不写 `use super::*`：`super` 就是 bin crate 根（`main.rs`），glob 会把
+    //! 整棵模块树拉进来，直接在 `#[test]` 展开时撞 `recursion_limit`
+    //! （msg.rs 里另两处测试模块头部有同一记录）。
+    use super::{merge_pref, BlockSkinKind};
+
+    #[test]
+    fn merge_pref_keeps_other_keys() {
+        let v = serde_json::json!({ "theme": "parchment" });
+        let merged = merge_pref(v, "block_skin", "hollow");
+        assert_eq!(
+            merged.get("theme").and_then(|v| v.as_str()),
+            Some("parchment"),
+            "写块体风格不得抹掉配色"
+        );
+        assert_eq!(
+            merged.get("block_skin").and_then(|v| v.as_str()),
+            Some("hollow")
+        );
+    }
+
+    #[test]
+    fn merge_pref_overwrites_same_key() {
+        let v = serde_json::json!({ "theme": "parchment" });
+        let merged = merge_pref(v, "theme", "midnight");
+        assert_eq!(
+            merged.get("theme").and_then(|v| v.as_str()),
+            Some("midnight")
+        );
+    }
+
+    #[test]
+    fn merge_pref_replaces_non_object() {
+        // 文件被写坏成数组/字符串时不能 panic，要退化成空对象再写。
+        let merged = merge_pref(serde_json::json!([1, 2]), "theme", "graphite");
+        assert_eq!(
+            merged.get("theme").and_then(|v| v.as_str()),
+            Some("graphite")
+        );
+    }
+
+    #[test]
+    fn skin_keys_roundtrip_and_are_unique() {
+        for k in BlockSkinKind::ALL {
+            assert_eq!(
+                BlockSkinKind::from_key(k.key()),
+                Some(k),
+                "皮肤标识必须可往返"
+            );
+        }
+        let mut keys: Vec<&str> = BlockSkinKind::ALL.iter().map(|k| k.key()).collect();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), BlockSkinKind::ALL.len(), "标识不得重复");
+        assert_eq!(BlockSkinKind::from_key("nope"), None);
+    }
+
+    /// 三档皮肤的**几何必须真的不同**：否则 `pad_y_for` 的分支退化成常量，
+    /// 「换皮肤」只是换了个名字。
+    #[test]
+    fn skins_differ_in_surface_and_gap() {
+        let flat = BlockSkinKind::Flat.skin();
+        let hollow = BlockSkinKind::Hollow.skin();
+        assert!(flat.border_w == 0. && !flat.filled, "U1 必须无面状容器");
+        assert!(hollow.border_w > 0., "U2 必须有描边");
+        assert!(
+            flat.block_gap > 1.0,
+            "U1 必须带间距：1px 是无容器时的粘连值"
+        );
+        assert!(hollow.block_gap == 0., "U2 有边框分界，不需要额外间距");
+        // U3 与 U1 的差别只有一条**块级**竖线（其余几何相同）。
+        assert!(BlockSkinKind::Rail.skin().rail_w > 0., "U3 必须有块级竖线");
+        assert!(flat.rail_w == 0., "U1 不得有竖线");
+    }
+
+    /// **判别力**：展开内容必须从**箭头列**起步。
+    ///
+    /// 这是**第三版才定对**的判据：用户要的是「层级指示列贯穿上下」—— 工具结果的
+    /// `›` 与工具卡头部的 `›` 在同一条竖线上。试过对齐「名称列」
+    /// （`head_pad.0 + HEAD_GRID_W`），结果是子箭头右移 42px、箭头列自己断开
+    /// （用户两次圈出来否掉）。写回那个值必红。
+    #[test]
+    fn body_indent_aligns_with_chevron_column() {
+        for k in BlockSkinKind::ALL {
+            let s = k.skin();
+            assert_eq!(
+                s.body_pad_x, s.head_pad.0,
+                "{k:?}：展开内容必须与头部 chevron 同列（箭头列对齐）"
+            );
+        }
+    }
 }

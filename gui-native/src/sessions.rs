@@ -50,6 +50,31 @@ pub(crate) fn projection_usable(
 ) -> bool {
     connected && snap_epoch == stream_epoch && message_count > 0
 }
+
+/// 「切回会话时按**像素锚点**精确恢复，还是直接贴底」的唯一判据（纯函数）。
+///
+/// 贴底语义是「对齐内容末尾」，不是「停在某个像素」：内容一变，两者的落点就分开。
+/// 所以**贴底一律不精确恢复**。
+///
+/// `followed_tail_at_park` 是 park 那一刻引擎的跟随状态（唯一权威，见
+/// `SessionSnapshot::followed_tail`）。剩下两个条件只服务「非贴底」的情形：
+/// - `scrolled_up_at_park`：用户离开时确实在上滚看历史；
+/// - `anchor_offset > 0`：视口顶部落在某条消息**内部**（长回复的典型形态）——
+///   只带 `seq` 恢复会把它钉到该消息顶部，切回就整体上移。
+///
+/// ⚠️ 历史（1.3.x 回归的真根因）：早先没有 `followed_tail` 这一条，判据是
+/// `scrolled_up_at_park || anchor_offset > px(0.)`。gpui-pre 0.3.6 时代贴底的锚点
+/// 是 `(count, 0)`（偏移恒为 0），所以「偏移 > 0」等价于「用户上滚过」。0.3.15
+/// 把贴底改成归一化后的具体项（`(11, 1860px)`，偏移必然 > 0）——判据于是把
+/// 「在底部」读成「在上滚」，走像素精确恢复：切走期间最后几条长高多少，切回就偏
+/// 多少（实测 200px）。贴底必须由引擎状态判定，不能用偏移数值反推。
+pub(crate) fn restore_is_exact(
+    followed_tail_at_park: bool,
+    scrolled_up_at_park: bool,
+    anchor_offset: gpui_kit::Pixels,
+) -> bool {
+    !followed_tail_at_park && (scrolled_up_at_park || anchor_offset > px(0.))
+}
 /// 在 **parked 快照**上删掉锚点消息及其后（服务端回退已生效，但前端当时已切走）。
 ///
 /// 为什么必须动快照：切回时 [`projection_usable`] 判据只看「代际 + 在线 + 条数 > 0」，
@@ -364,6 +389,10 @@ impl ClientApp {
         // 一律贴底）。字段顺序若写成「先 replace 再读」，读到的就是已经被清掉的
         // false，于是"用户滚离过底部"这个事实在 park 时就被抹掉，切回必然贴底。
         let msg_scrolled_up_at_park = self.msg_scrolled_up.get();
+        // park 那一刻引擎的贴底状态 —— `restore_view_state` 的唯一权威判据
+        // （见 `restore_is_exact`）。同样必须在下面 `mem::replace` **之前**取：
+        // 换进来的是一个全新列表（`new_msg_list_state`），它没有「用户在哪」的信息。
+        let msg_followed_tail = self.msg_list_state.is_following_tail();
         let snap = SessionSnapshot {
             // 记下 park 时的事件流代际：切回时据此判断这份投影还能不能当权威内容
             // （见 `projection_usable`；跨代说明断线重连过，缺口不可恢复）。
@@ -378,6 +407,7 @@ impl ClientApp {
                 ),
             )),
             msg_scrolled_up: msg_scrolled_up_at_park,
+            followed_tail: msg_followed_tail,
             composer_images: std::mem::take(&mut self.composer_images),
         };
         // LRU：同键先丢弃旧快照，最近使用的排到末尾
@@ -492,20 +522,21 @@ impl ClientApp {
         // 意图先落定：恢复锚点**不改变**「用户滚离过底部」这个事实，所以取快照里
         // 存的值，而不是下面那句按 `item_ix` 反推。
         let scrolled_up_at_park = snap.msg_scrolled_up;
+        // park 那一刻是否贴底跟随（引擎状态，唯一权威；判据见 `restore_is_exact`）。
+        // 必须在下面把 `snap` 拆开之前取 —— `snap.msg_list_state` 会被 `match` 移走。
+        let followed_tail_at_park = snap.followed_tail;
         // 锚点定位：`seq` 优先（窗口整体换过也能找回那条消息），退而用窗口索引
         // （`seq == 0` 的流式占位消息走这一条，见 `anchor_ix` 的注释）。
         let restored_ix = anchor_seq
             .and_then(|seq| self.data().messages.iter().position(|m| m.seq == seq))
             .or_else(|| anchor_ix.filter(|ix| *ix < self.data().messages.len()));
-        // 「要不要精确恢复位置」：用户离开时**不在真底部**，或**视口顶部落在某条消息
-        // 内部**（`anchor_offset > 0`，长回复的典型形态）。
+        // 「要不要精确恢复位置」：**贴底一律不精确恢复**，非贴底才看「是否上滚过 /
+        // 视口顶部是否落在某条消息内部」（判据与理由见 `restore_is_exact`）。
         //
-        // 后一种以前被当成「在底部」直接贴底，而贴底位置是 `内容末尾 − 视口高` **现算**
-        // 的：切走期间内容只要长了一点（流式收尾 / 工具结果 / 产出物块到达），切回来
-        // 看到的就是另一个位置 —— 用户实测「切走前在红框那条，切回来到底了」。
-        // 代价是这一次不再自动跟底（`scroll_to` 会 `stop_following`），但那正是
-        // 「保持我离开时看的东西」的语义；要继续看最新，滚到底即可。
-        let restore_exact = scrolled_up_at_park || anchor_offset > px(0.);
+        // 精确恢复的代价是这一次不再自动跟底（`scroll_to` 会 `stop_following`），
+        // 但那正是「保持我离开时看的东西」的语义；要继续看最新，滚到底即可。
+        let restore_exact =
+            restore_is_exact(followed_tail_at_park, scrolled_up_at_park, anchor_offset);
         // ⚠️ **复用**快照里那个 `ListState`，不要新建。
         //
         // 这是「上滚一屏后切回必贴底」的根因所在，也是唯一不需要任何补帧动作的修法。
@@ -1640,6 +1671,46 @@ mod projection_tests {
     #[test]
     fn empty_projection_is_not_usable() {
         assert!(!projection_usable(3, 3, true, 0));
+    }
+
+    // ── 第二个判据：「精确恢复 vs 贴底」（`restore_is_exact`）──
+    //
+    // 2026-12 用户实测回归：**在会话底部**切走再切回，落到原处附近但偏几十~几百 px
+    // （1.2.13 之前正常）。根因是 1.3.0 的 gpui-pre 整代升级：贴底的锚点表示从
+    // `(count, 0)` 变成归一化后的具体项（偏移必然 > 0），旧判据
+    // `scrolled_up_at_park || anchor_offset > 0` 于是把「在底部」读成「在上滚」。
+    use crate::sessions::restore_is_exact;
+    use gpui_kit::px;
+
+    /// 贴底（引擎跟随）park：偏移 > 0 是引擎的正常表示，**不得**据此精确恢复。
+    ///
+    /// 判别力：这条用例在旧判据下必红（旧实现返回 `true`，实测切回偏 200px）。
+    #[test]
+    fn pinned_bottom_park_never_restores_exactly() {
+        assert!(
+            !restore_is_exact(true, false, px(1860.)),
+            "贴底时偏移>0 是 0.3.15 正常的贴底表示，据此精确恢复会让「在底部」\
+             切回后偏「切走期间内容增长量」（实测 200px）"
+        );
+    }
+
+    /// 用户确实上滚过（非贴底）→ 精确恢复到原处。
+    #[test]
+    fn scrolled_up_park_restores_exactly() {
+        assert!(restore_is_exact(false, true, px(0.)));
+    }
+
+    /// 非贴底、未上滚、视口顶部落在长消息**内部** → 精确恢复（否则只带 `seq`
+    /// 会把视口钉到该消息顶部，切回整体上移 —— 2026-11-24 修的那条）。
+    #[test]
+    fn long_message_interior_park_restores_exactly() {
+        assert!(restore_is_exact(false, false, px(1860.)));
+    }
+
+    /// 非贴底、未上滚、视口顶对齐消息边界 → 与「贴底」等价，走 `scroll_to_end`。
+    #[test]
+    fn boundary_aligned_park_falls_back_to_bottom() {
+        assert!(!restore_is_exact(false, false, px(0.)));
     }
 
     /// `restore_view_state` 的返回值三分：无快照 = Miss，有快照但投影不可用 = Stale。

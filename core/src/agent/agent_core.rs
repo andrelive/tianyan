@@ -253,6 +253,60 @@ impl Agent {
             .and_then(|h| h.model_selection)
     }
 
+    /// 把「本轮实际生效」的模型/思考强度**固化进会话头**（每一轮都执行）。
+    ///
+    /// 为什么每一轮而不是只在建会话时：用户可以在任何一轮改档位（输入区的思考强度
+    /// 下拉），只在首轮固化会让中途的修改在重启后丢失。
+    ///
+    /// 为什么必须固化：`thinking_effort` 在内核里只是**本轮请求参数**
+    /// （`loop.rs` 直接 `request.with_thinking_effort`），从不写会话头；而
+    /// `GET /sessions/{id}/model` 读的正是会话头 —— 不写就永远返回空，界面回落
+    /// 「default」（用户实测：新建会话选的 max，重启后变 default）。
+    ///
+    /// 只在**请求显式带了选择**时写：三个字段都没带说明这一轮用户没表达偏好，
+    /// 把「默认模型 / 默认档位」写进会话头会让界面把默认值显示成「用户选择」，
+    /// 语义漂移。`thinking` 不补模型默认值，`None` 就写 `None`。
+    ///
+    /// 失败只记 warn：固化为「顺带持久化」，本轮仍按该选择运行，不能因此阻断对话。
+    pub(crate) async fn persist_turn_model_selection(
+        &self,
+        session_id: &str,
+        explicit_provider: Option<&str>,
+        explicit_model: Option<&str>,
+        explicit_thinking: Option<&str>,
+        resolved: &crate::session::types::ResolvedModelSelection,
+    ) {
+        if explicit_provider.is_none() && explicit_model.is_none() && explicit_thinking.is_none() {
+            return;
+        }
+        let Some(provider) = resolved.provider.clone() else {
+            return;
+        };
+        let selection = crate::session::types::SessionModelSelection {
+            provider,
+            model: resolved.model.clone(),
+            thinking: resolved.thinking.clone(),
+        };
+        match self.working_sets.ensure(session_id).await {
+            Ok(ws) => {
+                if let Err(e) = ws.upsert_model_selection(selection).await {
+                    tracing::warn!(
+                        error = %e,
+                        session = %session_id,
+                        "固化会话级模型选择失败（本轮仍按该选择运行）"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    session = %session_id,
+                    "固化会话级模型选择：工作集不可用，跳过"
+                );
+            }
+        }
+    }
+
     /// 请求中止该会话**当前活动轮**（ADR-035 §9 / U10）。
     ///
     /// 「停止」端点在没有用户请求级取消标志时经此置位（唤醒轮/后台轮自己

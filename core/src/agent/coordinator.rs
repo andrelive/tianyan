@@ -312,6 +312,9 @@ impl AgentCoordinator for Agent {
 
         // 模型选择解析：请求参数 > 会话级选择 > Agent 默认配置（session.rs 单点合并）
         let header_selection = self.session_model_selection(session_id).await;
+        // 显式选择要在 resolve **之前**留一份：`resolve_model_selection` 会 move 走
+        // `thinking_effort`，而"是否要固化"的判据是「请求有没有显式带偏好」。
+        let explicit_thinking = thinking_effort.clone();
         let resolved = crate::session::types::resolve_model_selection(
             provider,
             model,
@@ -322,6 +325,17 @@ impl AgentCoordinator for Agent {
 
         // 1. Load session and build state
         let state = self.load_and_build_state(session_id).await?;
+        // 会话级选择随**每一轮**固化：首轮连会话行一起建（用户可能在新建会话里就
+        // 选了思考强度），之后每轮覆盖（用户可能中途改档位）。不写的话重启后
+        // `GET /sessions/{id}/model` 返回空，界面回落 default。
+        self.persist_turn_model_selection(
+            session_id,
+            provider,
+            model,
+            explicit_thinking.as_deref(),
+            &resolved,
+        )
+        .await;
 
         // 2-6. 共享编排骨架：快照 → 持久化 → 上下文 → AgentLoop → 结果 → 指标 → 压缩
         // 非流式路径无可取消源（HTTP 请求生命周期内），传 None
@@ -371,6 +385,8 @@ impl AgentCoordinator for Agent {
 
         // 模型选择解析：请求参数 > 会话级选择 > Agent 默认配置（session.rs 单点合并）
         let header_selection = self.session_model_selection(session_id).await;
+        // 显式选择先留一份（resolve 会 move 走 thinking_effort）
+        let explicit_thinking = thinking_effort.clone();
         let resolved = crate::session::types::resolve_model_selection(
             provider,
             model,
@@ -392,6 +408,15 @@ impl AgentCoordinator for Agent {
                 return Ok(());
             }
         };
+        // 每一轮固化会话级选择（与 `process_message` 同一条理由，见该方法文档）
+        self.persist_turn_model_selection(
+            session_id,
+            provider,
+            model,
+            explicit_thinking.as_deref(),
+            &resolved,
+        )
+        .await;
 
         let start = Instant::now();
         // 注入取消标志：工具执行（含同步委托）期间也能响应停止

@@ -457,6 +457,95 @@ impl ClientApp {
             );
         }
         theme_block = theme_block.child(theme_cards);
+
+        // ── 块体风格：与配色**正交**的另一维（形状 vs 颜色）─────────────
+        //
+        // 三档共用同一个外壳实现（`msg::render_block_shell`），切换只是换几何参数，
+        // 所以这里不需要为每档单独调色 —— 预览条也直接按该档的几何画，
+        // 与真实渲染同源（预览与实际不一致是最容易骗到自己的坑）。
+        theme_block = theme_block.child(
+            div()
+                .mt_1()
+                .text_xs()
+                .text_color(rgb(colors::TEXT_SECONDARY()))
+                .child("块体风格（会话里的思考块 / 工具卡 / 后台事件行）"),
+        );
+        let mut skin_cards = div().flex().flex_row().gap_2().flex_wrap();
+        for kind in BlockSkinKind::ALL {
+            let is_cur = current_skin() == kind;
+            let s = kind.skin();
+            // 迷你示意：上条=头部，下条=展开面，按该档的真实几何画
+            let mut demo = div().w_full().overflow_hidden();
+            if s.border_w > 0. {
+                demo = demo.border_1().border_color(rgb(colors::BORDER()));
+            }
+            // U3 的轨道画在**块自己**身上（宿主容器会把正文也圈进去）。
+            if s.rail_w > 0. {
+                demo = demo
+                    .border_l(px(s.rail_w))
+                    .border_color(rgb(colors::TEXT_TERTIARY()));
+            }
+            if s.filled {
+                demo = demo.bg(rgb(colors::BG_SECONDARY()));
+            }
+            if s.radius > 0. {
+                demo = demo.rounded(px(s.radius));
+            }
+            let demo = demo
+                .child(div().h(px(6.)).w_full().bg(rgb(colors::TEXT_TERTIARY())))
+                .child(div().h(px(10.)).w_full().bg(rgb(colors::BG_TERTIARY())));
+            skin_cards = skin_cards.child(
+                div()
+                    .id(("skin", kind as usize))
+                    .w(px(208.))
+                    .rounded_lg()
+                    .border_1()
+                    .border_color(rgb(if is_cur {
+                        colors::ACCENT()
+                    } else {
+                        colors::BORDER()
+                    }))
+                    .bg(rgb(colors::BG_SECONDARY()))
+                    .cursor_pointer()
+                    .p_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(div().flex().flex_row().items_center().gap_2().child(demo))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(colors::TEXT_PRIMARY()))
+                                    .child(kind.label()),
+                            )
+                            .child(if is_cur {
+                                div()
+                                    .text_size(px(10.))
+                                    .text_color(rgb(colors::ACCENT()))
+                                    .child("✓ 当前")
+                                    .into_any_element()
+                            } else {
+                                div().into_any_element()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.))
+                            .text_color(rgb(colors::TEXT_TERTIARY()))
+                            .child(kind.hint()),
+                    )
+                    .on_click(cx.listener(move |this, _, _window, cx| {
+                        this.apply_skin_with(kind, cx);
+                    })),
+            );
+        }
+        theme_block = theme_block.child(skin_cards);
         theme_block.into_any_element()
     }
 

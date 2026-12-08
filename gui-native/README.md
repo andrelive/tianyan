@@ -17,9 +17,10 @@
 发布形态：`gui-native` 是**唯一发布渠道**（单 exe + 内嵌 axum server）。
 `tauri/` 已于 2026-10 删除；Web 端 `gui-vite/` 已于 2026-11 退役并删除目录（它曾是同一套 HTTP/SSE 协议的对照实现）。
 
-技术选型：**`gpui-kit 0.6`**（Longbridge 门面，绑 `gpui-pre 0.3.6` 快照）。
+技术选型：**`gpui-kit 0.12`**（Longbridge 门面，绑 `gpui-pre 0.3.15` 快照）。
 快照经 `Cargo.toml` 的 `[patch.crates-io]` 接入 `vendor/gpui-pre`，其中
-`src/elements/list.rs` 带 21 处本地修改（消息列表的滚动位置与保位），清单见
+`src/elements/list.rs` 带 4 个 `[天演 patch]` 标记（3 处行为修改 + 1 处 `#[allow(dead_code)]`，
+管的是消息列表的滚动位置与保位），清单与升级流程见
 [`vendor/gpui-pre/PATCHES.md`](vendor/gpui-pre/PATCHES.md)。
 不直接用官方 `gpui`（crates.io 停在 0.2.2、315 天未发版），也不用 `gpui-ce`（采用面小）。
 

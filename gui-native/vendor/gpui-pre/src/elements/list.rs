@@ -72,6 +72,10 @@ struct StateInner {
     measuring_behavior: ListMeasuringBehavior,
     item_measurement_ready: Option<Box<dyn Fn(usize, &App) -> bool>>,
     follow_state: FollowState,
+    // [天演 patch] 新项的初始高度来源。见 `set_size_hint_provider` 的说明：
+    // 上游 `splice` 把新项一律建成 `size_hint: None`（高度按 0 计），于是滚动定位
+    // （`scroll()` 里的绝对像素 → item 换算）在"未测量项"密集的区域严重失真。
+    size_hint_provider: Option<Rc<dyn Fn(usize) -> Option<Pixels>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -328,6 +332,7 @@ impl ListState {
             measuring_behavior: ListMeasuringBehavior::default(),
             item_measurement_ready: None,
             follow_state: FollowState::default(),
+            size_hint_provider: None,
         })));
         state.splice(0..0, item_count);
         state
@@ -504,6 +509,9 @@ impl ListState {
         focus_handles: impl IntoIterator<Item = Option<FocusHandle>>,
     ) {
         let state = &mut *self.0.borrow_mut();
+        // [天演 patch] 新项的高度不再一律是 `None`：优先取应用层注入的已知高度
+        // （理由见 `set_size_hint_provider`）。
+        let hint_provider = state.size_hint_provider.clone();
 
         let mut old_items = state.items.cursor::<Count>(());
         let mut new_items = old_items.slice(&Count(old_range.start), Bias::Right);
@@ -512,11 +520,16 @@ impl ListState {
         let mut spliced_count = 0;
         new_items.extend(
             focus_handles.into_iter().map(|focus_handle| {
+                let ix = old_range.start + spliced_count;
                 spliced_count += 1;
-                ListItem::Unmeasured {
-                    size_hint: None,
-                    focus_handle,
-                }
+                let size_hint = hint_provider
+                    .as_ref()
+                    .and_then(|f| f(ix))
+                    .map(|height| Size {
+                        width: px(0.),
+                        height,
+                    });
+                ListItem::Unmeasured { size_hint, focus_handle }
             }),
             (),
         );
@@ -652,6 +665,55 @@ impl ListState {
     /// The consumer must request a new frame when measurement becomes ready.
     pub fn set_item_measurement_readiness(&self, ready: impl Fn(usize, &App) -> bool + 'static) {
         self.0.borrow_mut().item_measurement_ready = Some(Box::new(ready));
+    }
+
+    /// [天演 patch] 注册「新项初始高度」的来源。
+    ///
+    /// # 为什么需要它
+    ///
+    /// 上游把 `splice` 进来的项一律建成 `ListItem::Unmeasured { size_hint: None }`，
+    /// 而 `ListItemSummary` 对无 hint 的项按 **`px(0.)` 计入累计高度**
+    /// （见 `impl sum_tree::Item for ListItem`）。滚轮滚动是这样定位的：
+    ///
+    /// ```text
+    /// 当前像素 = find(Count(item_ix)).height + offset_in_item   // ← 累计高度（含 0）
+    /// 目标像素 = 当前像素 - delta
+    /// 新锚点   = find(Height(目标像素))                          // ← 又用累计高度
+    /// ```
+    ///
+    /// 视口上方未测量的项全按 0 高 ⇒ 累计高度严重偏小 ⇒ 上滚经过「短消息 + 长输出」
+    /// 这类高度差极大的区域时，落点会落在错误的项上；等该项真正测量完成、累计高度
+    /// 跳变，同一锚点对应的像素随之改变 —— 视觉上就是一次跳动。
+    ///
+    /// 官方在 `VirtualList` 文档里把这条写死了：measure-as-you-scroll 的代价就是
+    /// "scrollbar jumps; scroll position drifts"，要精确就必须**预先提供每项尺寸**。
+    /// 这个 provider 就是应用层提供尺寸的入口（天演按 `seq` 维护消息高度缓存）。
+    pub fn set_size_hint_provider(
+        &self,
+        provider: impl Fn(usize) -> Option<Pixels> + 'static,
+    ) {
+        self.0.borrow_mut().size_hint_provider = Some(Rc::new(provider));
+    }
+
+    /// [天演 patch] 导出全表「已知高度」（已测量项 = 真实高度，未测量项 = hint）。
+    ///
+    /// 应用层用它把刚测出来的高度写回自己的缓存，下一轮 `splice` 时再经
+    /// [`Self::set_size_hint_provider`] 注入回去。`None` = 该项高度仍未知。
+    pub fn known_heights(&self) -> Vec<Option<Pixels>> {
+        let state = self.0.borrow();
+        let count = state.items.summary().count;
+        let mut out = Vec::with_capacity(count);
+        let mut cursor = state.items.cursor::<Count>(());
+        cursor.seek(&Count(0), Bias::Right);
+        loop {
+            let Some(item) = cursor.item() else { break };
+            out.push(item.size_hint().map(|s| s.height));
+            if out.len() >= count {
+                break;
+            }
+            cursor.next();
+        }
+        out
     }
 
     /// Returns whether the list is currently actively following the

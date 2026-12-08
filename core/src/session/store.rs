@@ -667,6 +667,43 @@ impl SessionStore {
         Ok(())
     }
 
+    /// 写入会话头部；**行不存在则插入**（upsert）。
+    ///
+    /// 与 [`Self::update_header`] 的区别只在"会话行还不存在"这一种情形。
+    /// 为什么需要它：会话级模型/思考强度是**首轮就已确定**的运行期事实
+    /// （用户可能在新建会话里就选了 `max`，而会话行本来要等第一条消息落库
+    /// 才出现）。若只走 UPDATE，首轮那次固化会以 not_found 失败，用户的
+    /// 选择就只活在进程内存里 —— 重启后 `GET /sessions/{id}/model` 返回空，
+    /// 界面回落「default」（用户实测：新建会话选 max，重启后变 default）。
+    ///
+    /// # Errors
+    /// * SQLite 写入失败时返回 TianyanError。
+    pub(crate) async fn upsert_header(
+        &self,
+        session_id: &str,
+        header: &SessionHeader,
+    ) -> Result<(), TianyanError> {
+        let header_json = serde_json::to_string(header).map_err(|e| {
+            TianyanError::Custom(format!("session: session_store: 序列化错误：{e}"))
+        })?;
+        let created_at = header.created_at.map(|t| t.timestamp_millis()).unwrap_or(0);
+        let conn = self.db.lock().await;
+        conn.execute(
+            "INSERT INTO session_meta (session_id, header_json, created_at, updated_at, parent_session_id) \
+             VALUES (?1, ?2, ?3, datetime('now'), ?4) \
+             ON CONFLICT(session_id) DO UPDATE SET header_json = excluded.header_json, \
+             created_at = excluded.created_at, updated_at = excluded.updated_at",
+            rusqlite::params![
+                session_id,
+                header_json,
+                created_at,
+                header.parent_session_id
+            ],
+        )
+        .map_err(|e| sqlite_error("会话头部 upsert 失败", e))?;
+        Ok(())
+    }
+
     /// 轻量列出所有主会话（仅元数据，不加载消息；按最后消息时间倒序）。
     ///
     /// ADR-026：子智能体会话（parent_session_id 非空）不进会话列表。
@@ -1346,6 +1383,53 @@ mod tests {
         db.init_schemas().await.unwrap();
         let recall = SessionRecall::new(db.clone()).unwrap();
         (SessionStore::new(db).unwrap(), recall)
+    }
+
+    /// 首轮固化：会话行**还不存在**时，`upsert_header` 必须把行建出来并写入选择；
+    /// 而 `update_header` 保持旧语义（不存在 → not_found）。
+    ///
+    /// 回归背景（用户实测）：新建会话时选的思考强度 `max`，重启后回落 `default`。
+    /// 根因是该选择只作为**本轮请求参数**流向模型、从不写会话头；而首轮若用
+    /// `update_header` 固化，会话行尚未落库（`session_meta` 要等第一条消息写入
+    /// 才出现），会以 not_found 静默失败 —— 内核只 warn，界面上看不出任何异常。
+    #[tokio::test]
+    async fn test_upsert_header_creates_missing_session_row() {
+        let store = make_store().await;
+        let header = SessionHeader {
+            model_selection: Some(crate::session::types::SessionModelSelection {
+                provider: "ollama".to_string(),
+                model: "glm".to_string(),
+                thinking: Some("max".to_string()),
+            }),
+            ..SessionHeader::default()
+        };
+
+        assert!(
+            store.update_header("s-new", &header).await.is_err(),
+            "update_header 对不存在的会话仍应报错（既有契约不变）"
+        );
+
+        store.upsert_header("s-new", &header).await.unwrap();
+        let loaded = store.load("s-new").await.unwrap().unwrap();
+        let selection = loaded
+            .0
+            .model_selection
+            .expect("首轮固化后会话头应含 model_selection");
+        assert_eq!(selection.thinking.as_deref(), Some("max"));
+        assert_eq!(selection.model, "glm");
+
+        // 幂等：同一份再写一次不报错、也不产生重复行
+        store.upsert_header("s-new", &header).await.unwrap();
+        let count: i64 = {
+            let conn = store.db.lock().await;
+            conn.query_row(
+                "SELECT COUNT(*) FROM session_meta WHERE session_id = 's-new'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(count, 1, "upsert 不得产生重复会话行");
     }
 
     #[tokio::test]

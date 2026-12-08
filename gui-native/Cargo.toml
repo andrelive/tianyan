@@ -101,12 +101,14 @@ ttf-parser = { opt-level = 3 }
 # ── 本地 patch 的 gpui-pre ──────────────────────────────────────────────
 #
 # 这是一份**维护中的分叉**，不是可随手 `cargo update` 的依赖：
-# `vendor/gpui-pre/src/elements/list.rs` 里有 21 处本地修改（标记
-# `[天演 patch]`），修的是上游的滚动位置缺陷（宽度未知时按 MaxContent 量高度、
-# 布局层自动归一化成贴底、`scroll()` 先减后钳）。
+# `vendor/gpui-pre/src/elements/list.rs` 里有 4 个 `[天演 patch]` 标记
+# （3 处行为修改 + 1 处 `#[allow(dead_code)]`）：`scroll()` 先把位置钳到
+# `scroll_max` 再减 delta、跟随只由**用户滚动**驱动且只有「下滚到内容末尾」
+# 才重新跟随、`layout_items()` 删掉「位置回到末尾 ⇒ 重新跟随」判据。
 #
-# 修改清单、每处的理由与**升级流程**见 `vendor/gpui-pre/PATCHES.md`。
-# 升级 gpui-pre 时必须逐条平移这 21 处，否则切回会话跳变会静默复活
-# （编译照过、单测照绿，只有用户切回时才表现为「又跳了」）。
+# 修改清单、每处理由与**升级流程**见 `vendor/gpui-pre/PATCHES.md`。
+# 升级 gpui-pre 时必须逐条平移这 4 个标记，并用 `gui-native/scroll-probe`
+# 判定能否退役（删掉某处 patch 后 7 条仍全绿才允许删）；否则「上滚被拽回 /
+# 切回会话跳变」会静默复活（编译照过、单测照绿，只有用户上滚或切回时才表现为「又跳了」）。
 [patch.crates-io]
 gpui-pre = { path = "vendor/gpui-pre" }

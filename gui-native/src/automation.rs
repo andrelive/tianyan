@@ -348,6 +348,10 @@ impl ClientApp {
             // 当前外观（graphite / parchment / midnight）
             "theme": crate::current_theme().key(),
             "themes": crate::ThemeKind::ALL.iter().map(|t| t.key()).collect::<Vec<_>>(),
+            // 块体风格（flat / hollow / rail）：与 theme 正交的独立维度，
+            // 自动化验收靠它断言「换风格不影响配色、换配色不影响几何」。
+            "skin": crate::current_skin().key(),
+            "skins": crate::BlockSkinKind::ALL.iter().map(|s| s.key()).collect::<Vec<_>>(),
             "status": &self.status,
             // 瞬时提示栈（断言「错误不再被状态行覆盖」看这里）
             "notices": self

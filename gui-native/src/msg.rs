@@ -644,6 +644,195 @@ pub(crate) fn summarize_tool_target(raw: &str) -> String {
     clip(raw.trim())
 }
 
+/// 收起态的「调用形态 + 参数数 + 关键参数」（L4）。
+///
+/// # 为什么要换掉「取常见字段 → 从头截 80 字」
+///
+/// 长命令被切在中间，**尾部的关键参数全丢**（`-OutputDir …`、重定向、
+/// `-Configuration Release`），而它往往正是"这条命令在干什么"的答案。L4 的取舍：
+/// 收起态只回答「调了什么、几个参数、关键那一个」，完整命令与全部参数留在展开体
+/// —— 要看 / 复制完整命令必须展开，这是它"最克制"的代价（已知并接受）。
+///
+/// # 分派按工具语义，不做跨工具猜测
+///
+/// - **命令类**（参数里有 `command` / `cmd`）：按 shell 分词（尊重引号），形态取
+///   「可读目标」（`.ps1` / `.py` / `.exe` 或带路径的 token，取 basename），
+///   参数数 = 以 `-` 开头的 token 数，关键参数 = 第一个开关及其取值；
+/// - **文件类 / 其他**：形态取路径的 basename（`summarize_tool_target` 负责挑字段），
+///   关键参数取首个分页/计数类数值字段（`offset` / `limit` / `count` …）。
+pub(crate) struct CallShape {
+    /// 形态（等宽展示，最宽 40 字符）
+    pub(crate) shape: String,
+    /// 参数个数
+    pub(crate) param_count: usize,
+    /// 关键参数（可为空）
+    pub(crate) key: String,
+}
+
+/// 是否像一个命令行开关（`-File` / `--output-dir`）。
+///
+/// 刻意**不把 `/xxx` 当开关**：那与 Unix 绝对路径同形，猜错比不猜更误导
+/// （Windows 的 `/qn` 这类会漏计，代价只是参数数少一个）。
+///
+/// 用 `len() > 1` 而不是切 `[1..]` 判第二个字节：后者遇到多字节字符
+/// （`-中文`）会在 UTF-8 边界上 panic。
+fn is_flag(token: &str) -> bool {
+    token.len() > 1 && token.starts_with('-')
+}
+
+/// 按空白切分命令行，**引号内的空白不切**（`-File "a b.ps1"` 是一个 token）。
+fn shell_tokens(command: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    for ch in command.chars() {
+        match quote {
+            Some(q) if ch == q => quote = None,
+            Some(_) => cur.push(ch),
+            None if ch == '"' || ch == '\'' => quote = Some(ch),
+            None if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    out.push(std::mem::take(&mut cur));
+                }
+            }
+            None => cur.push(ch),
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+/// 命令行的「可读目标」：优先脚本/可执行文件名，其次第一个非开关 token。
+fn command_shape(tokens: &[String]) -> String {
+    fn basename(t: &str) -> String {
+        t.rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(t)
+            .chars()
+            .take(40)
+            .collect()
+    }
+    const EXEC_EXT: [&str; 6] = [".ps1", ".py", ".exe", ".cmd", ".bat", ".sh"];
+    for t in tokens.iter().skip(1) {
+        let lower = t.to_ascii_lowercase();
+        if EXEC_EXT.iter().any(|e| lower.ends_with(e)) {
+            return basename(t);
+        }
+    }
+    tokens
+        .iter()
+        .find(|t| !is_flag(t) && !t.contains('>'))
+        .map(|t| basename(t))
+        .unwrap_or_default()
+}
+
+/// 关键参数：优先第一个**带取值**的开关（`-Configuration Release` 比裸开关
+/// `-NoProfile` 信息量大），其次裸开关，最后重定向片段。
+///
+/// `shape` 用来跳过「取值就是形态本身」的开关：`-File build-msi.ps1` 里的
+/// `build-msi.ps1` 已经在头部作形态展示过，重复一遍只会把真正有信息量的那个开关
+/// 挤出去（实测 `-Configuration Release` 就是这么被挤掉的）。
+fn command_key(tokens: &[String], shape: &str) -> String {
+    for (ix, t) in tokens.iter().enumerate() {
+        if !is_flag(t) {
+            continue;
+        }
+        if let Some(v) = tokens
+            .get(ix + 1)
+            .filter(|v| !is_flag(v) && !v.contains('>'))
+        {
+            let repeats_shape = !shape.is_empty()
+                && (v.as_str() == shape
+                    || v.ends_with(&format!("\\{shape}"))
+                    || v.ends_with(&format!("/{shape}")));
+            if repeats_shape {
+                continue;
+            }
+            return format!("{t} {v}").chars().take(40).collect();
+        }
+    }
+    if let Some(bare) = tokens.iter().find(|t| is_flag(t)) {
+        return bare.chars().take(40).collect();
+    }
+    tokens
+        .iter()
+        .find(|t| t.contains('>'))
+        .map(|t| t.chars().take(40).collect())
+        .unwrap_or_default()
+}
+
+/// L4 摘要：见 [`CallShape`] 文档。
+pub(crate) fn summarize_call(raw: &str) -> CallShape {
+    let map = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| v.as_object().cloned());
+
+    if let Some(cmd) = map.as_ref().and_then(|m| {
+        m.get("command")
+            .or_else(|| m.get("cmd"))
+            .and_then(|v| v.as_str())
+    }) {
+        let tokens = shell_tokens(cmd);
+        let param_count = tokens.iter().filter(|t| is_flag(t)).count();
+        let shape = command_shape(&tokens);
+        return CallShape {
+            key: command_key(&tokens, &shape),
+            shape,
+            param_count,
+        };
+    }
+
+    // 文件类 / 其他：形态取 basename，关键参数取首个分页/计数类字段。
+    let target = summarize_tool_target(raw);
+    let shape = target
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(target.as_str())
+        .chars()
+        .take(40)
+        .collect::<String>();
+    let key = map
+        .as_ref()
+        .and_then(|m| {
+            ["offset", "limit", "head_limit", "max_results", "count"]
+                .iter()
+                .find_map(|f| {
+                    m.get(*f)
+                        .and_then(|v| v.as_u64())
+                        .map(|n| format!("{f}={n}"))
+                })
+        })
+        .unwrap_or_default();
+    CallShape {
+        shape,
+        param_count: map.as_ref().map_or(0, |m| m.len()),
+        key,
+    }
+}
+
+/// 工具结果当前的展开态（三态判定的**唯一实现**）。
+///
+/// 三态：缺省（失败卡缺省展开）/ 手动展开 / 手动收起。渲染与点击各算一次，
+/// 必须同源 —— 否则会出现「看着是展开的，点一下却什么都没变」。
+pub(crate) fn tool_result_is_open(
+    in_open_set: bool,
+    in_closed_set: bool,
+    default_open: bool,
+) -> bool {
+    in_open_set || (default_open && !in_closed_set)
+}
+
+/// 失败时是否要在正文里**单独**渲染一块错误文本。
+///
+/// 只有「有 error 且**没有** result」才需要：多数工具失败时 `result` 就是那段错误
+/// 文本，两者都画等于同一句话念两遍（用户截图），而头部 ✗ 与红色边框/竖线已经
+/// 表达了状态。纯函数便于钉住 —— 判据一旦回退，用户看到的就是重复的错误。
+pub(crate) fn shows_error_block(has_error: bool, has_result: bool) -> bool {
+    has_error && !has_result
+}
+
 /// 把折叠键写回 view 并重绘（`gpui_list` 的渲染闭包只有 `&mut App`）。
 pub(crate) fn toggle_expand(
     app: &AppRef,
@@ -658,6 +847,36 @@ pub(crate) fn toggle_expand(
             let set = which(&mut state);
             if !set.remove(&key) {
                 set.insert(key.clone());
+            }
+            cx.notify();
+        });
+    }
+}
+
+/// 工具结果的展开切换，支持**缺省展开**（失败卡）。
+///
+/// 二态的 [`toggle_expand`] 不够用：失败卡的结果缺省就是展开的（错误原因在里面），
+/// 而那个 fn 的语义是「在集合里 = 展开、不在 = 收起」，无法表达第三态
+/// 「缺省展开但用户手动关掉了」。所以这里用「展开集合 ∨ (缺省展开 ∧ 未被手动关)」
+/// 算当前态，点击时把 `tool_result_closed` 一起维护。
+pub(crate) fn toggle_tool_result(app: &AppRef, key: String, default_open: bool, cx: &mut App) {
+    let weak = app.lock().ok().and_then(|g| g.clone());
+    if let Some(w) = weak {
+        let _ = w.update(cx, |this: &mut ClientApp, cx| {
+            let mut state = this.data().expand.borrow_mut();
+            let open_now = tool_result_is_open(
+                state.tool_result.contains(&key),
+                state.tool_result_closed.contains(&key),
+                default_open,
+            );
+            if open_now {
+                state.tool_result.remove(&key);
+                if default_open {
+                    state.tool_result_closed.insert(key.clone());
+                }
+            } else {
+                state.tool_result_closed.remove(&key);
+                state.tool_result.insert(key.clone());
             }
             cx.notify();
         });
@@ -759,6 +978,193 @@ pub(crate) fn render_stream_hint(id: impl Into<ElementId>, label: impl Into<Stri
         .into_any_element()
 }
 
+/// 块的**状态角色**：决定外壳取哪一个颜色角色（不是具体色值）。
+///
+/// 为什么用角色而不是色值：块体外壳由皮肤（`theme::BlockSkin`）参数化，颜色一律
+/// 走 `colors::*()`，这样同一套皮肤在三个配色下自动成立（见 `theme::BlockSkin`
+/// 文档里的"硬约束"）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlockStatus {
+    /// 中性（进行中 / 信息类）
+    Neutral,
+    /// 成功
+    Ok,
+    /// 失败
+    Err,
+}
+
+/// 统一块体外壳：**所有可折叠块共用这一个实现**。
+///
+/// 改造前思考块（1px 边框 + 三级面填充）、工具卡（1px 边框 + 二级面填充 + 内部还有
+/// 第二个折叠头）、后台事件行（自成一套）三种长相，连展开面的分隔线策略都不一致
+/// —— 同一会话里三种可折叠块三种长相，互相衬得难看（用户截图）。
+///
+/// 皮肤参数化之后，**差异只允许来自皮肤**：任何块都不再自己写边框、填充、圆角、
+/// 头部内边距。要加新块时只提供「头部」和「展开内容」两段。
+///
+/// 结构：
+///
+/// ```text
+/// container(border? / fill? / radius? / rail?)
+///   ├─ head_wrap(padding = skin.head_pad)
+///   │    └─ header                          ← 调用方：图标 + 名称 + 目标 + 状态
+///   └─ body_wrap(divider? / padding = skin.body_pad_x)
+///        └─ body                           ← 调用方：展开内容
+/// ```
+///
+/// `body` 为 `None` 时只有头部 —— 这正是"收起态就是一行"的形态（U1 + L4 的目标：
+/// 长工具调用在收起态也只是一行事件，完整命令留在展开体里）。
+pub(crate) fn render_block_shell(
+    kind: BlockSkinKind,
+    status: BlockStatus,
+    header: AnyElement,
+    body: Option<AnyElement>,
+) -> AnyElement {
+    let s = kind.skin();
+    // `w_full` 与改造前事件行的显式宽度一致：三个块都该占满消息列宽，
+    // 收窄会让同一个会话里的块出现不同左边界。
+    let mut container = div().w_full().overflow_hidden();
+    if s.rail_w > 0. {
+        // 轨道画在**块自己**身上（不是宿主容器）：容器是整条消息，会把正文和代码块
+        // 一起圈进去（用户截图指出）。块级之后，"连续步骤一条线"靠间距进块内
+        // padding 实现 —— 见下面的 `py`，以及 `render_msg_body` 里 U3 的 gap=0。
+        container = container
+            .border_l(px(s.rail_w))
+            .border_color(rgb(colors::TEXT_TERTIARY()))
+            .py(px(s.block_gap / 2.));
+    }
+    if s.border_w > 0. {
+        container = container.border_1().border_color(rgb(match status {
+            BlockStatus::Err => colors::ERROR(),
+            _ => colors::BORDER(),
+        }));
+    }
+    if s.filled {
+        container = container.bg(rgb(colors::BG_SECONDARY()));
+    }
+    if s.radius > 0. {
+        container = container.rounded(px(s.radius));
+    }
+
+    container = container.child(
+        div()
+            .px(px(s.head_pad.0))
+            .py(px(s.head_pad.1))
+            .child(header),
+    );
+
+    if let Some(b) = body {
+        // 展开面的上下内边距收紧到 4px：原来 6/8 让「工具结果」与头部之间、以及块与
+        // 下一块之间都松（用户实测："工具调用之间的上下间隔有点大"）。
+        let mut wrap = div().px(px(s.body_pad_x)).pb(px(4.));
+        wrap = if s.divider {
+            wrap.border_t_1()
+                .border_color(rgb(colors::BORDER()))
+                .pt(px(4.))
+        } else {
+            wrap.pt(px(2.))
+        };
+        container = container.child(wrap.child(b));
+    }
+    container.into_any_element()
+}
+
+/// 头部栅格第一个槽的宽度：chevron（展开指示）。
+const HEAD_SLOT_CHEVRON: f32 = 12.;
+/// 头部栅格第二个槽的宽度：语义图标（工具图标 / 状态图标）。
+const HEAD_SLOT_ICON: f32 = 14.;
+/// 头部栅格与槽之间的间距（与 GPUI `gap_2()` 的 8px 同值，但显式写成常量：
+/// `BlockSkin::body_pad_x` 依赖这个总宽来对齐名称列）。
+pub(crate) const HEAD_GAP: f32 = 8.;
+
+/// 槽容器：固定宽度 + 内容居中（不同尺寸的图标也落在同一条中线上）。
+fn head_slot(w: f32, child: AnyElement) -> AnyElement {
+    div()
+        .w(px(w))
+        .flex_none()
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_center()
+        .child(child)
+        .into_any_element()
+}
+
+/// 头部栅格的第一个槽：chevron。**所有可折叠块都必须有**。
+///
+/// 为什么需要固定栅格：改造前三个块的头部结构各不相同 —— 事件行是
+/// 「chevron + 状态图标」（两个槽）、思考块只有 chevron（一个槽）、工具卡
+/// **用工具图标代替了 chevron**（零个槽，而且图标 14px）。于是三者的文字起点
+/// 各不相同，整列看起来是歪的（用户截图："这两个样式，没对齐"）。
+///
+/// 工具卡此前没有 chevron 还带来一个隐蔽问题：它的头部本来就能点开参数，却没有
+/// 任何"可展开"的指示 —— 补上之后"可折叠"才是可见的。
+pub(crate) fn head_chevron(open: bool) -> AnyElement {
+    let icon = if open {
+        IconName::ChevronDown
+    } else {
+        IconName::ChevronRight
+    };
+    head_slot(
+        HEAD_SLOT_CHEVRON,
+        svg()
+            .path(icon.path())
+            .size(px(12.))
+            .text_color(rgb(colors::TEXT_TERTIARY()))
+            .into_any_element(),
+    )
+}
+
+/// 头部栅格的第二个槽：语义图标（工具图标 / 状态图标）。
+pub(crate) fn head_icon(icon: IconName, color: u32) -> AnyElement {
+    head_slot(
+        HEAD_SLOT_ICON,
+        svg()
+            .path(icon.path())
+            .size(px(14.))
+            .text_color(rgb(color))
+            .into_any_element(),
+    )
+}
+
+/// 第二个槽的**文字符号**版本（取消态的 `⊘`：图标集里没有与它等价的语义）。
+pub(crate) fn head_icon_text(symbol: &'static str, color: u32) -> AnyElement {
+    head_slot(
+        HEAD_SLOT_ICON,
+        div()
+            .text_size(px(12.))
+            .text_color(rgb(color))
+            .child(symbol)
+            .into_any_element(),
+    )
+}
+
+/// 同轮后续步骤的上下留白（纯函数，便于用单测钉住）。
+///
+/// 现状的 `1px` 是**为有容器的块定的**：边框 / 填充本身提供了分界，1px 只让两块
+/// 贴紧而不重叠。换成无容器的皮肤（U1 扁平 / U3 竖线）后，1px 等于没有分界 ——
+/// 连续两次工具调用会粘成一行，读者看不出那是两步（用户要看的是"几步"）。
+///
+/// 所以间距跟着皮肤走：
+/// - 有**面状**容器（描边或填充）：1px，不浪费纵向空间；
+/// - 无面状容器：取 `skin.block_gap`（U1 8px / U3 6px）。
+///
+/// 竖线（rail）不算面状容器：它不封闭上下边界，两块贴太近时两条竖线会连成一根
+/// 贯穿轨道，反而看不出是两步。
+pub(crate) fn pad_y_for(skin: BlockSkin, compression: bool, is_continuation: bool) -> f32 {
+    if compression {
+        16.0
+    } else if is_continuation {
+        if skin.border_w > 0. || skin.filled {
+            1.0
+        } else {
+            skin.block_gap
+        }
+    } else {
+        14.0
+    }
+}
+
 /// 可折叠的思考块（对齐 Web 版 `ThinkingBlock`）。
 ///
 /// 收起态在 header 上单行显示思考输出的**最后一行**（流式期间实时更新）——
@@ -779,26 +1185,18 @@ pub(crate) fn render_thinking(
         .unwrap_or_default()
         .trim()
         .to_string();
-    let chevron = if open {
-        IconName::ChevronDown
-    } else {
-        IconName::ChevronRight
-    };
+    // 头部内边距交给外壳（`skin.head_pad`）：块自己写 padding 会让皮肤切换失效，
+    // 也是改造前"三种长相"的来源之一。栅格按 `chevron + 图标 + 名称`，思考块没有
+    // 语义图标，所以**不占图标槽**：空槽会把「思考过程」推离箭头 22px（14 槽 + 8
+    // 间距），用户实测"距离过大"。栅格只保证**箭头列**对齐，名称列不参与对齐。
     let mut head = div()
         .id(("think-head", mi * 1000 + si))
-        .px_2()
-        .py_1()
         .flex()
         .flex_row()
         .items_center()
-        .gap_2()
+        .gap(px(HEAD_GAP))
         .cursor_pointer()
-        .child(
-            svg()
-                .path(chevron.path())
-                .size(px(12.))
-                .text_color(rgb(colors::TEXT_TERTIARY())),
-        )
+        .child(head_chevron(open))
         .child(
             div()
                 .flex_shrink_0()
@@ -825,25 +1223,26 @@ pub(crate) fn render_thinking(
     let head = head.on_click(move |_, _, cx| {
         toggle_expand(&app2, key2.clone(), |s| &mut s.thinking, cx);
     });
-    let mut card = div()
-        .rounded_lg()
-        .border_1()
-        .border_color(rgb(colors::BORDER()))
-        .bg(rgb(colors::BG_TERTIARY()))
-        .overflow_hidden()
-        .child(head);
-    if open {
-        card = card.child(
-            div()
-                .px_3()
-                .pb_2()
-                .italic()
-                .text_size(px(13.))
-                .text_color(rgb(colors::TEXT_SECONDARY()))
-                .child(text),
-        );
-    }
-    card.into_any_element()
+    // 展开面恒为**一个面**（不是又一层容器）：思考块与工具卡、事件行共用同一条
+    // 规范，避免"容器里再套容器"的层次堆叠（用户截图里的三层色块就是这么来的）。
+    let body = open.then(|| {
+        div()
+            .rounded_md()
+            .bg(rgb(colors::BG_TERTIARY()))
+            .px_2()
+            .py(px(6.))
+            .italic()
+            .text_size(px(13.))
+            .text_color(rgb(colors::TEXT_SECONDARY()))
+            .child(text)
+            .into_any_element()
+    });
+    render_block_shell(
+        current_skin(),
+        BlockStatus::Neutral,
+        head.into_any_element(),
+        body,
+    )
 }
 
 /// 工具调用卡片（对齐 Web 版 `ToolCallCard`）：头部徽标 + 目标摘要 + 状态，
@@ -861,42 +1260,43 @@ pub(crate) fn render_tool_card(
 ) -> AnyElement {
     let args_key = format!("a:{mi}:{si}");
     let result_key = format!("r:{mi}:{si}");
-    let (args_open, result_open) = {
-        let state = expand.borrow();
-        (
-            state.tool_args.contains(&args_key),
-            state.tool_result.contains(&result_key),
-        )
-    };
-    let (icon, label) = presentation_of(&presentation);
+    // `label`（"命令" / "读取"…）不再展示：图标已经表达动作，而 L4 的头部要塞
+    // 「形态 + 参数数 + 关键参数」，8 个元素在 896px 列宽里会把关键参数挤没。
+    let (icon, _label) = presentation_of(&presentation);
     let error = tool.and_then(|t| t.error.clone());
     let failed = error.is_some();
     let has_result = tool.and_then(|t| t.result.as_ref()).is_some();
     let duration = tool.and_then(|t| t.duration_ms);
-    let target = summarize_tool_target(&arguments);
+    let call = summarize_call(&arguments);
+    // 失败卡的结果**缺省展开**：错误原因就在结果里，收起等于让用户看不到为什么失败
+    // （用户截图里点开"工具结果"才看到同一段错误文本 —— 因为它同时在两处渲染）。
+    let (args_open, result_open) = {
+        let state = expand.borrow();
+        (
+            state.tool_args.contains(&args_key),
+            tool_result_is_open(
+                state.tool_result.contains(&result_key),
+                state.tool_result_closed.contains(&result_key),
+                failed,
+            ),
+        )
+    };
 
+    // 头部内边距交给外壳（`skin.head_pad`），理由同思考块。
     let mut head = div()
         .id(("tool-head", mi * 1000 + si))
-        .px_2()
-        .py_1()
         .flex()
         .flex_row()
         .items_center()
-        .gap_2()
+        .gap(px(HEAD_GAP))
         .cursor_pointer()
-        .child(
-            svg()
-                .path(icon.path())
-                .size(px(14.))
-                .text_color(rgb(colors::TEXT_TERTIARY())),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .text_size(px(13.))
-                .text_color(rgb(colors::TEXT_SECONDARY()))
-                .child(label),
-        )
+        // 工具卡此前**用工具图标代替了 chevron**：既没有"可展开"的指示（头部本来
+        // 就能点开参数），文字起点也与事件行/思考块不同 —— 见 [`head_chevron`] 文档。
+        // 头部的 chevron **只反映参数展开了没有**（点头部展开的就是参数）。
+        // 早先写成 `args_open || result_open`，于是展开「工具结果」时头部箭头也会
+        // 跟着朝下，一行里出现两个朝下箭头，看着像两个都展开了（用户截图报的 bug）。
+        .child(head_chevron(args_open))
+        .child(head_icon(icon, colors::TEXT_TERTIARY()))
         .child(
             div()
                 .flex_shrink_0()
@@ -904,17 +1304,45 @@ pub(crate) fn render_tool_card(
                 .text_color(rgb(colors::TEXT_PRIMARY()))
                 .child(name),
         )
+        // L4：调用形态（脚本 / 路径 / 查询的 basename），等宽、不省略——它本身很短
         .child(
             div()
-                .flex_1()
-                .min_w_0()
+                .flex_shrink_0()
                 .whitespace_nowrap()
-                .text_ellipsis()
-                .overflow_hidden()
+                .font_family("Consolas")
                 .text_size(px(12.))
-                .text_color(rgb(colors::TEXT_TERTIARY()))
-                .child(target),
+                .text_color(rgb(colors::TEXT_PRIMARY()))
+                .child(call.shape.clone()),
         );
+    if call.param_count > 0 {
+        head = head.child(
+            div()
+                .flex_shrink_0()
+                .rounded(px(3.))
+                .border_1()
+                .border_color(rgb(colors::BORDER()))
+                .px(px(5.))
+                .text_size(px(10.5))
+                .text_color(rgb(colors::TEXT_TERTIARY()))
+                .child(format!("×{}", call.param_count)),
+        );
+    }
+    // 关键参数占满剩余宽度（唯一的弹性项），没有时补一个空弹性项把状态推到右侧。
+    head = head.child(if call.key.is_empty() {
+        div().flex_1().into_any_element()
+    } else {
+        div()
+            .flex_1()
+            .min_w_0()
+            .whitespace_nowrap()
+            .text_ellipsis()
+            .overflow_hidden()
+            .font_family("Consolas")
+            .text_size(px(12.))
+            .text_color(rgb(colors::TEXT_TERTIARY()))
+            .child(call.key.clone())
+            .into_any_element()
+    });
     // 状态角标：失败红 ✗ / 有结果绿 ✓ / 还没结果时省略号
     if failed {
         head = head.child(
@@ -952,44 +1380,48 @@ pub(crate) fn render_tool_card(
         toggle_expand(&app_args, key_args.clone(), |s| &mut s.tool_args, cx);
     });
 
-    let mut card = div()
-        .rounded_lg()
-        .border_1()
-        .border_color(rgb(if failed {
-            colors::ERROR()
-        } else {
-            colors::BORDER()
-        }))
-        .bg(rgb(colors::BG_SECONDARY()))
-        .overflow_hidden()
-        .child(head);
-    if let Some(err) = error {
-        card = card.child(
-            div()
-                .px_3()
-                .py_2()
-                .border_t_1()
-                .border_color(rgb(colors::ERROR()))
-                .text_size(px(12.))
-                .text_color(rgb(colors::ERROR()))
-                .child(err),
-        );
+    // 展开面：错误 / 参数 / 结果三段，**段间不再画分隔线**（靠 gap 分隔）。
+    // 结果入口也从「第二个带边框的折叠头」降级成 body 内一行小链接 —— 旧工具卡
+    // "显重"正是这两点叠加：双层折叠 + 两条 `border-top`。
+    let mut stack = div().flex().flex_col().gap(px(6.));
+    let mut has_body = false;
+    // 失败时错误**只出现一次**：`tool.error` 与 `tool.result` 在多数工具里是同一份
+    // 内容（apply_patch 失败时 result 就是那段错误文本），而头部 ✗ 与红色边框/竖线
+    // 已经表达了状态 —— 再加一块红字就是把同一句话念两遍（用户截图）。
+    // 只有**没有 result** 时才用 error 兜底当正文，否则错误会彻底看不见。
+    if shows_error_block(error.is_some(), has_result) {
+        if let Some(err) = error.clone() {
+            has_body = true;
+            stack = stack.child(
+                div()
+                    .rounded_md()
+                    .bg(rgb(colors::BG_TERTIARY()))
+                    .px_2()
+                    .py(px(6.))
+                    .text_size(px(12.))
+                    .text_color(rgb(colors::ERROR()))
+                    .child(err),
+            );
+        }
     }
     if args_open {
-        card = card.child(
+        has_body = true;
+        stack = stack.child(
             div()
-                .px_3()
-                .py_2()
-                .border_t_1()
-                .border_color(rgb(colors::BORDER()))
+                .rounded_md()
+                .bg(rgb(colors::BG_TERTIARY()))
+                .px_2()
+                .py(px(6.))
                 .max_h(px(180.))
                 .overflow_hidden()
+                .font_family("Consolas")
                 .text_size(px(12.))
                 .text_color(rgb(colors::TEXT_SECONDARY()))
                 .child(format_arguments(&arguments)),
         );
     }
     if let Some(result) = tool.and_then(|t| t.result.clone()) {
+        has_body = true;
         let chevron = if result_open {
             IconName::ChevronDown
         } else {
@@ -997,38 +1429,37 @@ pub(crate) fn render_tool_card(
         };
         let app_res = app.clone();
         let key_res = result_key.clone();
-        let result_head = div()
-            .id(("tool-result-head", mi * 1000 + si))
-            .px_2()
-            .py_1()
-            .border_t_1()
-            .border_color(rgb(colors::BORDER()))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap_2()
-            .cursor_pointer()
-            .child(
-                svg()
-                    .path(chevron.path())
-                    .size(px(12.))
-                    .text_color(rgb(colors::TEXT_TERTIARY())),
-            )
-            .child(
-                div()
-                    .text_size(px(13.))
-                    .text_color(rgb(colors::TEXT_TERTIARY()))
-                    .child("工具结果"),
-            )
-            .on_click(move |_, _, cx| {
-                toggle_expand(&app_res, key_res.clone(), |s| &mut s.tool_result, cx);
-            });
-        card = card.child(result_head);
+        stack = stack.child(
+            div()
+                .id(("tool-result-head", mi * 1000 + si))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .child(
+                    svg()
+                        .path(chevron.path())
+                        .size(px(12.))
+                        .text_color(rgb(colors::TEXT_TERTIARY())),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(colors::TEXT_TERTIARY()))
+                        .child("工具结果"),
+                )
+                .on_click(move |_, _, cx| {
+                    toggle_tool_result(&app_res, key_res.clone(), failed, cx);
+                }),
+        );
         if result_open {
-            card = card.child(
+            stack = stack.child(
                 div()
-                    .px_3()
-                    .pb_2()
+                    .rounded_md()
+                    .bg(rgb(colors::BG_TERTIARY()))
+                    .px_2()
+                    .py(px(6.))
                     .max_h(px(320.))
                     .overflow_hidden()
                     .text_size(px(12.))
@@ -1037,7 +1468,15 @@ pub(crate) fn render_tool_card(
             );
         }
     }
-    card.into_any_element()
+    let status = if failed {
+        BlockStatus::Err
+    } else if has_result {
+        BlockStatus::Ok
+    } else {
+        BlockStatus::Neutral
+    };
+    let body = has_body.then(|| stack.into_any_element());
+    render_block_shell(current_skin(), status, head.into_any_element(), body)
 }
 
 /// 用户气泡末尾的操作行：复制 / 回退（仅已落库消息）+ 右对齐时间。
@@ -1111,15 +1550,32 @@ pub(crate) fn render_user_footer(
 /// - **压缩点 16px**：它是分隔符（不是正文消息），上下都要有呼吸感，才看得出
 ///   「上下文在这儿被压过」。曾经被算成上一轮的后续步骤 → 1px，实测紧贴上一轮的
 ///   复制按钮和下方待办卡（2026-11 用户截图）；
-/// - **同轮后续步骤 1px**：一轮多工具/多步时卡片紧贴，不堆空白；
+/// - **同轮后续步骤**：有面状容器的皮肤 1px（卡片紧贴、不堆空白）；无容器的皮肤
+///   取 `skin.block_gap`（U1 8px / U3 6px）——理由见 [`pad_y_for`]，1px 在无容器时
+///   等于没有分界，连续两次工具调用会粘成一行；
 /// - **其余 14px**：轮与轮的间隔（配合用户消息自身的 4px ≈ 18px）。
 pub(crate) fn msg_pad_y(compression: bool, is_continuation: bool) -> f32 {
-    if compression {
-        16.0
-    } else if is_continuation {
-        1.0
+    pad_y_for(skin(), compression, is_continuation)
+}
+
+/// U3 的间距是否内化进块 padding（而不是靠容器 gap）。
+///
+/// 轨道要连贯，相邻块的 `border-left` 必须**直接相接** —— 而容器 `gap` 会在两个块之
+/// 间留出无法被边框覆盖的空隙，于是线断成几根短棒。把间距挪进块内 `py` 之后，边框
+/// 覆盖了这段 padding，线就接上了；正文（没有 border-left）照样在它那里断开。
+pub(crate) fn rail_inline() -> bool {
+    skin().rail_w > 0.
+}
+
+/// 给「非块元素」（正文 / 时间行）补纵向呼吸。
+///
+/// U3 下容器 `gap` 归零（让块的 `border-left` 相接），这些元素不是块、没有自己的
+/// padding，不加就会贴着相邻块。其它皮肤返回原元素，行为不变。
+pub(crate) fn body_prose(el: AnyElement) -> AnyElement {
+    if rail_inline() {
+        div().py(px(4.)).child(el).into_any_element()
     } else {
-        14.0
+        el
     }
 }
 
@@ -1285,6 +1741,24 @@ pub(crate) fn render_msg_body(
     // assistant 在正文还空时才会是 `Bubble` / `Below`，其余一律 `None`。
     pending: StreamPending,
 ) -> AnyElement {
+    // 后台事件通知（`[后台命令完成]` / `[后台服务就绪]` 等 system 注入消息）走专用
+    // 渲染：收一行事件行、展开给尾部直出。前缀判据来自核心（与通知生成同源），
+    // 为什么不能按普通 Markdown 渲染见 `notice` 模块文档（单换行会被吞掉，
+    // 4KB 尾部挤成一整段）。
+    if let Some(notice) = crate::notice::parse_event_notice(msg.role.as_str(), msg.text.as_ref()) {
+        // 与 assistant / tool **同一层宿主容器**。
+        //
+        // 早先这里直接 `return`，漏了函数末尾那层 `.px_4()` 与 `msg_pad_y` —— 于是
+        // 事件行整行比旁边的思考块 / 工具卡**靠左 16px**（用户截图：它溢出到消息列
+        // 左边界之外），上下间距也不跟皮肤走。块的外壳统一了，宿主容器没统一。
+        let pad_y = msg_pad_y(msg.compression, is_continuation);
+        return div()
+            .px_4()
+            .py(px(pad_y))
+            .w_full()
+            .child(crate::notice::render_event_notice(mi, &notice, expand, app))
+            .into_any_element();
+    }
     let is_user = msg.role == "user" && !msg.compression;
     if is_user {
         // 用户消息：强调色底 + 反白字，**右对齐**（vite `justify-end` +
@@ -1404,7 +1878,12 @@ pub(crate) fn render_msg_body(
             })
             .into_any_element();
     }
-    let mut body = div().flex().flex_col().gap_2();
+    // U3 的间距内化进块内 padding（见 [`rail_inline`]）：容器 gap 必须归零，否则块与
+    // 块之间会露出一段无法被 `border-left` 覆盖的空隙，轨道又断成几根短棒。
+    // 其它皮肤用 4px：原来 8px 加上块自身的上下内边距，块与块之间会空出近 20px
+    // （用户实测："工具调用之间的上下间隔有点大"）。
+    let body_gap = if rail_inline() { 0. } else { 4. };
+    let mut body = div().flex().flex_col().gap(px(body_gap));
     if msg.compression {
         // 压缩点 = 分隔符 + **可展开的摘要卡片**（默认收起）。胶囊与分割线保持
         // 原口径（一眼看出上下文在这儿被压过），摘要正文按需展开 —— 几百字铺开
@@ -1501,7 +1980,9 @@ pub(crate) fn render_msg_body(
         // 摘要已在上面按卡片画过，正文分支不再走
     } else if msg.segs.is_empty() {
         if !msg.text.is_empty() {
-            body = body.child(TextView::markdown(("msg", mi), msg.text.clone()));
+            body = body.child(body_prose(
+                TextView::markdown(("msg", mi), msg.text.clone()).into_any_element(),
+            ));
         }
     } else {
         let mut i = 0usize;
@@ -1533,7 +2014,9 @@ pub(crate) fn render_msg_body(
                             _ => break,
                         }
                     }
-                    body = body.child(TextView::markdown(("msg", mi * 1000 + start), merged));
+                    body = body.child(body_prose(
+                        TextView::markdown(("msg", mi * 1000 + start), merged).into_any_element(),
+                    ));
                 }
                 Seg::Tool {
                     id,
@@ -1582,7 +2065,7 @@ pub(crate) fn render_msg_body(
     // 现在气泡内一律不画：状态行只属于控件行，落点恒定。
     let _ = pending;
     if !msg.compression {
-        body = body.child(render_assistant_footer(msg, mi, show_ts));
+        body = body.child(body_prose(render_assistant_footer(msg, mi, show_ts)));
     }
     // 同一轮的**后续步骤**（工具步）压紧上下留白。
     //
@@ -1616,6 +2099,12 @@ pub(crate) struct ExpandState {
     pub(crate) thinking: std::collections::HashSet<String>,
     pub(crate) tool_args: std::collections::HashSet<String>,
     pub(crate) tool_result: std::collections::HashSet<String>,
+    /// 失败工具卡里**被手动收起**的结果（key = `r:{mi}:{si}`）。
+    ///
+    /// 失败时结果默认展开（错误原因就在里面，收起等于让用户看不到为什么失败），
+    /// 但用户仍可能想收起来。二态的 `tool_result` 表达不了「缺省展开」这个第三态
+    /// —— 它在集合里才算展开，缺省是收起，无法区分「没点过」与「点回到收起」。
+    pub(crate) tool_result_closed: std::collections::HashSet<String>,
     /// 子代理活动流里展开的那一行（Web 版同口径：同时只展开一个）
     pub(crate) activity: Option<String>,
     /// 压缩点摘要卡片（默认收起）：key = `c:{mi}`
@@ -1627,6 +2116,12 @@ pub(crate) struct ExpandState {
     ///
     /// 默认只列前 [`crate::chat::ARTIFACTS_PREVIEW`] 个，文件多时不撑长会话。
     pub(crate) artifacts_more: std::collections::HashSet<String>,
+    /// 后台事件通知的展开态（key = `n:{mi}`）：收一行事件行，展开给尾部直出。
+    /// 见 [`crate::notice`]。
+    pub(crate) notice: std::collections::HashSet<String>,
+    /// 事件通知的「全部 N 行」那一层（key = `na:{mi}`）——与上一层分开，
+    /// 是因为「看尾部 6 行」和「看完整输出」是两个独立意图。
+    pub(crate) notice_all: std::collections::HashSet<String>,
 }
 
 pub(crate) type ExpandRef = Rc<std::cell::RefCell<ExpandState>>;
@@ -1960,7 +2455,7 @@ mod same_turn_tests {
     //! 为什么用单测：判据错了只表现为「间距怪」——压缩点被算成上一轮的下一步后，
     //! 它上下只剩 1px，紧贴复制按钮与待办卡（2026-11 用户截图）。这类问题靠截图
     //! 一寸寸核对太贵，纯函数直接钉住。
-    use crate::msg::{msg_pad_y, same_turn_continuation};
+    use crate::msg::same_turn_continuation;
     use crate::types::MsgRow;
 
     fn row(role: &str) -> MsgRow {
@@ -2030,12 +2525,17 @@ mod same_turn_tests {
 
     #[test]
     fn pad_y_keeps_three_tiers() {
-        // 压缩点一档（16）必须同时大于「跨轮 14」和「同轮 1」——它是分隔符，
+        // 压缩点一档（16）必须同时大于「跨轮 14」和「同轮」——它是分隔符，
         // 上下都要看得出空档；一旦退回 1px，就是用户截图里那个「贴着待办」的形态。
-        assert_eq!(msg_pad_y(true, true), 16.0);
-        assert_eq!(msg_pad_y(true, false), 16.0);
-        assert_eq!(msg_pad_y(false, true), 1.0);
-        assert_eq!(msg_pad_y(false, false), 14.0);
+        //
+        // 这里取**有面状容器**的皮肤（U2）：16 / 1 / 14 这套数字是当初为「有边框的
+        // 卡片」定的。无容器皮肤（U1/U3）的同轮间距必须更大，另有专门断言
+        // （`block_tests::flat_skin_never_collapses_to_one_pixel`）。
+        let s = crate::theme::BlockSkinKind::Hollow.skin();
+        assert_eq!(crate::msg::pad_y_for(s, true, true), 16.0);
+        assert_eq!(crate::msg::pad_y_for(s, true, false), 16.0);
+        assert_eq!(crate::msg::pad_y_for(s, false, true), 1.0);
+        assert_eq!(crate::msg::pad_y_for(s, false, false), 14.0);
     }
 }
 
@@ -2099,5 +2599,142 @@ mod file_ref_tests {
     fn empty_ref_path_does_not_produce_empty_chip() {
         let lines = split_file_chips("`@file:\"\"` 后面");
         assert_eq!(lines[0], vec![t("`@file:\"\"`"), t(" 后面")]);
+    }
+}
+
+#[cfg(test)]
+mod block_tests {
+    //! 块体外壳的**纯函数**回归：间距节奏（`pad_y_for`）与 L4 摘要器
+    //! （`summarize_call`）。
+    //!
+    //! 为什么必须纯函数测：间距错了表现为"两块粘成一行"、摘要错了表现为"关键参数
+    //! 不见了"，靠截图核对太贵且不稳定。这两处的判据都能脱离全局皮肤状态（皮肤
+    //! 显式传入），所以能钉死；而且两条都带**判别力**——注入改造前的行为必红。
+    //!
+    //! ⚠️ 不写 `use super::*`：bin crate 根是 `main.rs`，glob 会把整棵模块树拉进来，
+    //! 直接把 rustc 撞成 `recursion limit reached while expanding #[test]`
+    //! （同一坑在本文件另两处测试模块头部有过记录）。
+    use super::{pad_y_for, shows_error_block, summarize_call, tool_result_is_open};
+    use crate::theme::{BlockSkin, BlockSkinKind};
+
+    fn flat() -> BlockSkin {
+        BlockSkinKind::Flat.skin()
+    }
+    fn hollow() -> BlockSkin {
+        BlockSkinKind::Hollow.skin()
+    }
+    fn rail() -> BlockSkin {
+        BlockSkinKind::Rail.skin()
+    }
+
+    /// 压缩点与轮间是**语义间距**，不能被皮肤改写（否则换皮肤会把会话的段落
+    /// 结构也一起改了）。
+    #[test]
+    fn semantic_gaps_ignore_skin() {
+        for s in [flat(), hollow(), rail()] {
+            assert_eq!(pad_y_for(s, true, true), 16.0, "压缩点恒 16px");
+            assert_eq!(pad_y_for(s, true, false), 16.0, "压缩点恒 16px");
+            assert_eq!(pad_y_for(s, false, false), 14.0, "轮间恒 14px");
+        }
+    }
+
+    /// **判别力**：同轮后续的旧值是 `1px`。U1 没有面状容器，1px 等于没有分界 ——
+    /// 连续两次工具调用会粘成一行，读者看不出那是两步。这条断言注入旧实现必红。
+    #[test]
+    fn flat_skin_never_collapses_to_one_pixel() {
+        assert_ne!(
+            pad_y_for(flat(), false, true),
+            1.0,
+            "U1 无容器：同轮后续不得沿用 1px（会粘成一行）"
+        );
+        assert_eq!(pad_y_for(flat(), false, true), flat().block_gap);
+        // 有面状容器的 U2 仍走 1px：边框本身提供分界，不该浪费纵向空间。
+        assert_eq!(pad_y_for(hollow(), false, true), 1.0);
+        // U3 竖线不封闭上下边界，同样需要间距。
+        assert_ne!(pad_y_for(rail(), false, true), 1.0);
+    }
+
+    /// **判别力**：旧实现是「取常见字段 → 从头截 80 字」，长命令会把尾部的
+    /// `-Configuration Release` 丢掉。这里断言形态是 **basename**、关键参数是
+    /// **带取值的开关**，两者都不是"一段截断文本"。
+    #[test]
+    fn l4_long_command_yields_shape_and_key_parameter() {
+        let raw = serde_json::json!({
+            "command": "pwsh -NoProfile -File installer\\build-msi.ps1 -Configuration Release 2>&1",
+            "cwd": "F:\\work\\git\\tianyan"
+        })
+        .to_string();
+        let c = summarize_call(&raw);
+        assert_eq!(c.shape, "build-msi.ps1", "形态取脚本 basename");
+        assert_eq!(
+            c.param_count, 3,
+            "三个开关：-NoProfile / -File / -Configuration"
+        );
+        assert_eq!(c.key, "-Configuration Release", "关键参数优先带取值的开关");
+        assert!(!c.shape.contains(' '), "形态不得是一段截断文本");
+    }
+
+    /// 引号内的空白不切 token（`-File "a b.ps1"` 是一个参数）。
+    #[test]
+    fn l4_quoted_argument_stays_one_token() {
+        let raw = serde_json::json!({ "command": "pwsh -File \"a b.ps1\" -Out x" }).to_string();
+        let c = summarize_call(&raw);
+        assert_eq!(c.shape, "a b.ps1");
+    }
+
+    #[test]
+    fn l4_file_tool_uses_basename_and_paging_key() {
+        let raw = serde_json::json!({
+            "path": "core/src/session/store.rs",
+            "offset": 1300,
+            "limit": 60
+        })
+        .to_string();
+        let c = summarize_call(&raw);
+        assert_eq!(c.shape, "store.rs");
+        assert_eq!(c.param_count, 3);
+        assert_eq!(c.key, "offset=1300");
+    }
+
+    #[test]
+    fn l4_empty_arguments_do_not_panic() {
+        let c = summarize_call("");
+        assert!(c.shape.is_empty());
+        assert_eq!(c.param_count, 0);
+        assert!(c.key.is_empty());
+    }
+
+    /// `apply_patch` 的参数是 diff 信封而不是 JSON，形态仍要取到文件名。
+    #[test]
+    fn l4_diff_envelope_yields_file_basename() {
+        let raw = "*** Update File: gui-native/src/msg.rs\n@@\n- a\n+ b";
+        let c = summarize_call(raw);
+        assert_eq!(c.shape, "msg.rs");
+    }
+
+    /// **判别力**：失败且**有结果**时必须不单独画错误块 —— 否则同一段红字出现两次
+    /// （用户截图：中间一块，点开「工具结果」又是一块）。
+    #[test]
+    fn error_block_only_when_no_result() {
+        assert!(
+            !shows_error_block(true, true),
+            "有结果时不得再画错误块（重复）"
+        );
+        assert!(shows_error_block(true, false), "只有 error 时必须兜底显示");
+        assert!(!shows_error_block(false, true));
+        assert!(!shows_error_block(false, false));
+    }
+
+    /// 三态展开：缺省展开的失败卡，点一次应收起，再点一次回到展开。
+    #[test]
+    fn tool_result_three_states() {
+        // 普通卡（缺省收起）：不在任何集合 → 收起
+        assert!(!tool_result_is_open(false, false, false));
+        // 失败卡（缺省展开）：不在任何集合 → 展开
+        assert!(tool_result_is_open(false, false, true));
+        // 失败卡被手动收起：落在 closed 集合 → 收起
+        assert!(!tool_result_is_open(false, true, true));
+        // 手动展开压过 closed（用户又点开了）
+        assert!(tool_result_is_open(true, true, true));
     }
 }

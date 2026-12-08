@@ -2087,6 +2087,12 @@ impl ClientApp {
             body["model"] = serde_json::Value::String(model.clone());
             body["provider"] = serde_json::Value::String(provider.clone());
         }
+        // 思考强度：**每一轮都带上**。服务端据此把「本轮实际生效的选择」固化进
+        // 会话头（用户可能中途改档位）；只在新建会话时带，会让首轮之后的变化
+        // 只作用于请求、不落库 —— 重启回来就回落 default（用户实测）。
+        if let Some(effort) = self.data().thinking.clone() {
+            body["thinking"] = serde_json::Value::String(effort);
+        }
         // 「＋新目录」设置的工作目录：只作用于这一条消息——服务端建会话时固化，
         // 之后的消息再带就没意义了（所以 `take()` 掉）。
         //
@@ -2533,6 +2539,20 @@ impl ClientApp {
         // 内置色值把 Markdown 的行内代码 / 代码块底色盖回去（详见 `sync_component_theme`）。
         crate::theme::sync_component_theme(kind.palette(), cx);
         save_theme_pref(kind);
+        cx.notify();
+    }
+
+    /// 切换**块体风格**（会话里的思考块 / 工具卡 / 后台事件行）。
+    ///
+    /// 与 [`Self::apply_theme_with`] 的区别：皮肤只影响我们自己画的会话块，组件库
+    /// 控件没有"块"的概念，所以**不碰 `ThemeMode` / `sync_component_theme`**，也
+    /// 不需要 `window` —— 两个维度正交的好处正在这里：换形状不必重装组件主题。
+    ///
+    /// 与配色共用 `gui_prefs.json`，但写的是不同的键（`block_skin`），读写都走
+    /// 「读-改-写」合并，不会互相抹掉（见 `theme::load_prefs`）。
+    pub(crate) fn apply_skin_with(&mut self, kind: BlockSkinKind, cx: &mut Context<Self>) {
+        set_skin(kind);
+        save_skin_pref(kind);
         cx.notify();
     }
 

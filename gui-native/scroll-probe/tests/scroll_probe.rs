@@ -302,3 +302,196 @@ fn no_measurement_noise_when_items_already_measured(cx: &mut TestAppContext) {
         );
     }
 }
+
+fn draw_h<V: Render>(cx: &mut VisualTestContext, view: &Entity<V>, h: f32) {
+    let v = view.clone();
+    cx.draw(point(px(0.), px(0.)), size(px(300.), px(h)), |_, _| {
+        v.into_any_element()
+    });
+}
+
+/// **在会话底部**切走再切回：落点必须是「同一条消息的同一处」。
+///
+/// 复现 1.3.x 用户实测（1.2.13 之前正常）：会话底部、视口顶落在最后一条长回复
+/// **内部**，切走再切回，位置偏几十~几百 px。
+///
+/// 序列照 `sessions.rs::restore_view_state` 的三步走：
+/// `remeasure_items(ix..n)` → `scroll_to_end()`（清 pending）→ `scroll_to(park)`。
+/// 切走期间最后一条高度变了一点（markdown 重排 / 工具结果到达），这在真实会话里
+/// 几乎必然发生 —— 只要落点跟着变，用户看到的就是「切回来偏了」。
+#[gpui::test]
+fn bottom_park_restore_keeps_pixel_position(cx: &mut TestAppContext) {
+    let cx = cx.add_empty_window();
+    let state = ListState::new(12, gpui::ListAlignment::Top, px(OVERDRAW));
+    state.set_follow_mode(FollowMode::Tail);
+    let tail_h = Rc::new(Cell::new(2400usize));
+    let count = Rc::new(Cell::new(12usize));
+    let s = state.clone();
+    let view = cx.update(|_, cx| {
+        cx.new(|_| LongTailView {
+            state: s,
+            tail_h: tail_h.clone(),
+            count: count.clone(),
+        })
+    });
+    draw_h(cx, &view, 540.);
+    draw_h(cx, &view, 540.);
+
+    // 视觉贴底：视口顶落在最后一条内部（2400 − 540），但引擎未处于跟随态
+    // （用户曾上滚 / 引擎判定「没回到末尾」时就是这个状态，park 走精确恢复）。
+    state.scroll_to(gpui::ListOffset {
+        item_ix: 11,
+        offset_in_item: px(1860.),
+    });
+    draw_h(cx, &view, 540.);
+    let park = state.logical_scroll_top();
+    assert_eq!(
+        (park.item_ix, f32::from(park.offset_in_item)),
+        (11, 1860.0),
+        "park 前位置应先落定"
+    );
+
+    // 切走期间内容变化：最后一条 2400 → 2600
+    tail_h.set(2600);
+
+    // restore（sessions.rs 的同一序列）
+    state.remeasure_items(11..12);
+    state.scroll_to_end();
+    state.scroll_to(park);
+    for _ in 0..4 {
+        draw_h(cx, &view, 540.);
+    }
+    let now = state.logical_scroll_top();
+    assert_eq!(
+        (now.item_ix, f32::from(now.offset_in_item)),
+        (park.item_ix, f32::from(park.offset_in_item)),
+        "切回后落点偏了（同一条消息内偏移变了）：{park:?} -> {now:?}"
+    );
+}
+
+/// 跟随态（视口贴底、anchor = `(count, 0)`）park → restore：切回必须仍然贴底。
+///
+/// 用户口中「在会话底部」的多数情况走这一条（应用层 `restored_ix == None` →
+/// 只 `scroll_to_end()`）。切走期间末条长高一点，切回不得留白也不得悬空。
+#[gpui::test]
+fn followed_bottom_park_restore_stays_at_bottom(cx: &mut TestAppContext) {
+    let cx = cx.add_empty_window();
+    let state = ListState::new(12, gpui::ListAlignment::Top, px(OVERDRAW));
+    state.set_follow_mode(FollowMode::Tail);
+    let tail_h = Rc::new(Cell::new(2400usize));
+    let count = Rc::new(Cell::new(12usize));
+    let s = state.clone();
+    let view = cx.update(|_, cx| {
+        cx.new(|_| LongTailView {
+            state: s,
+            tail_h: tail_h.clone(),
+            count: count.clone(),
+        })
+    });
+    draw_h(cx, &view, 540.);
+    draw_h(cx, &view, 540.);
+    assert!(state.is_following_tail(), "贴底后引擎应处于跟随态");
+    let park = state.logical_scroll_top();
+
+    tail_h.set(2600);
+    // 应用层：restored_ix == None → 只走 scroll_to_end()
+    state.scroll_to_end();
+    for _ in 0..4 {
+        draw_h(cx, &view, 540.);
+    }
+    let top = state.logical_scroll_top();
+    let total = px(11. * 100. + 2600.);
+    let top_px = px(top.item_ix as f32 * 100.) + top.offset_in_item;
+    assert!(
+        top_px + px(540.) <= total + px(1.),
+        "切回后视口底部越过内容末尾（留白）：park={park:?} top={top:?} total={total:?}"
+    );
+    assert!(
+        top_px + px(540.) >= total - px(1.),
+        "切回后没有贴底：park={park:?} top={top:?} total={total:?}"
+    );
+}
+
+/// **贴底状态下 park 的锚点带 `offset > 0`**（0.3.15 的贴底表示）。
+///
+/// 事实用例，不判好坏：它把「贴底 ≠ `(count, 0)`」这件事固定下来，
+/// 因为应用层 `restore_view_state` 正是用 `anchor_offset > 0` 判断
+/// 「用户离开时是否在上滚看历史」—— 一旦贴底也满足这个条件，判据就失效。
+#[gpui::test]
+fn pinned_bottom_park_anchor_has_positive_offset(cx: &mut TestAppContext) {
+    let cx = cx.add_empty_window();
+    let state = ListState::new(12, gpui::ListAlignment::Top, px(OVERDRAW));
+    state.set_follow_mode(FollowMode::Tail);
+    let s = state.clone();
+    let view = cx.update(|_, cx| {
+        cx.new(|_| LongTailView {
+            state: s,
+            tail_h: Rc::new(Cell::new(2400usize)),
+            count: Rc::new(Cell::new(12usize)),
+        })
+    });
+    draw_h(cx, &view, 540.);
+    draw_h(cx, &view, 540.);
+    assert!(state.is_following_tail(), "贴底后引擎应处于跟随态");
+    let park = state.logical_scroll_top();
+    assert!(
+        f32::from(park.offset_in_item) > 0.,
+        "前提已变：0.3.15 贴底锚点若回到 (count, 0)，应用层判据的误判就不再成立 \
+         （park={park:?}）"
+    );
+}
+
+/// **贴底 park → 切走期间末条长高 → 贴底恢复**：必须仍然贴底。
+///
+/// 这就是 1.3.x 用户实测的现场（1.2.13 之前正常）：在会话底部切走再切回，
+/// 落在原处附近但偏几十~几百 px —— 偏的量恰好是**切走期间最后几条长的高度变化**。
+///
+/// 序列照修复后的 `sessions.rs::restore_view_state`：贴底 park ⇒
+/// `restore_exact == false` ⇒ `remeasure_items(park.item_ix..n)` + `scroll_to_end()`。
+///
+/// 反例（1.3.x 的旧序列在末尾还跟一句 `scroll_to(park)`，即按像素精确恢复）：
+/// 实测 `park=(11, 1860px)` 原样恢复，而末条从 2400 长到 2600 ⇒ 落点比贴底高
+/// **200px**，正是用户看到的「偏几百 px」。
+#[gpui::test]
+fn pinned_bottom_park_restore_stays_pinned(cx: &mut TestAppContext) {
+    let cx = cx.add_empty_window();
+    let state = ListState::new(12, gpui::ListAlignment::Top, px(OVERDRAW));
+    state.set_follow_mode(FollowMode::Tail);
+    let tail_h = Rc::new(Cell::new(2400usize));
+    let count = Rc::new(Cell::new(12usize));
+    let s = state.clone();
+    let view = cx.update(|_, cx| {
+        cx.new(|_| LongTailView {
+            state: s,
+            tail_h: tail_h.clone(),
+            count: count.clone(),
+        })
+    });
+    draw_h(cx, &view, 540.);
+    draw_h(cx, &view, 540.);
+    assert!(state.is_following_tail(), "贴底后引擎应处于跟随态");
+    let park = state.logical_scroll_top();
+
+    // 切走期间最后一条长高 200px（markdown 重排 / 工具结果到达 / 图片加载）
+    tail_h.set(2600);
+
+    // 修复后的应用层序列：贴底 park ⇒ `restore_exact == false` ⇒ 只走 scroll_to_end
+    let n = count.get();
+    if park.item_ix < n {
+        state.remeasure_items(park.item_ix..n);
+    }
+    state.scroll_to_end();
+    for _ in 0..4 {
+        draw_h(cx, &view, 540.);
+    }
+
+    let top = state.logical_scroll_top();
+    let total = px(11. * 100. + 2600.);
+    let top_px = px(top.item_ix as f32 * 100.) + top.offset_in_item;
+    assert!(
+        top_px + px(540.) >= total - px(1.),
+        "贴底 park 切回后没有贴底（内容长了 200px，落点却没跟上）：\
+         park={park:?} top={top:?} total={total:?} 差={}px",
+        f32::from(total - px(540.) - top_px)
+    );
+}
