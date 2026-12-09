@@ -323,6 +323,14 @@ pub struct TaskScheduler {
     /// 而 `TaskContext` 由装配层构造（vfs / summary / recall / config / task_state），
     /// 让 HTTP handler 再拼一份既重复又容易漂移。
     ctx: RwLock<Option<Arc<TaskContext>>>,
+    /// 状态文件写入互斥：`persist_state`（扫描循环）与 `persist_state_merge`（注册路径）
+    /// 的「读 → 改 → 写」必须串行。
+    ///
+    /// 不加锁的实测症状（2026-12-09 启动日志，os error 2）：`run_scanner` 已启动、
+    /// 注册路径还在写，两者撞同一个 `*.json.tmp` —— 先 rename 的把 tmp 移走，后
+    /// rename 的便得到「系统找不到指定的文件」；而「读全量快照 → 写」的并发还会让
+    /// 后写覆盖先写，静默丢一次 `run_count` / `last_error`。
+    state_write: tokio::sync::Mutex<()>,
 }
 
 /// 计算下次到期时刻（epoch 秒）：last_run + interval；从未执行 = 立即到期。
@@ -418,6 +426,7 @@ impl TaskScheduler {
             task_timeout_secs: TASK_TIMEOUT_SECS,
             executing: RwLock::new(None),
             ctx: RwLock::new(None),
+            state_write: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -476,6 +485,9 @@ impl TaskScheduler {
         let Some(path) = &self.state_path else {
             return;
         };
+        // 与 `persist_state_merge` 串行（见 `state_write` 字段文档）：锁覆盖「读快照 →
+        // 序列化 → 原子替换」全过程，否则并发 rename 会撞同一个 tmp 文件。
+        let _guard = self.state_write.lock().await;
         let map: HashMap<String, PersistedTaskState> = {
             let tasks = self.tasks.read().await;
             tasks
@@ -509,6 +521,8 @@ impl TaskScheduler {
         let Some(path) = &self.state_path else {
             return;
         };
+        // 与 `persist_state` 串行：这里是「读文件 → 合并 → 写回」，并发下会丢更新。
+        let _guard = self.state_write.lock().await;
         let mut map: HashMap<String, PersistedTaskState> =
             match tokio::fs::read_to_string(path).await {
                 Ok(content) => serde_json::from_str(&content).unwrap_or_default(),
