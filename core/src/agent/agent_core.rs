@@ -49,6 +49,13 @@ const WAKE_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// 失败 → 唤醒触发"的正常延迟（秒级），又足以把陈年失败排除在外。
 const WAKE_FAILURE_FRESH_WINDOW_MS: i64 = 60 * 60 * 1000;
 
+/// 尾部「相关记忆」段的候选条数上限（ADR-062 §2.5）。
+///
+/// 渲染预算另由 [`ContextAssembler::render_turn_memories`] 按字符封顶；这里限的是
+/// 检索侧返回的条数，避免一次取回几十条再裁。取 5 与「前缀里 memories 的
+/// `default_top_k`」同量级，不另造一套数字。
+const TURN_MEMORY_LIMIT: usize = 5;
+
 /// 唤醒轮"本次需汇报失败"判定（T1-2 单点）。
 ///
 /// 条件：任务属于**当前会话** && 失败状态 && 最近
@@ -960,7 +967,30 @@ impl Agent {
         // 的增长全在轮内（多步工具），数字到下一步就过期；提示改为**轮内按阈值追加**
         // （`AgentLoop::push_context_notice_if_crossed`：跨 60% / 80% 各一次），
         // 模型需要时还可以自己调 `context_status` 查实时值。
-        let tail_summary = todos_summary;
+        //
+        // 当轮相关记忆（ADR-062 §2.5）：每轮检索一次，与待办同属可变后缀段。
+        // 与前缀里的 `memories` 分工见 `TurnMemory` 文档：前缀那条整段会话冻结，
+        // 本段每轮重算，因此写入的条目下一轮即可见。检索同样在拿 state 读锁之前。
+        let turn_memories = match self
+            .context_pipeline
+            .load_turn_memories(query, TURN_MEMORY_LIMIT)
+            .await
+        {
+            Ok(items) => items,
+            Err(e) => {
+                // 少一段参考比整轮失败好：检索不可用时按「本轮无相关记忆」继续。
+                tracing::warn!(error = %e, "当轮记忆检索失败，本轮不注入相关记忆段");
+                Vec::new()
+            }
+        };
+        let memory_summary = ContextAssembler::render_turn_memories(&turn_memories);
+        // 两段都是可变后缀：待办在前（执行态），记忆在后（参考资料）。
+        let tail_summary = match (todos_summary, memory_summary) {
+            (None, None) => None,
+            (Some(todos), None) => Some(todos),
+            (None, Some(memories)) => Some(memories),
+            (Some(todos), Some(memories)) => Some(format!("{todos}\n{memories}")),
+        };
 
         let s = state.read().await;
         let sid = s.session_id.clone();
@@ -2316,6 +2346,140 @@ mod tests {
         assert!(
             todos_idx >= prefix_len,
             "待办段不得进入系统前缀段（prefix_len={prefix_len}, todos_idx={todos_idx}）"
+        );
+    }
+
+    /// 假上下文端口：`load_turn_memories` 返回固定条目，其余方法走「无前缀、不压缩」。
+    ///
+    /// 存在的理由只有一个：把「尾部段是否被组装进上下文、插在哪」变成可判定的断言。
+    /// 真实检索策略由 `policy-context` 的用例覆盖。
+    struct TurnMemoryStub {
+        items: Vec<crate::context::TurnMemory>,
+    }
+
+    #[async_trait]
+    impl ContextPort for TurnMemoryStub {
+        async fn load_injectable(
+            &self,
+            _query: &str,
+            _working_directory: &WorkingDirectory,
+        ) -> Result<InjectableContext> {
+            Ok(InjectableContext::new())
+        }
+
+        async fn compress_for_session(
+            &self,
+            _messages: &[Message],
+            _session_id: &str,
+            _recent_input_tokens: usize,
+            _force: bool,
+            _existing_summary: Option<&str>,
+            _handoff: Option<&str>,
+        ) -> Option<StructuredMessage> {
+            None
+        }
+
+        fn extract_marker_summary(&self, _marker: &StructuredMessage) -> Option<String> {
+            None
+        }
+
+        async fn compression_budget(
+            &self,
+            _used_tokens: usize,
+        ) -> Option<crate::context::CompressionBudget> {
+            None
+        }
+
+        async fn load_turn_memories(
+            &self,
+            query: &str,
+            limit: usize,
+        ) -> Result<Vec<crate::context::TurnMemory>> {
+            // 空 query 与零上限的真实语义也在这里复刻：唤醒轮不该检索。
+            if query.trim().is_empty() || limit == 0 {
+                return Ok(Vec::new());
+            }
+            Ok(self.items.iter().take(limit).cloned().collect())
+        }
+    }
+
+    /// 尾部「相关记忆」段必须插在最后一条 user 消息之前，且不进系统前缀（ADR-062 §2.5）。
+    ///
+    /// 这条位置约束是闭环的物理前提：进了前缀就整段会话冻结，写进去的记忆要等压缩点
+    /// 才可见；放在尾部则下一轮即可见。
+    #[tokio::test]
+    async fn test_assemble_context_injects_turn_memories_before_current_user_message() {
+        let mut agent = make_agent(MockChatService::new());
+        agent.context_pipeline = Arc::new(TurnMemoryStub {
+            items: vec![
+                crate::context::TurnMemory {
+                    uri: crate::common::types::TianyanUri::parse("tianyan://memory/facts/a")
+                        .unwrap(),
+                    content: "用户要求中文全称优先".to_string(),
+                },
+                crate::context::TurnMemory {
+                    uri: crate::common::types::TianyanUri::parse("tianyan://user/preferences/b")
+                        .unwrap(),
+                    content: "打包偏好：小改动攒批再构建".to_string(),
+                },
+            ],
+        });
+        let state = agent
+            .load_and_build_state("session-turn-mem")
+            .await
+            .expect("会话状态加载成功");
+        state.write().await.add_user_message("上一轮问题");
+        agent
+            .persist_user_message("session-turn-mem", &state, &Message::user("当前轮问题"))
+            .await;
+
+        let messages = agent.assemble_context(&state, "当前轮问题").await;
+        let idx = messages
+            .iter()
+            .position(|m| m.content.starts_with("## 相关记忆"))
+            .expect("尾部记忆段必须注入上下文");
+        let section = messages[idx].content.clone();
+        assert!(section.contains("用户要求中文全称优先"), "{section}");
+        assert!(section.contains("打包偏好：小改动攒批再构建"), "{section}");
+
+        let last_user_idx = messages
+            .iter()
+            .rposition(|m| m.role == MessageRole::User)
+            .expect("链上必有 user 消息");
+        assert_eq!(
+            idx,
+            last_user_idx - 1,
+            "记忆段必须紧贴当前用户消息之前：{messages:?}"
+        );
+        let prefix_len = messages
+            .iter()
+            .position(|m| m.role != MessageRole::System)
+            .unwrap_or(messages.len());
+        assert!(
+            idx >= prefix_len,
+            "记忆段不得进入系统前缀段（prefix_len={prefix_len}, idx={idx}）"
+        );
+    }
+
+    /// 检索空结果时不注入空标题（不占 token、不留噪声）。
+    #[tokio::test]
+    async fn test_assemble_context_skips_empty_turn_memories() {
+        let mut agent = make_agent(MockChatService::new());
+        agent.context_pipeline = Arc::new(TurnMemoryStub { items: vec![] });
+        let state = agent
+            .load_and_build_state("session-turn-empty")
+            .await
+            .expect("会话状态加载成功");
+        agent
+            .persist_user_message("session-turn-empty", &state, &Message::user("当前轮问题"))
+            .await;
+
+        let messages = agent.assemble_context(&state, "当前轮问题").await;
+        assert!(
+            !messages
+                .iter()
+                .any(|m| m.content.starts_with("## 相关记忆")),
+            "无命中时不得注入空标题：{messages:?}"
         );
     }
 

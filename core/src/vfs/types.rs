@@ -7,6 +7,26 @@ use crate::common::types::{ContentLevel, EntryMetadata, TianyanUri};
 /// 当前持久化数据的 Schema 版本号。
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 
+/// 条目属性补丁（ADR-062 §2.2 / ADR-063 §8 的 B 路）。
+///
+/// 只覆盖传入的字段：`None` = 不动该属性。用于写入内容之后补写**结构化属性**，
+/// 而不是把属性塞进正文（正文是可读内容，属性是查询依据，两者混在一起就会
+/// 出现「正文写着重要性 0.76、列里是 0.5」那类事故）。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct EntryAttributes {
+    /// 重要性（0.0 到 1.0）。
+    pub importance: Option<f32>,
+    /// 主题键（一条记忆「讲什么」，供同主题合并判据使用）。
+    pub topic: Option<String>,
+}
+
+impl EntryAttributes {
+    /// 是否没有任何要写的字段（全为 `None`）。
+    pub fn is_empty(&self) -> bool {
+        self.importance.is_none() && self.topic.is_none()
+    }
+}
+
 /// 用于 serde 反序列化时的默认 schema_version。
 fn default_schema_version() -> u32 {
     CURRENT_SCHEMA_VERSION

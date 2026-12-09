@@ -8,10 +8,33 @@ use crate::common::types::{
     FunctionCall, InjectableSkill, Message, MessageRole, Part, PartTime, StructuredMessage,
     TokenUsage, ToolCall as CoreToolCall, ToolCallType,
 };
+use crate::context::port::TurnMemory;
 use std::borrow::Cow;
+
+/// 尾部段单条上限（字符）：一条记忆的 L0 常在 60 到 120 字符之间，200 足够表达，
+/// 又不至于让一条长条目吃掉整段预算。
+const TURN_MEMORY_ITEM_CHARS: usize = 200;
+
+/// 尾部段总预算（字符）：1200 字符约 600 token，与待办段同量级。这是硬上限，
+/// 因为该段每轮都在付 token，不封顶会逐步长成第二份清单。
+const TURN_MEMORY_BUDGET_CHARS: usize = 1200;
 
 /// 上下文组装器——纯函数，无副作用。
 pub struct ContextAssembler;
+
+/// 把任意文本压成单行并截断到 `limit` 字符（按 char 边界，末尾用省略号）。
+///
+/// 尾部段是一行一条的列表：条目正文里若带换行，会破坏「一项一行」的块结构，
+/// 模型容易把多行当成新的段落或标题。空白统一压成单个空格。
+fn squash_one_line(text: &str, limit: usize) -> String {
+    let squashed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if squashed.chars().count() <= limit {
+        return squashed;
+    }
+    let mut out: String = squashed.chars().take(limit.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
 
 impl ContextAssembler {
     /// 将结构化消息和注入上下文组装为 LLM 传输格式。
@@ -150,6 +173,48 @@ impl ContextAssembler {
         }
 
         messages
+    }
+
+    /// 渲染「## 相关记忆」尾部段（ADR-062 §2.5）。
+    ///
+    /// 与 [`Self::assemble_with`] 的 `memories` 段分工：那一段在前缀里、整段会话冻结
+    /// （ADR-012），本段每轮重算，因此写入的条目下一轮即可见。两者位置不同，
+    /// 缓存语义也不同：本段在最后一条用户消息之前，不属于前缀。
+    ///
+    /// 空列表返回 `None`，调用方据此不注入空标题、不占 token。
+    pub(crate) fn render_turn_memories(items: &[TurnMemory]) -> Option<String> {
+        if items.is_empty() {
+            return None;
+        }
+        let mut body = String::new();
+        let mut used = 0usize;
+        let mut rendered = 0usize;
+        for item in items {
+            let line = format!(
+                "- {}\n",
+                squash_one_line(&item.content, TURN_MEMORY_ITEM_CHARS)
+            );
+            let cost = line.chars().count();
+            // 至少渲染一条：预算再紧也要让「检索到了东西」这件事可见，
+            // 否则调用方看不出是没命中还是被预算裁掉。
+            if rendered > 0 && used + cost > TURN_MEMORY_BUDGET_CHARS {
+                break;
+            }
+            body.push_str(&line);
+            used += cost;
+            rendered += 1;
+        }
+        if rendered == 0 {
+            return None;
+        }
+        // 标题里的条数用**实际渲染数**，不是候选数：裁剪后仍报候选数会让调用方
+        // 误以为上下文里有更多条目。
+        Some(format!(
+            "## 相关记忆（系统注入 · {} 条）\n{body}\
+             以上为按本轮对话检索到的既有记忆与经验，供参考；\
+             与当前任务无关时忽略，不要复述成建议清单。\n",
+            rendered
+        ))
     }
 
     /// 将单个 StructuredMessage 转换为 1~N 条传输层 Message。
@@ -580,10 +645,74 @@ fn synthetic_interrupted_result(sm: &StructuredMessage, call_id: &str) -> Struct
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::common::types::TianyanUri;
     use crate::common::types::{
         DetailedTokenUsage, MessageRole, MessageTime, Part, PartTime, StructuredMessage,
     };
     use crate::common::types::{InjectableContext, InjectableSkill};
+
+    /// 尾部段：空列表返回 `None`，调用方据此不产生空标题、不占 token。
+    #[test]
+    fn test_render_turn_memories_empty_is_none() {
+        assert!(ContextAssembler::render_turn_memories(&[]).is_none());
+    }
+
+    /// 尾部段：条目压成单行并带列表符号；标题报**实际渲染条数**。
+    #[test]
+    fn test_render_turn_memories_renders_one_line_items() {
+        let items = vec![
+            TurnMemory {
+                uri: TianyanUri::parse("tianyan://memory/facts/a").unwrap(),
+                content: "第一行\n第二行".to_string(),
+            },
+            TurnMemory {
+                uri: TianyanUri::parse("tianyan://memory/facts/b").unwrap(),
+                content: "第二条".to_string(),
+            },
+        ];
+        let text = ContextAssembler::render_turn_memories(&items).expect("非空列表必须渲染");
+        assert!(text.starts_with("## 相关记忆（系统注入 · 2 条）"), "{text}");
+        assert!(
+            text.contains("- 第一行 第二行"),
+            "条目内的换行必须压成单行：{text}"
+        );
+        assert!(text.contains("- 第二条"), "{text}");
+        // 每轮都付 token 的段必须自己说明用途，否则模型会把它当成回答模板
+        // （待办段踩过同一个坑：模型照着注入段在正文里复述清单）。
+        assert!(text.contains("不要复述成建议清单"), "{text}");
+    }
+
+    /// 尾部段：总预算封顶，但至少渲染一条。
+    ///
+    /// 「至少一条」不是宽容而是必需：若预算紧到一条都渲染不出，调用方分不清
+    /// 「本轮没命中」与「命中了但被预算裁掉」，零命中统计（ADR-062 §2.6）随即失真。
+    #[test]
+    fn test_render_turn_memories_caps_budget_but_keeps_first() {
+        let long = "字".repeat(TURN_MEMORY_ITEM_CHARS);
+        let items: Vec<TurnMemory> = (0..20)
+            .map(|i| TurnMemory {
+                uri: TianyanUri::parse(&format!("tianyan://memory/facts/{i}")).unwrap(),
+                content: long.clone(),
+            })
+            .collect();
+        let text = ContextAssembler::render_turn_memories(&items).expect("至少渲染一条");
+        let rendered = text.lines().filter(|l| l.starts_with("- ")).count();
+        assert!(rendered >= 1, "{text}");
+        assert!(
+            rendered < items.len(),
+            "预算必须截断，实际渲染 {rendered} 条"
+        );
+        let first = text.lines().find(|l| l.starts_with("- ")).unwrap();
+        assert!(
+            first.chars().count() <= TURN_MEMORY_ITEM_CHARS + 4,
+            "单条必须截断到上限（含列表符与省略号）：{first}"
+        );
+        // 标题报渲染数而不是候选数
+        assert!(
+            text.starts_with(&format!("## 相关记忆（系统注入 · {rendered} 条）")),
+            "{text}"
+        );
+    }
 
     fn make_text_msg(
         id: &str,

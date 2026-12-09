@@ -922,6 +922,14 @@ impl AppState {
         self.skill_manager.clone()
     }
 
+    /// 统一数据库门面（定时任务写记忆事实时需要；ADR-062 §2.3 的取代状态机）。
+    ///
+    /// 与 `vfs()` 的区别：VFS 持有内容，`Database` 持有结构化事实与派生索引。
+    /// 记忆写入要同时落到两边，任务上下文因此两者都要。
+    pub fn database(&self) -> Arc<Database> {
+        self.sqlite_db.clone()
+    }
+
     /// 获取工作区快照管理器（未配置 working_directory 时为 None）。
     pub fn snapshot_manager(&self) -> Option<Arc<SnapshotManager>> {
         self.snapshot_manager

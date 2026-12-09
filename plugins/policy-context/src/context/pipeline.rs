@@ -16,6 +16,7 @@ use tianyan::common::types::{
     MessageRole, MessageTime, Part, PartTime, StructuredMessage, TokenUsage, WorkingDirectory,
 };
 use tianyan::common::types::{InjectableContext, InjectableSkill};
+use tianyan::context::TurnMemory;
 use tianyan::skills::SkillManager;
 use tianyan::vfs::VirtualFileSystem;
 
@@ -515,6 +516,53 @@ impl ContextPipeline {
             }
         }
     }
+
+    /// 检索当轮相关的既有记忆与经验（ADR-062 §2.5 尾部动态段）。
+    ///
+    /// 与 [`Self::load_injectable`] 的区别是**刷新频率**：那段进 system 前缀、会话首轮
+    /// 固化；本方法每轮调用，结果由内核插在最后一条用户消息之前，因此写入的条目
+    /// 下一轮即可见。
+    ///
+    /// 池子比前缀多一个 `User`：`MemoryCategory::Preference` 与 `Entity` 落在 `user/`
+    /// （见 `MemoryCategory::storage_path`），不进这个池子它们永远不会被检索到
+    /// （实测 55 条偏好条目的 `access_count` 全为 0）。画像类条目语义宽泛，用更高
+    /// 门槛与更低偏置抑制它在任意 query 上挤占名额（见 `retriever` 的
+    /// `USER_EXTRA_THRESHOLD` 与 `user_bias`）。
+    ///
+    /// 命中即 `touch_access`：进了上下文才算「被使用」，这是消费回执与零命中淘汰的
+    /// 唯一数据源（ADR-062 §2.6）。计数失败只 debug。
+    async fn load_turn_memories(&self, query: &str, limit: usize) -> Result<Vec<TurnMemory>> {
+        if query.trim().is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        // 候选拉宽一倍：与 `load_rules_and_memories` 同口径（裁剪发生在合并排序之后）。
+        let results = self
+            .retriever
+            .retrieve_merged(
+                query,
+                &turn_memory_namespaces(),
+                limit * 2,
+                crate::context::retrieval::min_combined_score(),
+            )
+            .await?;
+        let mut out = Vec::new();
+        for r in results {
+            let Some(content) = r.content.filter(|c| !c.trim().is_empty()) else {
+                continue;
+            };
+            if let Err(e) = self.vfs.touch_access(&r.uri).await {
+                tracing::debug!(error = %e, uri = %r.uri, "当轮记忆使用计数写入失败（跳过）");
+            }
+            out.push(TurnMemory {
+                uri: r.uri,
+                content,
+            });
+            if out.len() >= limit {
+                break;
+            }
+        }
+        Ok(out)
+    }
 }
 
 /// 内核视角的上下文端口（ADR-049 期 3-T2）。
@@ -578,6 +626,27 @@ impl tianyan::context::ContextPort for ContextPipeline {
             is_critical: status.is_critical,
         })
     }
+
+    /// 当轮相关记忆的检索委托（ADR-062 §2.5）。
+    async fn load_turn_memories(&self, query: &str, limit: usize) -> Result<Vec<TurnMemory>> {
+        ContextPipeline::load_turn_memories(self, query, limit).await
+    }
+}
+
+/// 尾部动态段的检索池（ADR-062 §2.5）。
+///
+/// 与 system 前缀那段（`load_rules_and_memories` 的 `[Agent, Memory]`）差一个 `User`：
+/// `MemoryCategory::Preference` 与 `Entity` 落在 `user/`（见 `storage_path`），
+/// 不进这个池子它们永远不会被检索到（实测 55 条偏好条目 `access_count` 全为 0）。
+///
+/// 单独成函数是为了让「池子里有没有 `User`」可被单测锁住：这是画像能否被消费的
+/// 唯一开关，删掉一个元素不会有任何编译或运行期信号。
+fn turn_memory_namespaces() -> [ContextNamespace; 3] {
+    [
+        ContextNamespace::User,
+        ContextNamespace::Memory,
+        ContextNamespace::Agent,
+    ]
 }
 
 /// 读取会话绑定工作目录下的 AGENTS.md（项目指令前缀）。
@@ -618,6 +687,47 @@ mod tests {
     use tianyan::model::ChatService;
     use tianyan::test_utils::MockChatService;
     use tianyan::vfs::{ContextEntry, VirtualFileSystem};
+
+    /// 尾部段的检索池必须包含 `User`（ADR-062 §2.5）。
+    ///
+    /// 这是画像能否被消费的唯一开关：`MemoryCategory::Preference` 与 `Entity` 落在
+    /// `user/`，池子里少了它，55 条偏好条目就会回到「`access_count` 恒为 0」的状态，
+    /// 而编译与运行期都没有任何信号。
+    #[test]
+    fn test_turn_memory_namespaces_cover_user() {
+        let namespaces = turn_memory_namespaces();
+        assert!(
+            namespaces.contains(&ContextNamespace::User),
+            "尾部段检索池必须覆盖 user/（画像与实体）：{namespaces:?}"
+        );
+        assert!(
+            namespaces.contains(&ContextNamespace::Memory)
+                && namespaces.contains(&ContextNamespace::Agent),
+            "尾部段还要覆盖记忆与经验（前缀冻结期靠它让新条目可见）：{namespaces:?}"
+        );
+    }
+
+    /// 空 query 与零上限时不检索（唤醒轮传空串，不该为它付一次检索）。
+    #[tokio::test]
+    async fn test_load_turn_memories_skips_empty_query_and_zero_limit() {
+        let (pipeline, _vfs) = make_pipeline(Arc::new(MockVfs::new()));
+        assert!(
+            pipeline
+                .load_turn_memories("", 5)
+                .await
+                .expect("空 query 不报错")
+                .is_empty(),
+            "空 query 必须返回空"
+        );
+        assert!(
+            pipeline
+                .load_turn_memories("有内容", 0)
+                .await
+                .expect("零上限不报错")
+                .is_empty(),
+            "零上限必须返回空"
+        );
+    }
 
     /// 创建返回指定响应文本的 mock ChatService。
     fn mock_chat(response: &str) -> Arc<dyn ChatService> {

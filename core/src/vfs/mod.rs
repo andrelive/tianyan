@@ -68,7 +68,7 @@ pub use summary::{
 };
 pub use traits::{ContentMetadata, ContentStore, VfsCore, VfsSearch, VirtualFileSystem};
 pub use types::{
-    ContextEntry, VectorPoint, VectorSearchQuery, VectorSearchResult, VectorType,
+    ContextEntry, EntryAttributes, VectorPoint, VectorSearchQuery, VectorSearchResult, VectorType,
     CURRENT_SCHEMA_VERSION,
 };
 pub use uri_mapper::UriMapper;

@@ -13,7 +13,7 @@ use tianyan::observability::usage_stats::UsageStats;
 use super::types::RetrievalResult;
 use crate::context::compression::estimate_tokens;
 use tianyan::common::error::{Result, TianyanError};
-use tianyan::common::types::{system_paths, ContentLevel, TianyanUri};
+use tianyan::common::types::{system_paths, ContentLevel, ContextNamespace, TianyanUri};
 use tianyan::vfs::VirtualFileSystem;
 
 use super::intent::{Intent, IntentAnalyzer};
@@ -35,6 +35,22 @@ fn compute_combined_score(semantic_score: f32) -> f32 {
 /// 的经验分界：近期正常批次的最低分折算后是 0.45+，历史噪音批次是 0.04~0.09。
 pub const MIN_SEMANTIC_SCORE: f32 = 0.35;
 
+/// `User` 命名空间的**额外**门槛（加在组合分门槛之上，ADR-062 §2.1）。
+///
+/// 画像 / 实体条目（`user/preferences`、`user/entities`）语义宽泛，几乎在任何 query 上
+/// 都能拿到中等相似度；与记忆同门槛会让它们挤占每轮的名额。0.08 对应语义分约 0.10
+/// 的抬升（组合分 0.48 提到 0.56，即语义 0.35 提到 0.45）。这是**起始值**，用
+/// `doc_access` 的批次分数分布校准，不是永久常量。
+pub const USER_EXTRA_THRESHOLD: f32 = 0.08;
+
+/// 按命名空间取组合分门槛：只有 `User` 上浮 [`USER_EXTRA_THRESHOLD`]。
+fn threshold_for(namespace: ContextNamespace, base: f32) -> f32 {
+    match namespace {
+        ContextNamespace::User => base + USER_EXTRA_THRESHOLD,
+        _ => base,
+    }
+}
+
 /// 语义下限换算成**组合分**（与 [`compute_combined_score`] 同口径）。
 ///
 /// 门槛必须作用在组合分上：`doc_access` 记录的、排序与 `ContentLoadStrategy`
@@ -54,6 +70,8 @@ pub struct DualLayerRetriever {
     intent_analyzer: IntentAnalyzer,
     /// Memory 命名空间的分数偏置倍数。
     memory_bias: f32,
+    /// `User` 命名空间的分数偏置倍数（低于 1.0：画像类条目的基线权重略低于记忆）。
+    user_bias: f32,
     /// 使用统计追踪器。
     usage_stats: Option<Arc<UsageStats>>,
 }
@@ -65,6 +83,7 @@ impl DualLayerRetriever {
             vfs,
             intent_analyzer: IntentAnalyzer::new(),
             memory_bias: 1.15,
+            user_bias: 0.95,
             usage_stats: None,
         }
     }
@@ -72,6 +91,12 @@ impl DualLayerRetriever {
     /// 设置 Memory 命名空间的分数偏置倍数。
     pub fn with_memory_bias(mut self, bias: f32) -> Self {
         self.memory_bias = bias;
+        self
+    }
+
+    /// 设置 `User` 命名空间的分数偏置倍数（`user/preferences` / `user/entities`）。
+    pub fn with_user_bias(mut self, bias: f32) -> Self {
+        self.user_bias = bias;
         self
     }
 
@@ -161,7 +186,7 @@ impl DualLayerRetriever {
         &self,
         query: &str,
         top_k: usize,
-        namespace: Option<tianyan::common::types::ContextNamespace>,
+        namespace: Option<ContextNamespace>,
     ) -> Result<Vec<RetrievalResult>> {
         let results = self.vfs.search(query, top_k, namespace).await?;
 
@@ -273,7 +298,7 @@ impl DualLayerRetriever {
     pub async fn retrieve_merged(
         &self,
         query: &str,
-        namespaces: &[tianyan::common::types::ContextNamespace],
+        namespaces: &[ContextNamespace],
         top_k: usize,
         min_score: f32,
     ) -> Result<Vec<RetrievalResult>> {
@@ -292,10 +317,14 @@ impl DualLayerRetriever {
                             continue;
                         }
                         let mut result = RetrievalResult::new(sr.uri, sr.score);
-                        // Memory 偏置与组合分在**合并后**统一施加，保证两池同口径
-                        if result.uri.namespace().to_string() == "memory" {
-                            result.score *= self.memory_bias;
-                        }
+                        // 命名空间偏置与组合分在**合并后**统一施加，保证各池同口径。
+                        // `User` 的偏置低于 1.0：画像类条目语义宽泛，不该与记忆同权。
+                        let namespace = result.uri.namespace();
+                        result.score *= match namespace {
+                            ContextNamespace::Memory => self.memory_bias,
+                            ContextNamespace::User => self.user_bias,
+                            _ => 1.0,
+                        };
                         result.score = compute_combined_score(result.score);
                         merged.push(result);
                     }
@@ -326,7 +355,7 @@ impl DualLayerRetriever {
         // 同一 uri 的两份隔开（实测 mock 场景：other/mine/other/mine），去重失效。
         let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
         merged.retain(|r| seen.insert(r.uri.as_str().to_string()));
-        merged.retain(|r| r.score >= min_score);
+        merged.retain(|r| r.score >= threshold_for(r.uri.namespace(), min_score));
         merged.truncate(top_k);
 
         if let Some(ref stats) = self.usage_stats {

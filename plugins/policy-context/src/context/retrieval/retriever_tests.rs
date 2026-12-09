@@ -625,6 +625,62 @@ async fn test_retrieve_merged_drops_below_min_score() {
 // DualLayerRetrieverBuilder removed — used only in these tests, never in production.
 // DualLayerRetriever::new() + with_*() methods provide the same functionality directly.
 
+// ==================== 命名空间分档（ADR-062 §2.1） ====================
+
+/// `User` 的门槛必须高于其它命名空间。
+///
+/// 判别力：若把 `threshold_for` 改回「所有命名空间同门槛」，画像类条目会以
+/// 「宽泛但中等」的分数挤占每轮的名额——`user/preferences` 的条目正文多是跨项目
+/// 通用偏好，在任意 query 上都能拿到 0.4 上下的相似度。
+#[test]
+fn test_threshold_for_user_is_higher_than_others() {
+    let base = min_combined_score();
+    assert_eq!(
+        threshold_for(ContextNamespace::Memory, base),
+        base,
+        "记忆与前缀同门槛"
+    );
+    assert_eq!(
+        threshold_for(ContextNamespace::Agent, base),
+        base,
+        "经验与前缀同门槛"
+    );
+    assert!(
+        threshold_for(ContextNamespace::User, base) > base,
+        "User 必须上浮门槛（额外 {}），否则画像会挤占名额",
+        USER_EXTRA_THRESHOLD
+    );
+}
+
+/// `User` 命名空间能被合并检索命中（池子覆盖的判据）。
+///
+/// 判别力：把 `ContextNamespace::User` 从调用方的池子里删掉，本用例即变红。
+#[tokio::test]
+async fn test_retrieve_merged_covers_user_namespace() {
+    let (retriever, storage) = create_test_retriever_with_data().await;
+    let pref = TianyanUri::new(
+        ContextNamespace::User,
+        vec!["preferences".to_string(), "communication".to_string()],
+    );
+    storage
+        .upsert_point(&make_point(&pref, "user", vec![0.1; 768]))
+        .await
+        .unwrap();
+
+    let merged = retriever
+        .retrieve_merged("q", &[ContextNamespace::User], 5, 0.0)
+        .await
+        .unwrap();
+
+    assert!(
+        merged
+            .iter()
+            .any(|r| r.uri.as_str().contains("user/preferences/communication")),
+        "user/ 下的条目必须可被检索到，实际：{:?}",
+        merged.iter().map(|r| r.uri.as_str()).collect::<Vec<_>>()
+    );
+}
+
 // ==================== Token Estimation Tests ====================
 
 #[test]

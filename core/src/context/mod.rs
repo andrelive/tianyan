@@ -8,8 +8,9 @@
 //!   承载 ADR-043「工具对连续性规范化」与「前缀零漂移」（soul → project → rules →
 //!   history 的字节序列决定 prompt 缓存命中率）。`agent/loop.rs` 与
 //!   `agent/agent_core.rs` 直接持有它，**留 core**；
-//! - [`port`]：**契约** —— [`ContextPort`]（3 个方法，逐个有调用点证据）+
-//!   未装配时的降级实现 [`NullContextPort`]；
+//! - [`port`]：**契约** —— [`ContextPort`]（5 个方法，逐个有调用点证据）+
+//!   未装配时的降级实现 [`NullContextPort`]；尾部动态段的数据形状
+//!   [`TurnMemory`]（ADR-062 §2.5：读取分两层，前缀求稳定、尾部求时效）；
 //! - [`assembly`]：**装配原语** —— [`ContextServices`]（插件构造所需的
 //!   能力集合），与 `scheduler::TaskServices` 同一形态。
 //!
@@ -31,7 +32,7 @@ pub mod tool_images;
 
 pub use assembler::ContextAssembler;
 pub use assembly::ContextServices;
-pub use port::{CompressionBudget, ContextPort, NullContextPort};
+pub use port::{CompressionBudget, ContextPort, NullContextPort, TurnMemory};
 pub use tool_images::SessionImages;
 
 // ── 测试期同源包含：策略实现的**唯一副本仍在插件里** ────────────────────────

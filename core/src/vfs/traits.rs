@@ -52,6 +52,20 @@ pub trait VfsCore: Send + Sync {
     /// 以避免子条目被静默孤儿化）。向量点保留源向量并以目标 point_id 重写。
     async fn move_entry(&self, source: &TianyanUri, destination: &TianyanUri) -> Result<()>;
 
+    /// 写入条目属性（重要性 / 主题键），不触碰内容与 `updated_at`（ADR-062 §2.2）。
+    ///
+    /// 默认实现返回错误：属性是排序、合并与淘汰的依据，写不进去必须让调用方知道。
+    async fn set_attributes(
+        &self,
+        uri: &TianyanUri,
+        attributes: &crate::vfs::types::EntryAttributes,
+    ) -> Result<()> {
+        let _ = (uri, attributes);
+        Err(crate::common::error::TianyanError::Custom(
+            "vfs: 该实现不支持条目属性写入".to_string(),
+        ))
+    }
+
     /// 批量获取所有层级的内容元数据。
     async fn get_all_content_metadata(
         &self,

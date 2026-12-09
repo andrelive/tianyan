@@ -10,7 +10,7 @@ use std::sync::Arc;
 use tianyan::common::error::{Result, TianyanError};
 use tianyan::common::types::{ContentLevel, EntryMetadata, TianyanUri};
 use tianyan::db::Database;
-use tianyan::vfs::{ContextEntry, StorageBackend, CURRENT_SCHEMA_VERSION};
+use tianyan::vfs::{ContextEntry, EntryAttributes, StorageBackend, CURRENT_SCHEMA_VERSION};
 use tianyan::vfs::{DuplicatePair, EntityStat, FactSubject, StructureOverview};
 use tianyan::vfs::{ExtractedEntity, ExtractedFact};
 use tianyan::vfs::{RelationKind, RelationNode, RelationSlice, VfsRelation};
@@ -184,6 +184,31 @@ impl StorageBackend for SqliteBackend {
             ],
         )
         .map_err(|e| TianyanError::Custom(format!("存储后端错误：写入条目失败: {e}")))?;
+        Ok(())
+    }
+
+    /// 写条目属性（ADR-062 §2.2）：只更新传入的字段。
+    ///
+    /// **不碰 `updated_at`**：改属性不是改内容，摘要任务的「内容是否变更」判据
+    /// 依赖 `updated_at`，误碰会让它把条目当脏数据重算摘要与向量。
+    async fn set_attributes(&self, uri: &TianyanUri, attributes: &EntryAttributes) -> Result<()> {
+        let conn = self.db.lock().await;
+        let importance = attributes.importance.map(f64::from);
+        let updated = conn
+            .execute(
+                "UPDATE vfs_entries
+                    SET importance = COALESCE(?2, importance),
+                        topic = COALESCE(?3, topic)
+                  WHERE uri = ?1",
+                rusqlite::params![uri.to_string(), importance, attributes.topic],
+            )
+            .map_err(|e| TianyanError::Custom(format!("存储后端错误：写入条目属性失败: {e}")))?;
+        if updated == 0 {
+            // 属性写不进去必须可见：排序、合并与淘汰都依赖它，静默成功会让人以为写了。
+            return Err(TianyanError::not_found(format!(
+                "存储后端错误：条目不存在，无法写入属性: {uri}"
+            )));
+        }
         Ok(())
     }
 

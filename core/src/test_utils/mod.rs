@@ -68,6 +68,14 @@ impl MockVfs {
         MockVfsBuilder::new()
     }
 
+    /// 已记录的 `move_entry` 调用（`(src, dst)`）。
+    ///
+    /// 归档类测试只能断言「移动发生了什么」——MockVfs 不真的搬内容，
+    /// 因此不能靠 `exists()` 判断条目是否已归档。
+    pub fn moved(&self) -> Vec<(String, String)> {
+        self.moved.read().unwrap().clone()
+    }
+
     /// 为指定 URI 设置内容。
     pub fn set_content(&self, uri: &TianyanUri, level: ContentLevel, text: &str) {
         self.content

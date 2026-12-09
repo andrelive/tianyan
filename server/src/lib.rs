@@ -659,12 +659,17 @@ async fn start_server_inner(
         let summary_engine = state.create_summary_engine().await?;
         let session_recall = state.session_recall();
 
-        let task_ctx = Arc::new(TaskContext::new(
-            vfs.clone(),
-            summary_engine,
-            Some(session_recall),
-            app_config.clone(),
-        ));
+        let task_ctx = Arc::new(
+            TaskContext::new(
+                vfs.clone(),
+                summary_engine,
+                Some(session_recall),
+                app_config.clone(),
+            )
+            // ADR-062：记忆写入要维护「同主题单活值」，需要结构化存储；
+            // 未注入时任务仍能写正文，但不产事实（降级）。
+            .with_db(state.database()),
+        );
 
         // 向量库自愈回填（后台）：表为空（维度重建/首次建库）时把存量摘要重嵌入，
         // 恢复语义检索；表非空时 no-op。不阻塞启动。

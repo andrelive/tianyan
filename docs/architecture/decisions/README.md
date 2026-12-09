@@ -1,6 +1,6 @@
 # 架构决策记录（ADR）索引
 
-> 共 54 份。**正文不改**：决策变了在文末加「后续演进」，或新开一份并在旧文标注 superseded。
+> 共 63 份。**正文不改**：决策变了在文末加「后续演进」，或新开一份并在旧文标注 superseded。
 > 被否决的方向（避免重复讨论）→ [REJECTED.md](REJECTED.md)
 
 ## 怎么用
@@ -72,3 +72,5 @@
 | 059 | 结构层：实体 / 事实 / 共享实体弱边（摘要任务一次调用产出） | [059-structure-layer-entities-facts.md](059-structure-layer-entities-facts.md) |
 | 060 | Schema 版本化迁移（单一 DDL 事实源） | [060-schema-versioned-migrations.md](060-schema-versioned-migrations.md) |
 | 061 | 会话归档与保留策略（两级软硬删除） | [061-session-archive-retention.md](061-session-archive-retention.md) |
+| 062 | 记忆闭环（写入契约 / 修订契约 / 消费回执） | [062-memory-closed-loop.md](062-memory-closed-loop.md) |
+| 063 | 记忆重整循环（容量上限 / 分类型判据 / 三道闸） | [063-memory-reorganization.md](063-memory-reorganization.md) |

@@ -311,6 +311,46 @@ const MIGRATIONS: &[(u32, &str)] = &[
     // 不加索引：会话表规模是百～千行级（实测 62 条），全表扫的代价远低于
     // 一条索引的写放大；等真的到万级再按实测加。
     (2, "ALTER TABLE session_meta ADD COLUMN archived_at INTEGER"),
+    // ── v3 起：记忆闭环（ADR-062）────────────────────────────────
+    //
+    // 一条迁移只放**一条** DDL：`ALTER TABLE ... ADD COLUMN` 没有 `IF NOT EXISTS`，
+    // 而 `execute_batch` 遇到「列已存在」会中断后续语句。若把四列写进同一个 batch，
+    // 「前两列已加、第三列写入前崩溃」的重跑会让第 3、4 列永远加不上（ADR-060 的
+    // 可重入约定）。拆成一条一版后，每条的幂等判定都是独立的。
+    //
+    // `state` 默认 `active`：存量事实全部视为仍然成立，I1（同主题单活值）因此
+    // **不能**用唯一索引强制——实测存量已有 50 组同 (subject, predicate) 多值，
+    // 建唯一索引会让服务起不来。I1 由 `FactsRepo::put` 的代码路径 + 验收 SQL 保证。
+    (
+        3,
+        "ALTER TABLE vfs_facts ADD COLUMN state TEXT NOT NULL DEFAULT 'active'",
+    ),
+    (4, "ALTER TABLE vfs_facts ADD COLUMN superseded_by INTEGER"),
+    // 值级唯一（含 `source_uri`）：同一出处重复抽取同一事实时覆盖写而不是叠加。
+    // 建索引前核对过存量：实测 2223 行里 0 组重复，可安全创建。
+    (
+        5,
+        "CREATE UNIQUE INDEX IF NOT EXISTS uq_facts_value \
+         ON vfs_facts(subject, predicate, object, source_uri)",
+    ),
+    // 同主题单活值的查询入口（`put` 的状态机与 I1 验收都走这条索引）。
+    (
+        6,
+        "CREATE INDEX IF NOT EXISTS idx_facts_live ON vfs_facts(subject, predicate, state)",
+    ),
+    // 消费回执（ADR-062 §2.6）：这次工具执行注入了哪些记忆/经验条目。
+    // 存在的唯一目的是把 `doc_access`（命中）与 `executions`（成败）接起来，
+    // 否则「这条规则命中后任务更成功了吗」永远不可答。
+    (7, "ALTER TABLE executions ADD COLUMN injected_uris TEXT"),
+    // v8：条目主题键（ADR-062 §2.2 / ADR-063 §8 的 B 路）。
+    //
+    // `topic` 是「这条记忆讲什么」，由写入方声明。它不同于 `vfs_facts` 的
+    // `(subject, predicate)`——后者是条目主张的实体关系，实测（54 组候选里
+    // 「用户｜要求」「首次失败｜错误」这类噪声占满）不能当主题用。
+    //
+    // 不加索引、不强制唯一：同主题允许多条并存，直到重整把它们合并；唯一性由
+    // 重整循环收敛，不由 schema 拒绝（存量条目没有 topic，加唯一约束会起不来）。
+    (8, "ALTER TABLE vfs_entries ADD COLUMN topic TEXT"),
 ];
 
 /// 应用 `MIGRATIONS` 里尚未执行的迁移，并记录版本。
@@ -1112,12 +1152,25 @@ mod lock_tests {
             .unwrap();
         assert_eq!(n, 1, "迁移不得丢数据");
         assert_eq!(archived, None, "存量会话 = 未归档");
-        let version: i64 = conn
+        // 断言「v2 已被记账」而不是「MAX(version) == 2」：后者会因为新增迁移而失效，
+        // 让这条用例的判别力（该迁移真的执行并落账）在无关改动上红掉。
+        let recorded: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(version, 2, "迁移版本应记到 v2");
+        assert!(
+            recorded >= 2,
+            "schema_migrations 至少应记到 v2，实际 {recorded}"
+        );
+        let v2: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE version = 2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(v2, 1, "v2 迁移必须落账，否则每次启动都重跑");
     }
 
     /// 「DDL 已执行、写版本号前进程崩溃」→ 下次启动会重跑同一条 `ALTER TABLE`。
@@ -1143,12 +1196,23 @@ mod lock_tests {
             .expect("重复 ALTER 应被当作已应用，而非致命错误");
 
         let conn = db.lock().await;
-        let version: i64 = conn
+        let max_version: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(version, 2, "容错后仍要补记版本号，否则每次都重跑");
+        assert!(
+            max_version >= 2,
+            "schema_migrations 至少应记到 v2，实际 {max_version}"
+        );
+        let recorded_v2: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM schema_migrations WHERE version = 2",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(recorded_v2, 1, "容错后仍要补记版本号，否则每次都重跑");
         let archived: Option<i64> = conn
             .query_row(
                 "SELECT archived_at FROM session_meta WHERE session_id='s1'",

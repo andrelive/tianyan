@@ -11,10 +11,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub mod execution;
+pub mod facts;
 pub mod sqlite_db;
 pub mod stats;
 pub mod trace;
 pub mod usage;
+
+pub use facts::{Fact, FactState, FactsRepo, PutOutcome};
 
 use crate::common::error::Result;
 use crate::db::sqlite_db::SqliteDb;

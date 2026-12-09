@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use crate::common::error::Result;
 use crate::common::types::{ContentLevel, TianyanUri};
 use crate::vfs::relations::{RelationSlice, VfsRelation};
-use crate::vfs::types::ContextEntry;
+use crate::vfs::types::{ContextEntry, EntryAttributes};
 
 /// 结构化存储后端 —— VFS 内容存储的 adapter seam。
 ///
@@ -37,6 +37,18 @@ pub trait StorageBackend: Send + Sync {
 
     /// 写入条目。
     async fn write_entry(&self, entry: &ContextEntry) -> Result<()>;
+
+    /// 写入条目属性（重要性 / 主题键），不触碰内容与 `updated_at`。
+    ///
+    /// **默认实现返回错误而不是静默成功**：属性写不进去是可见问题（排序、合并、
+    /// 淘汰都依赖它），静默 `Ok(())` 会让调用方以为写了。只有支持结构化列的
+    /// 后端才实现它。
+    async fn set_attributes(&self, uri: &TianyanUri, attributes: &EntryAttributes) -> Result<()> {
+        let _ = (uri, attributes);
+        Err(crate::common::error::TianyanError::Custom(
+            "vfs: 该存储后端不支持条目属性写入".to_string(),
+        ))
+    }
 
     /// 删除条目及其子条目。
     async fn delete_entry(&self, uri: &TianyanUri) -> Result<()>;

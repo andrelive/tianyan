@@ -327,6 +327,19 @@ impl VfsCore for VirtualFileSystemImpl {
         Ok(())
     }
 
+    /// 写条目属性：委托后端（ADR-062 §2.2）。不碰内容、不碰 `updated_at`。
+    async fn set_attributes(
+        &self,
+        uri: &TianyanUri,
+        attributes: &crate::vfs::types::EntryAttributes,
+    ) -> Result<()> {
+        Self::validate_uri(uri)?;
+        if attributes.is_empty() {
+            return Ok(());
+        }
+        self.storage.set_attributes(uri, attributes).await
+    }
+
     async fn get_all_content_metadata(
         &self,
         uri: &TianyanUri,

@@ -69,6 +69,7 @@ pub mod executor;
 /// 目标管理（长期目标 + 进度跟踪；与待办联动）。
 pub mod goals;
 pub mod knowledge;
+pub mod memory;
 pub mod model;
 pub mod notification;
 pub mod observability;

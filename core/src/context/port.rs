@@ -1,7 +1,7 @@
 //! 上下文工程契约（ADR-049 期 3-T2）。
 //!
 //! 内核只认本 trait，不认识任何具体上下文实现——管线 / 压缩 / 检索的实现已搬到
-//! `plugins/policy-context`（crate `tianyan-policy-context`）。三个方法**逐个都有
+//! `plugins/policy-context`（crate `tianyan-policy-context`）。五个方法**逐个都有
 //! 生产调用点证据**，没有「以后可能要用」的方法（反指标：每期净增 pub trait ≤ 3，
 //! 本批净增 **1 个**）。
 //!
@@ -12,6 +12,8 @@
 //! | [`ContextPort::load_injectable`] | `:478` `Agent::ensure_injectable` | 加载可注入前缀（soul + 当前环境/工作目录 + AGENTS.md + learned rules + memories）。调用方按会话缓存，`soul` 非空即视为已加载 |
 //! | [`ContextPort::compress_for_session`] | `:783` `Agent::maybe_compress_and_persist` | 判定+执行压缩，产出带 `compression_marker` 的摘要消息；`None` = 不需要压缩 / 空摘要丢弃 |
 //! | [`ContextPort::extract_marker_summary`] | `:751` `Agent::maybe_compress_and_persist`（取「本会话已有摘要」） | 从链上最后一个压缩点剥出纯摘要文本，作为下一次增量摘要的输入 |
+//! | [`ContextPort::compression_budget`] | `context_status` 工具 / 低余量尾部提示 | 上下文预算快照（窗口 / 占用 / 阈值），只读 |
+//! | [`ContextPort::load_turn_memories`] | `Agent::assemble_context`（每轮） | 尾部分的相关记忆与经验（ADR-062 §2.5）：**不进前缀**，插在最后一条用户消息之前，因此写入的条目下一轮即可见 |
 //!
 //! 为什么第三个方法也在 trait 上、而不是留在 core 当纯函数：**摘要的包装格式是策略**
 //! （`[对话摘要] … [摘要结束]` 由本 trait 的实现在 `compress_for_session` 里写出）。
@@ -43,7 +45,9 @@
 use async_trait::async_trait;
 
 use crate::common::error::Result;
-use crate::common::types::{InjectableContext, Message, StructuredMessage, WorkingDirectory};
+use crate::common::types::{
+    InjectableContext, Message, StructuredMessage, TianyanUri, WorkingDirectory,
+};
 
 /// 上下文预算快照（压缩判定的**只读**入口）。
 ///
@@ -67,6 +71,22 @@ pub struct CompressionBudget {
     pub should_compress: bool,
     /// 已越过临界阈值。
     pub is_critical: bool,
+}
+
+/// 尾部动态段的条目（ADR-062 §2.5）。
+///
+/// 与 [`InjectableContext::memories`] / [`InjectableContext::rules_and_experiences`]
+/// 的分工是**时效**：那两段在会话首轮固化进前缀（ADR-012），整段会话冻结；本结构
+/// 每轮重新检索，只承载**当轮相关**的条目，由调用方插在最后一条用户消息之前。
+///
+/// 因此写入与生效的关系不同：前缀里的条目要等压缩点才刷新，本结构的条目下一轮即可见。
+/// 端口只传形状（内核不认识任何具体策略），渲染由内核完成。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnMemory {
+    /// 条目标识（调用方据此 `touch_access`，也是消费回执里的来源）。
+    pub uri: TianyanUri,
+    /// 渲染文本：实现方压成单行、按 L0 或正文摘要给出，不带列表符号。
+    pub content: String,
 }
 
 /// 上下文工程端口：可注入上下文的加载 + 会话压缩 + 压缩点摘要提取。
@@ -142,6 +162,21 @@ pub trait ContextPort: Send + Sync {
     /// 只读查询，无副作用；`used_tokens` 由调用方给（见 [`CompressionBudget`] 文档）。
     /// `None` = 该策略没有压缩判定（降级实现），调用方据此不展示「余量」。
     async fn compression_budget(&self, used_tokens: usize) -> Option<CompressionBudget>;
+
+    /// 检索当轮相关的既有记忆与经验（尾部动态段，ADR-062 §2.5）。
+    ///
+    /// 与 [`Self::load_injectable`] 的分工：后者产**会话级稳定前缀**（首轮固化，
+    /// 压缩点重建）；本方法每轮调用一次，结果只插在最后一条用户消息之前，因此
+    /// **没有缓存语义**，也不得写进 [`InjectableContext`]。
+    ///
+    /// - `query` — 当轮用户输入（唤醒轮为空串时实现方应直接返回空）；
+    /// - `limit` — 条目数上限，渲染预算由调用方另行封顶。
+    ///
+    /// 默认实现返回空：不注入该段（与 [`NullContextPort`] 同一降级语义）。调用方
+    /// 拿到空结果时不注入空标题。
+    async fn load_turn_memories(&self, _query: &str, _limit: usize) -> Result<Vec<TurnMemory>> {
+        Ok(Vec::new())
+    }
 }
 
 /// 未装配上下文策略时的内存直通实现（**降级路径，不是功能实现**）。
@@ -200,5 +235,11 @@ impl ContextPort for NullContextPort {
     async fn compression_budget(&self, _used_tokens: usize) -> Option<CompressionBudget> {
         // 降级实现没有压缩判定，也就没有「阈值/余量」可报（工具据此说"未启用压缩"）
         None
+    }
+
+    async fn load_turn_memories(&self, _query: &str, _limit: usize) -> Result<Vec<TurnMemory>> {
+        // 没有检索策略就没有「当轮相关条目」，返回空而不是报错（与 `load_injectable`
+        // 返回空上下文同一降级语义）。
+        Ok(Vec::new())
     }
 }
