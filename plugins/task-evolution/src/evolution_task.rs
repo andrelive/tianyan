@@ -369,6 +369,15 @@ impl EvolutionTask {
         );
         let outcome = self.apply_plan(ctx, &plan, &gate.confirmed).await?;
         self.write_pending_deletions(ctx, &gate.pending).await;
+        // 材料构成快照（各段规模）：材料不落盘，这一节是核对形态的唯一入口
+        let material = Self::render_material_section(
+            &inventory,
+            inventory_cursor % INVENTORY_REGION_COUNT,
+            merge_sources.matches("### 候选组").count(),
+            &tool_health,
+            &digest,
+            &input,
+        );
         self.write_report(
             ctx,
             &plan,
@@ -376,6 +385,7 @@ impl EvolutionTask {
             outcome,
             &last_run_summary,
             reorg_plan.as_ref(),
+            &material,
         )
         .await?;
 
@@ -1373,11 +1383,63 @@ impl EvolutionTask {
         Ok(())
     }
 
+    /// 渲染报告里的「材料构成」小节。
+    ///
+    /// **为什么需要**：材料（清单 / 合并组原文 / 工具健康度 / 会话增量）只存在于内存，
+    /// 不落盘。于是「本期清单展开了哪个区域」「合并候选原文几组」「工具健康度有没有
+    /// 标出须处置」只能靠报告正文的间接痕迹去猜——改完采集逻辑后无法核对形态，
+    /// 而这类改动恰恰最容易「编译过、测试绿、真实材料却没变」。
+    ///
+    /// 参数是各段的**已渲染文本**（不是结构体）：这一节只关心规模，不关心内容，
+    /// 传字符串可以让调用方零改动地接入。
+    fn render_material_section(
+        inventory: &str,
+        focus: usize,
+        merge_groups: usize,
+        tool_health: &str,
+        digest: &str,
+        input: &str,
+    ) -> String {
+        let regions = inventory_regions();
+        let focus_name = regions[focus].0;
+        let mut out = String::from("\n## 材料构成\n\n");
+        out.push_str(&format!(
+            "- 注册表清单：{} 行（本期展开 `{}`，其余 {} 个区域只报条目数）\n",
+            inventory.lines().count(),
+            focus_name,
+            INVENTORY_REGION_COUNT - 1
+        ));
+        out.push_str(&format!(
+            "- 候选合并组原文：{} 组{}\n",
+            merge_groups,
+            if merge_groups == 0 {
+                "（本期无同主题候选）"
+            } else {
+                ""
+            }
+        ));
+        out.push_str(&format!(
+            "- 工具健康度：{} 行，标「须处置」{} 个\n",
+            tool_health.lines().count(),
+            tool_health.matches("须处置").count()
+        ));
+        out.push_str(&format!(
+            "- 会话增量：{} 字符\n- 材料总长：{} 字符\n",
+            digest.chars().count(),
+            input.chars().count()
+        ));
+        out
+    }
+
     /// 写演化报告（memory/events/evolution_reports/{ts}.md）。
     ///
     /// 报告里的四个删除计数（确认 / 待确认 / 撤回 / 复活取回）就是「摆动」的取数口径：
     /// 写入与删除之比、以及「删过又写回」的条数，后续靠这些计数跟踪（旧报告只有
     /// 「删除（N）」一项，是**提议数**而非实际执行数）。
+    // 形参 7 个、各段相互独立（计划 / 闸门 / 执行结果 / 上期摘要 / 重整 / 材料构成），
+    // 与 `build_review_input` 同一取舍：合成结构体只会把「哪一段没传」变成更难查的错。
+    // 债务：报告段稳定后一并收敛为 `ReportParts`。
+    #[allow(clippy::too_many_arguments)]
     async fn write_report(
         &self,
         ctx: &TaskContext,
@@ -1386,6 +1448,7 @@ impl EvolutionTask {
         outcome: PlanApplied,
         last_summary: &Option<String>,
         reorg: Option<&(tianyan::memory::ReorgPlan, tianyan::memory::ReorgOutcome)>,
+        material: &str,
     ) -> Result<()> {
         let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
         let uri = TianyanUri::new(
@@ -1425,6 +1488,9 @@ impl EvolutionTask {
         if let Some(plan) = reorg {
             md.push_str(&render_reorg_section(&plan.0, &plan.1));
         }
+        // 材料构成放在「重整」之后、「综述」之前：它描述的是**输入侧**规模，
+        // 而综述及之后的各节是输出。两者不能混。
+        md.push_str(material);
         md.push_str(&format!("\n## 综述摘要\n\n{}\n", plan.summary));
         md.push_str(&format!("\n## 记忆变更（{}）\n", plan.memories.len()));
         for m in &plan.memories {
@@ -2971,6 +3037,27 @@ mod tests {
             "cursor 取模应回到 memory 区域: {rotated}"
         );
     }
+    /// 材料构成小节：材料不落盘，这一节是核对「本期展开哪个区域 / 各段规模」的唯一入口。
+    ///
+    /// 判别力：把 `render_material_section` 换成返回空串（或漏掉 focus 参数），
+    /// 本用例红——那正是「改完采集逻辑、报告里看不出形态变化」的原始症状。
+    #[test]
+    fn test_material_section_reports_focus_and_counts() {
+        let s = EvolutionTask::render_material_section(
+            "memory/a: x\nmemory/b: y\n",
+            1, // skill 区域
+            2,
+            "- apply_patch: 12 次 / 失败 8（66.7%）　← 失败率偏高，须处置\n",
+            "digest-12345",
+            "input-1234567890",
+        );
+        assert!(s.contains("## 材料构成"), "{s}");
+        assert!(s.contains("`skill`"), "须报本期展开的区域: {s}");
+        assert!(s.contains("候选合并组原文：2 组"), "{s}");
+        assert!(s.contains("须处置」1 个"), "须统计超标工具数: {s}");
+        assert!(s.contains("材料总长：16 字符"), "须报总长度: {s}");
+    }
+
     /// 工具失败率偏高时材料必须标出来——否则「工具层」永远在演化循环的视野之外：
     /// 描述写在代码里、改不改由人决定，模型误用只沉进日志。
     ///
