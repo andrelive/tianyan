@@ -22,8 +22,8 @@ use crate::common::error::TianyanError;
 use crate::common::truncate::truncate_utf8_boundary;
 use crate::common::types::{ContentLevel, ContextNamespace, Message, TianyanUri};
 use crate::executor::command::{
-    CommandOutcome, ReadySpec, DEFAULT_INLINE_WAIT_SECS, DEFAULT_READY_INITIAL_DELAY_MS,
-    DEFAULT_READY_TIMEOUT_MS, MAX_INLINE_WAIT_SECS,
+    CommandOutcome, ReadySpec, DEFAULT_READY_INITIAL_DELAY_MS, DEFAULT_READY_TIMEOUT_MS,
+    INLINE_WAIT_SECS,
 };
 use crate::executor::Action;
 use crate::model::types::{FunctionDefinition, ToolCall, ToolDefinition};
@@ -234,27 +234,28 @@ impl ToolRegistry {
             &Action::ExecuteCommand {
                 command: params.command.clone(),
                 cwd: cwd.clone(),
-                timeout_secs: params.timeout_secs,
+                // 工具不再开放「等待窗口」旋钮（见 `INLINE_WAIT_SECS`）；审批层的
+                // `timeout_secs` 是审批超时，与命令执行无关，这里恒 `None`。
+                timeout_secs: None,
             },
         )
         .await?;
         // 默认路径：**后台启动 + 前台等待窗口**（2026-12 改造，取代「超时杀进程」）。
         //
         // - `background: true` → 窗口 0，立即返回 task_id（长驻服务 / 开发服务器）；
-        // - 缺省 / `background: false` → 窗口 = `timeout_secs`（缺省 20s，硬上限 3600s）：
-        //   窗口内结束直接返回 stdout/stderr（旧同步语义，零额外往返），超窗转后台
-        //   任务（**不杀进程、不丢输出**），完成时通知本会话。
+        // - 缺省 / `background: false` → 窗口固定 `INLINE_WAIT_SECS`（5s）：窗口内结束
+        //   直接返回 stdout/stderr（零额外往返），超窗转后台任务（**不杀进程、不丢输出**），
+        //   完成时通知本会话。
         //
-        // 动因（实测）：1,917 次前台命令撞 30s 上限被杀且输出全丢，其中 78% 是模型
-        // 自己给了 300–2400s 的 `timeout_secs` 在硬等——它知道命令会久，缺的是
-        // 「不必阻塞主流程」的默认行为。
+        // 窗口为什么不再是模型参数（2026-12-09）：1,917 次前台命令撞 30s 上限被杀且
+        // 输出全丢，其中 78% 是模型自己给了 300–2400s 的 `timeout_secs` 在硬等。
+        // 上一版把窗口改成「取 `timeout_secs`」——只改了进程归属，主流程仍被按住
+        // 同样时长（等待循环在 await 里）。模型对这个旋钮的理解是「命令超时」，
+        // 而它实际是「卡住多久」，语义错配。现在窗口固定、参数删除。
         let window_secs = if params.background == Some(true) {
             0
         } else {
-            params
-                .timeout_secs
-                .unwrap_or(DEFAULT_INLINE_WAIT_SECS)
-                .min(MAX_INLINE_WAIT_SECS)
+            INLINE_WAIT_SECS
         };
         // U5：任务归属工作目录快照（task_status 默认视野按它过滤）——
         // 与 cwd 解耦（cwd 是命令运行目录，可能被模型显式指定）。

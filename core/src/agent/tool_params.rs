@@ -51,15 +51,8 @@ pub struct ExecuteCommandParams {
     /// 工作目录。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    /// 前台等待窗口秒数（缺省 20，硬上限 3600）。
-    ///
-    /// 命令始终按**后台机制启动**：窗口内结束 → 直接返回输出；超窗 → 转为
-    /// 后台任务继续运行（不杀进程）。因此它表示「愿意在前台等多久」，
-    /// **不是「超时即失败」**。
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub timeout_secs: Option<u64>,
     /// 立即转后台（窗口 0）：true = 不等待，立刻返回 task_id/log_file。
-    /// 缺省 / false = 前台等待窗口（窗口长度见 `timeout_secs`）。
+    /// 缺省 / false = 前台最多等 5 秒，超时自动转后台（窗口是系统策略，不开放参数）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
     /// 就绪探测（**长驻服务应配**）：端口监听或日志关键词匹配后自动通知

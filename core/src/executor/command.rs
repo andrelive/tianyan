@@ -15,18 +15,19 @@ use crate::executor::truncate;
 
 pub(super) const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 30;
 
-/// 默认「前台等待窗口」（秒）：`execute_command` 的进程一律按后台机制启动，
-/// 工具在前台等这个窗口——窗口内结束就同步返回输出，超窗则转成后台任务
-/// （**不杀进程、不丢输出**）。
+/// 前台等待窗口（秒）：`execute_command` 的进程一律按后台机制启动，工具在前台
+/// 最多等这么久——窗口内结束就同步返回输出，超窗则转成后台任务
+/// （**不杀进程、不丢输出**，完成时自动通知）。
 ///
-/// 取值依据（2026-12 实测，前台命令 13,679 次）：<5s 61.6%、5–9s 13.5%、
-/// 10–19s 7.9%、20–29s 2.9%、≥29s 14.0%。20s 覆盖约 83% 的命令走同步快路径，
-/// 同时把 14% 的长尾挡在主流程之外；30s 只多 3 个百分点却让长命令多卡 10 秒。
-pub const DEFAULT_INLINE_WAIT_SECS: u64 = 20;
-
-/// 前台等待窗口硬上限（秒）：模型给 `timeout_secs` 再大也不会把主流程按住
-/// 超过这个时长——超限部分交给后台任务承载。
-pub const MAX_INLINE_WAIT_SECS: u64 = 3600;
+/// **它是系统策略，不是模型参数**（2026-12-09 改）：此前窗口取自模型给的
+/// `timeout_secs`（缺省 20、硬上限 3600），但模型把这个旋钮理解成「命令超时」——
+/// 实测 78% 的前台超时案例里模型都显式给了 300–2400 秒在硬等。于是「转后台」
+/// 只改了进程归属，主流程仍被按住同样时长——工具调用的 await 没有缩短一秒。
+///
+/// 取值 5 秒的依据（2026-12 实测，前台命令 13,679 次）：<5s 61.6%、5–9s 13.5%、
+/// 10–19s 7.9%、20–29s 2.9%、≥29s 14.0%。5 秒覆盖六成命令走同步快路径，
+/// 其余一律转后台——**任何命令最多卡 5 秒**，且不需要模型猜「该等多久」。
+pub const INLINE_WAIT_SECS: u64 = 5;
 
 /// 后台命令任务 ID 前缀（`cmd_`；与委托后台任务的 `bt_` 区分）。
 pub const COMMAND_TASK_PREFIX: &str = "cmd_";
@@ -492,40 +493,60 @@ impl CommandManager {
             };
         }
 
-        let deadline = tokio::time::Instant::now() + window;
-        loop {
-            if let Some(flag) = cancel.as_ref() {
-                if flag.load(AtomicOrdering::Relaxed) {
-                    self.abort_inline(&id).await;
-                    return Err(TianyanError::Custom(
-                        "executor: 命令已取消（用户停止）".to_string(),
-                    ));
-                }
+        // 事件驱动等待：`select!` 等「完成」与「窗口到期」两条线，不再 20ms 轮询。
+        //
+        // 旧实现是 `loop { try_recv(); if now >= deadline {…}; sleep(20ms) }`：窗口取自
+        // 模型给的 `timeout_secs`（最长 3600s），于是 600 秒窗口 = 3 万次唤醒；更糟的是
+        // 主流程确实被按住那么久——「转后台」只发生在等待结束之后。
+        let deadline = tokio::time::sleep(window);
+        tokio::pin!(deadline);
+
+        // 取消检测单独一路：`cancel` 是 `Arc<AtomicBool>`（上层「停止」按钮置位），
+        // 它没有通知原语，只能轮询——但 100ms 粒度足够（用户点停止的感知延迟），
+        // 且只有存在取消标志时才启用这一路。
+        let cancelled = async {
+            match cancel.as_ref() {
+                None => std::future::pending::<()>().await,
+                Some(flag) => loop {
+                    if flag.load(AtomicOrdering::Relaxed) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                },
             }
-            match finish_rx.try_recv() {
-                Ok(result) => return Ok(CommandOutcome::Completed(Self::inline_payload(result))),
-                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
-                Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                    return Err(TianyanError::Custom(
-                        "executor: 命令执行失败：输出收集任务已终止".to_string(),
-                    ));
-                }
-            }
-            if tokio::time::Instant::now() >= deadline {
-                // 超窗：先确认任务是否已终态（边界竞争由 tasks 锁串行化）。
-                if let Some(mut task) = self.announce_background(&id).await {
-                    task.output_tail = tail.lock().await.clone();
-                    return Ok(CommandOutcome::Background(Box::new(task)));
-                }
-                // 已终态（watcher 先一步删除条目）：直接交付同步结果。
-                return match finish_rx.await {
-                    Ok(result) => Ok(CommandOutcome::Completed(Self::inline_payload(result))),
+        };
+        tokio::pin!(cancelled);
+
+        let timed_out = tokio::select! {
+            result = &mut finish_rx => {
+                return match result {
+                    Ok(r) => Ok(CommandOutcome::Completed(Self::inline_payload(r))),
                     Err(_) => Err(TianyanError::Custom(
                         "executor: 命令执行失败：输出收集任务已终止".to_string(),
                     )),
                 };
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            _ = &mut deadline => true,
+            _ = &mut cancelled => false,
+        };
+        if !timed_out {
+            self.abort_inline(&id).await;
+            return Err(TianyanError::Custom(
+                "executor: 命令已取消（用户停止）".to_string(),
+            ));
+        }
+
+        // 超窗：先确认任务是否已终态（边界竞争由 tasks 锁串行化）。
+        if let Some(mut task) = self.announce_background(&id).await {
+            task.output_tail = tail.lock().await.clone();
+            return Ok(CommandOutcome::Background(Box::new(task)));
+        }
+        // 已终态（watcher 先一步删除条目）：直接交付同步结果。
+        match finish_rx.await {
+            Ok(result) => Ok(CommandOutcome::Completed(Self::inline_payload(result))),
+            Err(_) => Err(TianyanError::Custom(
+                "executor: 命令执行失败：输出收集任务已终止".to_string(),
+            )),
         }
     }
 
@@ -2240,6 +2261,83 @@ mod tests {
         async fn on_command_terminal(&self, _s: &str, _t: &CommandTask, _r: usize) {}
         async fn on_command_ready(&self, _s: &str, _t: &CommandTask, note: &str) {
             let _ = self.tx.send(note.to_string()).await;
+        }
+    }
+
+    /// 窗口内完成 → 同步交付，不进任务列表。
+    #[tokio::test]
+    async fn test_inline_window_returns_result_when_command_finishes() {
+        let _g = CHILD_REGISTRY_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = CommandManager::new(Some(dir.path().to_path_buf()));
+        let outcome = manager
+            .spawn_with_wait(
+                "sess-w",
+                "echo FAST_PATH",
+                None,
+                Duration::from_secs(INLINE_WAIT_SECS),
+                None,
+                0,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        match outcome {
+            CommandOutcome::Completed(payload) => {
+                assert!(
+                    payload.to_string().contains("FAST_PATH"),
+                    "同步结果应含 stdout：{payload}"
+                );
+            }
+            CommandOutcome::Background(task) => {
+                panic!("短命令不该转后台（窗口 {INLINE_WAIT_SECS}s）：{}", task.id)
+            }
+        }
+    }
+
+    /// 超过窗口 → 转后台，且**不等命令结束**——这是「主流程不被按住」的唯一判据。
+    ///
+    /// 判别力：把等待改回「同步等满 timeout_secs」（旧语义），或把 `INLINE_WAIT_SECS`
+    /// 放大到超过命令时长，本用例红（`Completed` 分支 panic）。
+    #[tokio::test]
+    async fn test_inline_window_exceeded_turns_background_without_waiting() {
+        let _g = CHILD_REGISTRY_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = CommandManager::new(Some(dir.path().to_path_buf()));
+        // 命令时长必须显著大于窗口，否则测的是「命令跑得快」而不是「窗口到点就放走」
+        let slow = if cfg!(target_os = "windows") {
+            "Start-Sleep -Seconds 8"
+        } else {
+            "sleep 8"
+        };
+        let started = std::time::Instant::now();
+        let outcome = manager
+            .spawn_with_wait(
+                "sess-w",
+                slow,
+                None,
+                Duration::from_secs(INLINE_WAIT_SECS),
+                None,
+                0,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+        match outcome {
+            CommandOutcome::Background(task) => {
+                assert_eq!(task.status, CommandTaskStatus::Running);
+                assert!(
+                    elapsed < Duration::from_secs(8),
+                    "必须按窗口返回、不等命令跑完：{elapsed:?}"
+                );
+                manager.kill(&task.id, CancelSource::User).await.unwrap();
+            }
+            CommandOutcome::Completed(_) => {
+                panic!("8 秒命令必须转后台（窗口只有 {INLINE_WAIT_SECS}s）")
+            }
         }
     }
 
