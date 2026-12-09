@@ -155,6 +155,20 @@ impl From<&ScheduledAgentTask> for ScheduledTaskResponse {
     fn from(task: &ScheduledAgentTask) -> Self {
         // epoch → UTC；越界值（理论上不会出现）退化为「现在」，不 panic
         let to_dt = |secs: i64| DateTime::<Utc>::from_timestamp(secs, 0).unwrap_or_else(Utc::now);
+        // 「下次执行」按规格**现算**，不读持久字段。
+        //
+        // 持久字段 `next_run_at` 只在「执行完成」回写时重算，而调度级跳过（错过窗口）
+        // 不走那条路 —— 于是任务被跳过后，界面会一直显示一个**已经过去**的时刻
+        // （实测 09:00 的任务在 10:36 仍显示「1 小时前」）。该字段本来就能由
+        // `schedule + now` 派生，读它等于给派生值造了第二个权威。
+        //
+        // 停用时给 `None`：与「停用后不该再显示下次时间」的既有语义一致。
+        let next_run_at = if task.enabled {
+            task.estimated_next_run(Utc::now().timestamp())
+                .and_then(|secs| DateTime::<Utc>::from_timestamp(secs, 0))
+        } else {
+            None
+        };
         Self {
             id: task.id.clone(),
             name: task.name.clone(),
@@ -164,7 +178,7 @@ impl From<&ScheduledAgentTask> for ScheduledTaskResponse {
             enabled: task.enabled,
             created_at: to_dt(task.created_at),
             last_run_at: task.last_run_at.map(to_dt),
-            next_run_at: task.next_run_at.map(to_dt),
+            next_run_at,
             last_result: task.last_result.clone(),
             schedule_desc: task.effective_schedule().describe(),
             missed_desc: task.effective_missed().describe(),
@@ -333,6 +347,36 @@ mod tests {
         assert_eq!(task.estimated_next_run(at(10, 0)), Some(at(10, 0) + 600));
     }
 
+    /// 过期的持久字段不得外露：`next_run_at` 按规格现算。
+    ///
+    /// 判别力：把 `From<&ScheduledAgentTask>` 改回 `task.next_run_at.map(to_dt)`，本用例红。
+    /// 事故背景：调度级跳过（错过窗口）不回写 `next_run_at`，界面因此长期显示一个
+    /// 已经过去的时刻（实测 09:00 的任务在 10:36 仍显示「1 小时前」）。
+    #[test]
+    fn response_next_run_derived_from_schedule() {
+        let mut task = sample();
+        task.schedule = Some(tianyan::scheduler::Schedule::Daily { at: "15:30".into() });
+        task.enabled = true;
+        // 模拟「被跳过之后持久字段没推进」的状态
+        task.next_run_at = Some(1_700_000_000);
+
+        let resp = ScheduledTaskResponse::from(&task);
+        let next = resp
+            .next_run_at
+            .expect("启用中的任务必须给出下次时间")
+            .timestamp();
+        assert!(
+            next > Utc::now().timestamp(),
+            "下次时间必须在未来（不得外露过期持久值）：{next}"
+        );
+
+        task.enabled = false;
+        assert!(
+            ScheduledTaskResponse::from(&task).next_run_at.is_none(),
+            "停用后不显示下次时间"
+        );
+    }
+
     /// 落盘保持 epoch 秒（旧版本能读 → 可回退），对外输出 RFC3339（统一口径）。
     #[test]
     fn persistent_keeps_epoch_but_response_is_rfc3339() {
@@ -355,7 +399,12 @@ mod tests {
             Some(1_700_000_100),
             "last_run_at 也要转换"
         );
-        assert!(resp.next_run_at.is_none());
+        // `next_run_at` 已改为**派生**：持久字段为 None 时也照样按调度规格给出
+        // 下次时间（这正是修复「跳过之后显示过去时刻」的那一处）。
+        assert!(
+            resp.next_run_at.is_some(),
+            "派生语义：启用中的任务即使没执行过也要给出下次时间"
+        );
     }
 
     /// 更新请求是**部分字段**语义：只传一处也能解析（其余 `None` = 不改）。

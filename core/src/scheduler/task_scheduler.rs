@@ -42,6 +42,12 @@ pub struct TaskContext {
     pub config: Arc<TianyanConfig>,
     /// 任务作用域状态存储（G5：定时任务跨运行状态——读写自己的持久状态）。
     pub task_state: Arc<TaskStateStore>,
+    /// 结构化存储（ADR-062：记忆写入的事实取代状态机需要它）。
+    ///
+    /// `None` = 未注入：任务仍可写记忆正文，但**不产事实、不做取代判定**——降级
+    /// 路径下「同一主题只留一个活值」不成立。核心单测与非 SQLite 场景走这条路径，
+    /// 装配层（`server/src/lib.rs`）必须注入。
+    pub db: Option<Arc<crate::db::Database>>,
 }
 
 impl TaskContext {
@@ -59,7 +65,14 @@ impl TaskContext {
             session_recall,
             config,
             task_state,
+            db: None,
         }
+    }
+
+    /// 注入结构化存储（装配层调用；不注入则记忆写入退化为「只写正文」）。
+    pub fn with_db(mut self, db: Arc<crate::db::Database>) -> Self {
+        self.db = Some(db);
+        self
     }
 }
 
@@ -251,6 +264,7 @@ pub struct TaskStatus {
 
 /// 一次扫描里判定为「需要处理」的任务（**含判定为跳过的**——跳过也要结算游标，
 /// 否则同一个错过的时刻点会被反复重判）。
+#[derive(Debug)]
 struct DueTask {
     /// 任务 ID。
     id: String,
@@ -570,7 +584,7 @@ impl TaskScheduler {
         let now = Utc::now().timestamp();
         let tick = self.tick_secs;
         let tasks = self.tasks.read().await;
-        tasks
+        let mut due: Vec<DueTask> = tasks
             .iter()
             .filter_map(|t| {
                 // 判定单点：`plan_one`（纯函数，单测覆盖收盘场景）
@@ -598,7 +612,19 @@ impl TaskScheduler {
                     absolute,
                 })
             })
-            .collect()
+            .collect();
+        // **时刻点任务优先，同类按延迟升序**。
+        //
+        // 扫描循环是串行执行的（一个任务跑完才处理下一个），所以顺序就是优先级。
+        // 间隔制任务只要求「距上次 ≥ N」，晚几分钟无妨；日历任务错过容差（一个 tick）
+        // 就直接判跳过——实测过一次事故：进程 8:55 启动，积压的摘要/GC/快照任务连跑
+        // 到 09:18，09:00 的「每日一篇」等到 09:19 才被判定，延迟 1145 秒 → 按 `skip`
+        // 直接跳过，当天没跑。先做有准点要求的那一类，能把这个窗口压到最小。
+        due.sort_by_key(|d| {
+            let delay = (now - d.anchor).max(0);
+            (!d.absolute, delay)
+        });
+        due
     }
 
     /// 结算调度游标（绝对时刻点专用）：把「该时刻点已处理」落下来。
@@ -1155,6 +1181,41 @@ mod tests {
         let ctx = Arc::new(make_context());
         scheduler.execute_task("a", &ctx).await;
         assert!(due_ids(&scheduler).await.is_empty());
+    }
+
+    /// 时刻点任务必须排在间隔制任务之前（扫描循环串行，顺序即优先级）。
+    ///
+    /// 判别力：去掉 `plan_due` 末尾的 `sort_by_key`，本用例红。
+    /// 事故背景：进程重启后多个间隔制任务同时到期并串行连跑，09:00 的「每日一篇」
+    /// 等到 09:19 才被判定，延迟超出 `skip` 容差（一个 tick）而当天没跑。
+    #[tokio::test]
+    async fn test_plan_due_prioritizes_calendar_tasks() {
+        let scheduler = TaskScheduler::new();
+        // 间隔制：从未执行 → 立刻到期
+        scheduler
+            .register_task(TaskDefinition::new(
+                "interval",
+                "间隔任务",
+                60,
+                make_handler(),
+            ))
+            .await
+            .unwrap();
+        // 日历类：每天 00:00，从未执行 → 同样到期，但延迟更大（现在离 00:00 更远）
+        scheduler
+            .register_task(
+                TaskDefinition::new("calendar", "时刻任务", 86400, make_handler())
+                    .with_schedule(Schedule::Daily { at: "00:00".into() }, MissedPolicy::Skip),
+            )
+            .await
+            .unwrap();
+
+        let due = scheduler.plan_due().await;
+        assert_eq!(due.len(), 2, "{due:?}");
+        assert_eq!(
+            due[0].id, "calendar",
+            "时刻点任务必须先处理（否则会被长任务挤过容差）：{due:?}"
+        );
     }
 
     /// **注册晚于调度器启动**的任务必须用自身的 last_run_at 初始化——否则
