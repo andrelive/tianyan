@@ -51,6 +51,26 @@ pub struct ExecutionDetail {
     pub ts: i64,
 }
 
+/// 工具健康度（按**工具名**聚合；[`ExecutionStat`] 是按 category 聚合，粒度差一层）。
+///
+/// 消费者是演化任务的「工具健康度」材料：失败率异常高的工具，多半是描述没写清边界
+/// （什么时候该用、用了会怎样），而不是模型能力不足。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ToolHealth {
+    /// 工具名。
+    pub tool_name: String,
+    /// 调用总次数。
+    pub total: u64,
+    /// 成功次数。
+    pub successes: u64,
+    /// 成功率（0.0 ~ 1.0）。
+    pub success_rate: f64,
+    /// 平均耗时（毫秒）。
+    pub avg_time_ms: f64,
+    /// 最近一次调用时间（epoch 秒）。
+    pub last_ts: i64,
+}
+
 /// 角色委托统计。
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct DelegationStat {
@@ -159,6 +179,50 @@ impl ExecutionRepo {
                     let successes = row.get::<_, i64>(2)? as u64;
                     Ok(ExecutionStat {
                         category: row.get(0)?,
+                        total,
+                        successes,
+                        success_rate: if total > 0 {
+                            successes as f64 / total as f64
+                        } else {
+                            0.0
+                        },
+                        avg_time_ms: row.get(3)?,
+                        last_ts: row.get(4)?,
+                    })
+                },
+            )
+            .map_err(|e| sqlite_query_error(&sql, e))?;
+        collect_rows(rows, &sql)
+    }
+
+    /// 按**工具名**聚合执行统计。
+    ///
+    /// 与 [`Self::stats`] 的差别只在聚合键：那边按 category（file_operation 等，
+    /// 用来回答「哪类操作耗时」），这边按 tool_name（回答「哪个工具总出错」）。
+    /// 演化任务要后者——它决定该补哪条工具描述或哪条规则。
+    ///
+    /// # Errors
+    /// * SQLite 查询失败时返回 `TianyanError::Custom`（带 observability 前缀）。
+    pub async fn tool_health(
+        &self,
+        since_ts: Option<i64>,
+    ) -> Result<Vec<ToolHealth>, TianyanError> {
+        let conn = self.db.lock().await;
+        let (where_sql, params) = build_where(since_ts, None);
+        let sql = format!(
+            "SELECT tool_name, COUNT(*) AS total,              SUM(CASE WHEN success = 1 THEN 1 ELSE 0 END) AS successes,              AVG(execution_time_ms) AS avg_time_ms, MAX(ts) AS last_ts              FROM executions{where_sql} GROUP BY tool_name ORDER BY total DESC"
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| sqlite_query_error(&sql, e))?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params_from_iter(params.iter().map(|p| p.as_ref())),
+                |row| {
+                    let total = row.get::<_, i64>(1)? as u64;
+                    let successes = row.get::<_, i64>(2)? as u64;
+                    Ok(ToolHealth {
+                        tool_name: row.get(0)?,
                         total,
                         successes,
                         success_rate: if total > 0 {

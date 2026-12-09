@@ -38,6 +38,27 @@ const DIGEST_MAX_MSGS_PER_SESSION: usize = 6;
 /// 压缩点摘要的文本前缀（`context::pipeline::compress_for_session` 的生产包装；
 /// `extract_marker_summary` 亦按此前缀剥壳——是既成契约，不是展示约定）。
 const SUMMARY_PREFIX: &str = "[对话摘要]";
+
+/// 演化推断的置信度（ADR-062 §2.2 的来源分级：用户口述 1.0 / 演化推断 0.6 /
+/// 模型自述 0.4）。写进 `vfs_facts.confidence`，决定同主题冲突时谁胜出。
+const EVOLUTION_CONFIDENCE: f32 = 0.6;
+/// 候选合并组材料：单期最多列出的组数（组数 × 成员数 × 字符数会乘起来，必须截）。
+const MERGE_SOURCE_GROUPS: usize = 6;
+/// 候选合并组材料：单个成员正文的字符上限（够判「是不是同一件事」+ 够归纳，不做全量导出）。
+const MERGE_SOURCE_CHARS: usize = 600;
+/// 注册表清单的区域数（每期只展开一个，游标轮转——见 [`EvolutionTask::collect_inventory`]）。
+const INVENTORY_REGION_COUNT: usize = 4;
+/// 清单分区游标的状态名（`TaskStateStore`；任务私有状态，不新增状态文件）。
+const INVENTORY_CURSOR_STATE: &str = "inventory_cursor";
+/// 工具健康度材料：最多列出的工具数（按调用次数降序；材料是给人读的，不是全量导出）。
+const TOOL_HEALTH_LIMIT: usize = 15;
+/// 工具健康度材料：判定「失败率偏高」的最小调用次数——低于此不构成证据（证据门控）。
+const TOOL_HEALTH_MIN_CALLS: u64 = 10;
+/// 工具健康度材料：失败率低于此值不标「须处置」（工具失败有偶发性，20% 以下先不动）。
+const TOOL_HEALTH_BAD_RATE: f64 = 0.80;
+
+/// 上期回看的条目上限（材料是给人读的，不是全量导出）。
+const REVIEW_LIMIT: usize = 20;
 /// 近期会话增量材料：单条**用户原话**的字符上限。
 const DIGEST_MAX_MSG_CHARS: usize = 300;
 /// 近期会话增量材料：单条**历史摘要**（压缩点，`[对话摘要]` 开头）的字符上限。
@@ -136,6 +157,27 @@ struct MemoryPlan {
     /// `merge` 动作：被合并（归档）的其它同主题条目 id 列表。
     #[serde(default)]
     merge_from: Vec<String>,
+    /// 结构化事实（ADR-062 §2.2：一条记忆至少声明一条）。
+    ///
+    /// 缺省为空时仍写正文，但会 `warn!`：该条目因此不参与「同主题单活值」判断
+    /// （见 `MemoryWriter::write` 的降级语义）。
+    #[serde(default)]
+    facts: Vec<PlannedFact>,
+    /// 主题键：这条记忆**讲什么**（ADR-063 §8 的 B 路）。
+    ///
+    /// 与 `facts` 分工：facts 是它主张的实体关系，`topic` 是它讨论的那件事。
+    /// 重整靠 `topic` 判同主题——声明了它，同主题合并才有可靠依据；不声明就只能
+    /// 靠 id 形态（结构族），而语义 slug 没有结构键。
+    #[serde(default)]
+    topic: Option<String>,
+}
+
+/// 计划里声明的事实三元组。
+#[derive(Debug, Clone, serde::Deserialize)]
+struct PlannedFact {
+    subject: String,
+    predicate: String,
+    object: String,
 }
 
 /// 技能 diff 计划项。
@@ -255,18 +297,32 @@ impl EvolutionTask {
 
         // 阶段 0：采集（水位线 + 注册表清单 + 近期会话增量 + 技能使用统计）
         let (last_run_at, last_run_summary) = self.read_watermark(ctx).await;
-        let inventory = self.collect_inventory(ctx).await?;
+        // 清单分区游标：本期展开哪个区域（见 `collect_inventory` 的分区理由）
+        let inventory_cursor = self.read_inventory_cursor(ctx).await;
+        // 阶段 0a：记忆重整计划（ADR-063）。先出计划再采集新材料——重整看的是库的
+        // 规模与重复，与本期有没有新对话无关。
+        let reorg_plan = self.collect_reorg_plan(ctx).await;
+        // 阶段 0b：上期回看（闭环的第 ⑤ 环）——上期改了什么、这期有没有被用。
+        let review = self.collect_review(ctx, &last_run_at).await;
+        let inventory = self.collect_inventory(ctx, inventory_cursor).await?;
         let consolidate = ctx.config.memory.auto_consolidation;
         let digest = self.collect_recent_digest(ctx, &last_run_at).await;
         let skill_usage = self.collect_skill_usage().await;
+        let tool_health = self.collect_tool_health(ctx).await;
         let structure = self.collect_structure(ctx).await;
+        // 阶段 0c：候选合并组的**原文**。放在 `structure` 之后：结构层给「谁和谁像」，
+        // 原文给「到底是不是同一件事」——后者才是合并与否的判据。
+        let merge_sources = self.collect_merge_sources(ctx, reorg_plan.as_ref()).await;
         let input = self.build_review_input(
             &last_run_at,
             &inventory,
             consolidate,
             &digest,
             &skill_usage,
+            &tool_health,
             &structure,
+            &review,
+            &merge_sources,
         );
 
         // 阶段 1：综述（智能体产出 diff 计划）
@@ -313,8 +369,15 @@ impl EvolutionTask {
         );
         let outcome = self.apply_plan(ctx, &plan, &gate.confirmed).await?;
         self.write_pending_deletions(ctx, &gate.pending).await;
-        self.write_report(ctx, &plan, &gate, outcome, &last_run_summary)
-            .await?;
+        self.write_report(
+            ctx,
+            &plan,
+            &gate,
+            outcome,
+            &last_run_summary,
+            reorg_plan.as_ref(),
+        )
+        .await?;
 
         // 水位线更新（G5 跨运行状态）
         let summary = format!(
@@ -329,6 +392,10 @@ impl EvolutionTask {
         );
         ctx.task_state.write("evolution", &summary).await?;
 
+        // 游标推进放在**最后**：本期材料已采集、变更已落盘，才推进「看过哪个区域」。
+        // 提前推进会因中途失败而白跳过一个区域（那个区域又要等一整轮才轮到）。
+        self.advance_inventory_cursor(ctx, inventory_cursor).await;
+
         tracing::info!(
             applied = outcome.applied,
             deleted = gate.confirmed.len(),
@@ -338,6 +405,134 @@ impl EvolutionTask {
             "演化任务完成"
         );
         Ok(outcome.applied)
+    }
+
+    /// 执行记忆重整（ADR-063 阶段 0a）：先生成计划，再执行合并与归档。
+    ///
+    /// 未注入结构化存储时返回 `None`：重整的候选来自 `vfs_entries.topic` 与
+    /// `vfs_facts`，没有它就是空跑。失败只告警——重整是维护动作，不该拖垮本期的
+    /// 知识吸收。
+    ///
+    /// 返回 `(计划, 执行结果)`：计划给报告看「该动什么」，结果给报告看「动了什么、
+    /// 什么没动成」——两者都缺一不可，只报计划会让「跑了但没变」查不出原因。
+    async fn collect_reorg_plan(
+        &self,
+        ctx: &TaskContext,
+    ) -> Option<(tianyan::memory::ReorgPlan, tianyan::memory::ReorgOutcome)> {
+        let db = ctx.db.as_ref()?;
+        let reorg = tianyan::memory::MemoryReorg::new(db.clone());
+        let plan = match reorg
+            .plan(tianyan::memory::ReorgLimits::default(), chrono::Utc::now())
+            .await
+        {
+            Ok(plan) => plan,
+            Err(e) => {
+                tracing::warn!(error = %e, "记忆重整计划生成失败（跳过，不影响演化）");
+                return None;
+            }
+        };
+        // 空计划时 `apply` 是纯开销，直接跳过执行。
+        let outcome = if plan.is_empty() {
+            tianyan::memory::ReorgOutcome::default()
+        } else {
+            let writer = memory_writer(ctx);
+            reorg.apply(&plan, &ctx.vfs, &writer).await
+        };
+        tracing::info!(
+            archive_candidates = plan.archive.len(),
+            rule_families = plan.rule_families.len(),
+            topics = plan.topics.len(),
+            truncated = plan.truncated,
+            merged = outcome.merged.len(),
+            archived = outcome.archived.len(),
+            skipped = outcome.skipped.len(),
+            "记忆重整完成"
+        );
+        Some((plan, outcome))
+    }
+
+    /// 采集「候选合并组」的成员原文（CLS 的重放：给模型看来源轨迹，而不是只看摘要）。
+    ///
+    /// **为什么必须预读**：综述员被要求「合并前先核对成员原文」，而它看到的清单只有
+    /// L0 摘要首行。摘要是一句话，两条讲同一件事的记忆摘要往往长得很像却**不该合并**
+    /// （一条讲结论、一条讲反例）。只看摘要判别不了，于是合并退化成「把几条正文拼起来
+    /// ——条数降了、信息没少、冗余还在」。把正文直接放进材料，判断才有依据：这是
+    /// 「归纳」与「拼接」的分界。
+    ///
+    /// 预算硬约束：组数 × 成员数 × 字符数相乘会失控，按组数截断并在末尾注明未列出的
+    /// 组数（不静默丢弃）。
+    async fn collect_merge_sources(
+        &self,
+        ctx: &TaskContext,
+        reorg: Option<&(tianyan::memory::ReorgPlan, tianyan::memory::ReorgOutcome)>,
+    ) -> String {
+        let Some((plan, _)) = reorg else {
+            return "（不可用：未注入结构化存储）".to_string();
+        };
+        if plan.topics.is_empty() {
+            return "（本期没有同主题合并候选）".to_string();
+        }
+        let mut out = String::new();
+        for group in plan.topics.iter().take(MERGE_SOURCE_GROUPS) {
+            out.push_str(&format!(
+                "### 候选组「{}」（{} 条）\n",
+                group.topic,
+                group.members.len()
+            ));
+            for member in &group.members {
+                let Ok(uri) = TianyanUri::parse(member) else {
+                    continue;
+                };
+                let body = match ctx.vfs.read_content(&uri, ContentLevel::Detail).await {
+                    Ok(b) if !b.trim().is_empty() => b,
+                    _ => {
+                        out.push_str(&format!("- `{member}`：（正文不可读）\n"));
+                        continue;
+                    }
+                };
+                // 压成单行：材料按段读，多行正文会让「组」的边界看不出来。
+                let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+                let shown: String = flat.chars().take(MERGE_SOURCE_CHARS).collect();
+                let ellipsis = if flat.chars().count() > MERGE_SOURCE_CHARS {
+                    "…"
+                } else {
+                    ""
+                };
+                out.push_str(&format!("- `{member}`：{shown}{ellipsis}\n"));
+            }
+            out.push('\n');
+        }
+        if plan.topics.len() > MERGE_SOURCE_GROUPS {
+            out.push_str(&format!(
+                "（另有 {} 组候选因预算未列出）\n",
+                plan.topics.len() - MERGE_SOURCE_GROUPS
+            ));
+        }
+        out
+    }
+
+    /// 采集「上期变更回看」材料（ADR-063 §2.1 的第 ⑤ 环）。
+    ///
+    /// 闭环的关键在这里：上一周期改了哪些条目、这一周期它们有没有被用，必须回到
+    /// 下一周期的输入里。没有这一段，每期都在对着「库的当前快照」重新猜，
+    /// 上一期的判断对不对永远没有反馈。
+    ///
+    /// 判据用时间戳（`updated_at` 时间窗 + `last_accessed` 比较），不新增状态文件。
+    async fn collect_review(&self, ctx: &TaskContext, last_run_at: &Option<String>) -> String {
+        let Some(db) = ctx.db.as_ref() else {
+            return "（不可用：未注入结构化存储）".to_string();
+        };
+        let Some(since) = last_run_at.as_ref().filter(|s| !s.trim().is_empty()) else {
+            return "（首次运行，没有上期可比）".to_string();
+        };
+        let review = tianyan::memory::MemoryReview::new(db.clone());
+        match review.render_section(since, REVIEW_LIMIT).await {
+            Ok(text) => text,
+            Err(e) => {
+                tracing::warn!(error = %e, "上期回看查询失败（本期材料缺这一段）");
+                format!("（回看查询失败：{e}）")
+            }
+        }
     }
 
     /// 读取上次运行水位线（TaskStateStore）。
@@ -420,33 +615,29 @@ impl EvolutionTask {
     /// memory 为嵌套结构（cases/events/facts 子目录）——递归收集叶子条目；
     /// 其余命名空间为单层文件列表——浅列即可。运维数据子域统一跳过
     /// （非记忆内容，不进综述清单）。
-    async fn collect_inventory(&self, ctx: &TaskContext) -> Result<String> {
+    /// 采集注册表清单——**每期只展开一个区域**，其余只报条目数。
+    ///
+    /// 为什么分区：四个区域共用一个条目预算时，先列的区域把预算吃光，后面的区域一条
+    /// 也进不来；而条目总量（实测 1417 条活跃叶子）已远超「平铺进材料」的合理规模。
+    /// 分区后清单规模恒定在 `max_items_per_run` 以内，游标推进保证每个区域都会被轮到。
+    ///
+    /// 这是 Auto-Dreamer 的 `selected working region`：**先选区域、再深度巩固**，
+    /// 而不是每期把全部条目浅扫一遍——浅扫的结果是「都在材料里，但都在最浅一层」。
+    ///
+    /// `cursor` 由调用方从任务私有状态读出并推进（见 `run_evolution`）；本函数只按它
+    /// 取模选区域，不自持状态。
+    async fn collect_inventory(&self, ctx: &TaskContext, cursor: usize) -> Result<String> {
+        let regions = inventory_regions();
+        let focus = cursor % INVENTORY_REGION_COUNT;
+        let (label, root) = &regions[focus];
+
         let mut out = String::new();
         let mut count = 0usize;
-        // memory：递归叶子清单
-        let memory_root = TianyanUri::new(ContextNamespace::Memory, vec![]);
-        collect_memory_inventory(
-            ctx,
-            &memory_root,
-            &mut out,
-            &mut count,
-            self.max_items_per_run,
-            0,
-        )
-        .await;
-
-        let roots = [
-            ("skill", TianyanUri::new(ContextNamespace::Skill, vec![])),
-            (
-                "agent/learned",
-                TianyanUri::new(ContextNamespace::Agent, vec!["learned".to_string()]),
-            ),
-            (
-                "agent/roles",
-                TianyanUri::new(ContextNamespace::Agent, vec!["roles".to_string()]),
-            ),
-        ];
-        for (label, root) in &roots {
+        if focus == 0 {
+            // memory 走递归叶子采集器（它额外排除运维子域）
+            collect_memory_inventory(ctx, root, &mut out, &mut count, self.max_items_per_run, 0)
+                .await;
+        } else {
             collect_inventory_ns(
                 ctx,
                 label,
@@ -454,11 +645,103 @@ impl EvolutionTask {
                 &mut out,
                 &mut count,
                 self.max_items_per_run,
+                0,
             )
             .await;
         }
+        if count >= self.max_items_per_run {
+            out.push_str(&format!(
+                "（本期区域已达 {max} 条上限：其余条目轮到下一轮，或按需 list_dir 查看）\n",
+                max = self.max_items_per_run
+            ));
+        }
+
+        // 其余区域只报活跃条目数：模型有 list_dir / vfs_read，需要时可自行深入。
+        // 为「可能用不上」的明细占用每期的固定预算是另一头的不经济。
+        out.push_str("\n【本期未展开的区域】（活跃条目数；需要时用 list_dir 查看明细）\n");
+        for (i, (other_label, other_root)) in regions.iter().enumerate() {
+            if i == focus {
+                continue;
+            }
+            let n = count_leaf_entries(ctx, other_root, 0).await;
+            out.push_str(&format!("- {other_label}: {n} 条\n"));
+        }
 
         Ok(out)
+    }
+
+    /// 读取清单分区游标（缺失/损坏 → 0，即从 memory 开始；不让状态问题阻塞整期演化）。
+    async fn read_inventory_cursor(&self, ctx: &TaskContext) -> usize {
+        match ctx.task_state.read(INVENTORY_CURSOR_STATE).await {
+            Ok(Some(text)) => text.trim().parse::<usize>().unwrap_or(0),
+            Ok(None) => 0,
+            Err(e) => {
+                tracing::warn!(error = %e, "读取清单分区游标失败，本期按 memory 区域展开");
+                0
+            }
+        }
+    }
+
+    /// 推进清单分区游标（写失败只告警：最坏是同一区域连看两期）。
+    async fn advance_inventory_cursor(&self, ctx: &TaskContext, cursor: usize) {
+        let next = (cursor + 1) % INVENTORY_REGION_COUNT;
+        if let Err(e) = ctx
+            .task_state
+            .write(INVENTORY_CURSOR_STATE, &next.to_string())
+            .await
+        {
+            tracing::warn!(error = %e, "写清单分区游标失败，下期仍从本区域开始");
+        }
+    }
+
+    /// 采集「工具健康度」材料（按工具名的调用次数与失败率）。
+    ///
+    /// **为什么把工具放进演化视野**：工具层此前完全在循环之外——描述写在 Rust 代码里、
+    /// 改不改由人决定，而模型误用只会沉进日志。失败率是**客观信号**（不是模型自评），
+    /// 正好满足「没有可靠信号不得改动」的门控：只在调用量足够且失败率显著时才要求处置，
+    /// 低于阈值一律不动（工具的偶发失败不值得写规则）。
+    ///
+    /// 数据来源是 `executions` 表（`tool-pipeline` 的观测监听器写入）；未装配时为空，
+    /// 材料给占位而不是「全部零调用」——后者会被读成「所有工具都没人用」。
+    async fn collect_tool_health(&self, ctx: &TaskContext) -> String {
+        let Some(db) = ctx.db.as_ref() else {
+            return "（不可用：未注入结构化存储）".to_string();
+        };
+        let since = chrono::Utc::now().timestamp() - i64::from(SKILL_USAGE_WINDOW_DAYS) * 86_400;
+        let repo = tianyan::db::execution::ExecutionRepo::new(db.clone());
+        let stats = match repo.tool_health(Some(since)).await {
+            Ok(s) => s,
+            Err(e) => return format!("（工具健康度查询失败：{e}）"),
+        };
+        if stats.is_empty() {
+            return format!(
+                "（近 {SKILL_USAGE_WINDOW_DAYS} 天无执行记录：GEPA 数据层为空或未装配 tool-pipeline）"
+            );
+        }
+        let mut out = String::new();
+        for s in stats.iter().take(TOOL_HEALTH_LIMIT) {
+            let failures = s.total.saturating_sub(s.successes);
+            let flag = if s.total >= TOOL_HEALTH_MIN_CALLS && s.success_rate < TOOL_HEALTH_BAD_RATE
+            {
+                "　← 失败率偏高，须处置"
+            } else {
+                ""
+            };
+            out.push_str(&format!(
+                "- {}: {} 次 / 失败 {}（{:.1}%）{flag}\n",
+                s.tool_name,
+                s.total,
+                failures,
+                (1.0 - s.success_rate) * 100.0
+            ));
+        }
+        if stats.len() > TOOL_HEALTH_LIMIT {
+            out.push_str(&format!(
+                "（另有 {} 个工具未列出）\n",
+                stats.len() - TOOL_HEALTH_LIMIT
+            ));
+        }
+        out
     }
 
     /// 采集技能使用统计（近 [`SKILL_USAGE_WINDOW_DAYS`] 天）。
@@ -531,6 +814,9 @@ impl EvolutionTask {
         out
     }
 
+    // 七段材料各自独立成节，合成结构体只会把「哪一段没传」变成更难查的错；
+    // 与 `ExecutionRepo::record` 同一处理（形参收敛记入债务，等材料段稳定后再收）。
+    #[allow(clippy::too_many_arguments)]
     fn build_review_input(
         &self,
         last_run_at: &Option<String>,
@@ -538,7 +824,10 @@ impl EvolutionTask {
         consolidate: bool,
         digest: &str,
         skill_usage: &str,
+        tool_health: &str,
         structure: &str,
+        review: &str,
+        merge_sources: &str,
     ) -> String {
         let last = last_run_at.as_deref().unwrap_or("从未运行（首次演化综述）");
         let consolidation_principle = if consolidate {
@@ -560,11 +849,22 @@ impl EvolutionTask {
 【近期会话增量】
 {digest}
 
-【当前注册表清单】（L0 摘要首行；如需详情用 vfs_read 查看）
+【当前注册表清单】（L0 摘要首行；**本期只展开一个区域**，其余区域给了条目数——需要看明细时
+用 list_dir / vfs_read 自行下钻。区域按轮转推进，没展开不代表不重要）
 {inventory}
+
+【候选合并组·原文】（记忆重整已识别的同主题碎片；**正文已预读**——合并判断必须基于这里的
+原文，不得只看摘要。两条摘要长得像并不等于同一件事：一条讲结论、一条讲反例，摘要可以几乎相同）
+{merge_sources}
 
 【技能使用统计】（近 {window_days} 天，按调用次数降序；**未出现在本表的技能 = 该期间零调用**，请与上面的技能清单交叉比对）
 {skill_usage}
+
+【工具健康度】（近 {window_days} 天，按调用次数降序；失败率 = 失败次数 / 调用次数）
+{tool_health}
+
+【上期变更回看】（上期运行之后被改写的条目；「零命中」= 写了但这一周期没人用过）
+{review}
 
 【知识状态】（结构层：实体共现与事实分布；**用于判断重复/冲突，不替代上面的清单**）
 {structure}
@@ -580,12 +880,24 @@ impl EvolutionTask {
 2. 需要特定细节时用 session_recall 按关键词深挖（更早会话已被前几轮处理，勿重复通读）；
 3. 对照上面清单，自行决定查看哪些历史记忆、经验、组织形态；
 4. 产出演化计划：新增 / 更新 / 合并 / 删除（记忆、技能、规则、组织形态）；
+   **凡【候选合并组·原文】列出的组必须逐组处置**：写一条 merge，`content` 是**归纳后的
+   完整内容**——把讲同一件事的重复表述收成一处、把彼此补充的细节留下、把互相矛盾的
+   按证据取舍；**不是把成员正文拼起来**，拼接只是搬家，条数降了冗余还在、摘要还变长了。
+   若核对原文后确认不该合并（例如一条是结论、一条是它的反例），就在该组某一条上写
+   update 说明理由。整组无视 = 碎片继续占库位；
 5. 若【知识状态】给出**重复候选**（共享 ≥2 个实体的条目对），先核对再决定：确属重复就用 merge 归纳，不要另写一条；
    同一主体的多条事实若互相矛盾，以证据更强者为准并在 summary 说明取舍。
+6. **必须处理【上期变更回看】**：上期写入/改写的条目里，凡「零命中」或「无活跃事实」的，
+   逐条判断该改写（表述让人检索不到）、该合并（同主题有别的条目）、还是该归档（确实没用）；
+   连续多期零命中的条目不要留在库里。这一节是对你上期判断的唯一反馈，无视它等于每期重猜。
+7. **【工具健康度】里标了「失败率偏高」的工具必须处置**：这类失败多半是描述没写清边界
+   （什么时候该用、用了会怎样），不是模型能力不足。在【规则】里补一条
+   「触发场景 → 动作」的规则来兜住它，或在 `summary` 里写明该改哪条工具描述、怎么改。
+   未达阈值（调用 <10 次或失败率 ≤20%）的工具不要动——偶发失败不值得为它写规则。
 【输出格式】只输出以下 JSON（不要输出其他内容）。
 不要使用任何工具（如 clipboard_write）输出综述结果——最终回复文本必须直接就是 JSON：
 {{
-  "memories": [{{"action": "add", "category": "preference|decision|fact|entity|pattern|successful_case|failed_case", "id": "英文 kebab-case 语义短名（必填）", "content": "...", "importance": 0.8}}{merge_example}],
+  "memories": [{{"action": "add", "category": "preference|decision|fact|entity|pattern|successful_case|failed_case", "id": "英文 kebab-case 语义短名（必填）", "topic": "这条记忆讲的那件事（见写前原则）", "content": "...", "importance": 0.8, "facts": [{{"subject": "稳定实体名（如 用户 / 天演 / 万变）", "predicate": "简短关系名（如 偏好输出 / 数据库选型）", "object": "值"}}]}}{merge_example}],
   "skills": [{{"action": "add|update", "id": "kebab-case", "name": "...", "description": "...", "content": "使用说明（Markdown）", "applicable_scenarios": ["..."]}}],
   "rules": [{{"action": "add", "id": "英文 kebab-case 语义短名（必填）", "abstract": "**触发场景 → 动作**（例：apply_patch 连续两次定位失败 → 停止重试，改用唯一短锚点 apply_edit）", "content": "规则详情（证据 + 做法）"}}],
   "roles": [{{"action": "create|retire", "id": "role-name", "system_prompt": "...", "tools": ["..."]}}],
@@ -594,6 +906,14 @@ impl EvolutionTask {
 }}
 
 【写前原则】
+- **每条记忆声明 `topic`（它讲的那件事，8-30 字）**：以后写同一件事时用**同一个**
+  `topic`（例如「定时任务旧实例退役」「表格输出偏好」）。重整按 `topic` 找同主题条目
+  并合并；不声明或每次换说法，同一件事就会散成多条且无法自动收拢。
+- **每条记忆必须声明 `facts`（至少一条）**：`subject` 取稳定实体名（如「用户」「天演」「万变」），
+  `predicate` 取简短关系名（如「偏好输出」「数据库选型」），`object` 是值。它是「同主题单活值」
+  的判据：以后出现同 `(subject, predicate)` 的新结论时，新事实会按置信度取代旧的，
+  旧条目自动退场，而不是又写一条新记忆堆着。不声明 `facts` 的条目仍会落库，但不参与取代判定，
+  旧结论也不会退场；
 - **`id` 是 URI 文件名，必须是英文 kebab-case 语义短名**（3-48 字符，只含 `a-z` `0-9` `-`）；
   它决定这条记忆/规则在 `tianyan://…` 下的名字，也是检索与人工浏览时唯一的可读标识。
   正例：`user-prefers-table-output`、`gnss-ztd-height-datum`、`apply-patch-context-anchoring`；
@@ -745,13 +1065,37 @@ impl EvolutionTask {
             }
         }
         let content = format_memory_as_markdown(&entry);
-        ctx.vfs.write_content(&uri, &content).await?;
-        let abstract_content = format!(
-            "{} | 重要性: {:.2} | 类别: {} | 来源: evolution",
-            entry.content, entry.importance, entry.category
+        // ADR-062 §2.2：正文、摘要、事实、向量四件事由同一个写入器完成。此前这里只写
+        // 正文与摘要，事实要等摘要任务事后反抽（短条目直接跳过），向量要等 6 小时。
+        let outcome = memory_writer(ctx)
+            .write(tianyan::memory::MemoryDraft {
+                uri: uri.clone(),
+                topic: m.topic.clone().filter(|t| !t.trim().is_empty()),
+                category,
+                content,
+                abstract_text: first_line_truncated(&entry.content),
+                facts: m
+                    .facts
+                    .iter()
+                    .map(|f| tianyan::memory::NewFact {
+                        subject: f.subject.clone(),
+                        predicate: f.predicate.clone(),
+                        object: f.object.clone(),
+                    })
+                    .collect(),
+                // 演化推断的置信度：低于用户口述（1.0），高于模型自述（0.4）。
+                confidence: EVOLUTION_CONFIDENCE,
+                importance: entry.importance,
+                source: "evolution".to_string(),
+            })
+            .await?;
+        tracing::info!(
+            uri = %uri,
+            superseded = outcome.superseded,
+            facts = outcome.facts_written,
+            vector_indexed = outcome.vector_indexed,
+            "演化记忆已写入"
         );
-        ctx.vfs.write_abstract(&uri, &abstract_content).await?;
-        tracing::info!(uri = %uri, "演化记忆已写入");
         Ok(revived)
     }
 
@@ -1041,6 +1385,7 @@ impl EvolutionTask {
         gate: &DeletionGate,
         outcome: PlanApplied,
         last_summary: &Option<String>,
+        reorg: Option<&(tianyan::memory::ReorgPlan, tianyan::memory::ReorgOutcome)>,
     ) -> Result<()> {
         let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
         let uri = TianyanUri::new(
@@ -1074,6 +1419,11 @@ impl EvolutionTask {
                 "- 上次周期: {}\n",
                 prev.lines().next().unwrap_or("")
             ));
+        }
+        // 重整段（ADR-063）：库的规模与重复在这里可见。没有这一段，规模问题就只有
+        // 「条目又多了几条」这一种表现——看不到上限、候选与被截掉的数量。
+        if let Some(plan) = reorg {
+            md.push_str(&render_reorg_section(&plan.0, &plan.1));
         }
         md.push_str(&format!("\n## 综述摘要\n\n{}\n", plan.summary));
         md.push_str(&format!("\n## 记忆变更（{}）\n", plan.memories.len()));
@@ -1124,6 +1474,95 @@ fn parse_plan(text: &str) -> Result<EvolutionPlan> {
         .ok_or_else(|| TianyanError::Custom("evolution: 综述输出中未找到 JSON".to_string()))?;
     serde_json::from_value(json)
         .map_err(|e| TianyanError::Custom(format!("evolution: 综述 JSON 结构不合法：{e}")))
+}
+
+/// 构造记忆写入器（ADR-062 §2.2）。
+/// 渲染报告里的「记忆重整」段（ADR-063）。
+///
+/// 三件事必须可见：每类是否超限、归档候选与被每日上限延后的数量、同主题多条目。
+/// 只报「整理了多少条」而不报上限与延后量，会让规模问题继续隐形。
+fn render_reorg_section(
+    plan: &tianyan::memory::ReorgPlan,
+    outcome: &tianyan::memory::ReorgOutcome,
+) -> String {
+    let mut out = String::from("\n## 记忆重整（ADR-063）\n");
+    if plan.per_kind.is_empty() {
+        out.push_str("- 无可重整条目\n");
+        return out;
+    }
+    // 执行结果放最前：先看「动了什么」，再看「还剩多少」。
+    out.push_str(&format!(
+        "\n执行：合并 {} 组 / 归档 {} 条 / 跳过 {} 条\n",
+        outcome.merged.len(),
+        outcome.archived.len(),
+        outcome.skipped.len()
+    ));
+    for done in &outcome.merged {
+        out.push_str(&format!(
+            "- 合并「{}」→ {}（并入 {} 条）\n",
+            done.topic,
+            done.target,
+            done.archived_members.len()
+        ));
+    }
+    for (target, reason) in &outcome.skipped {
+        out.push_str(&format!("- 跳过 {target}：{reason}\n"));
+    }
+    out.push_str("\n类型分布（条目数 / 上限）：\n");
+    for (kind, count, limit) in &plan.per_kind {
+        let mark = if count > limit { "（超限）" } else { "" };
+        out.push_str(&format!(
+            "- {}: {} / {}{}\n",
+            kind.label(),
+            count,
+            limit,
+            mark
+        ));
+    }
+    out.push_str(&format!("\n归档候选：{} 条", plan.archive.len()));
+    if plan.truncated > 0 {
+        out.push_str(&format!("（另有 {} 条因每日上限延后）", plan.truncated));
+    }
+    out.push('\n');
+    for candidate in &plan.archive {
+        out.push_str(&format!(
+            "- {}（零命中 {} 天，重要性 {:.2}）\n",
+            candidate.uri, candidate.zero_hit_days, candidate.importance
+        ));
+    }
+    out.push_str(&format!(
+        "\n合并候选（同族规则）：{} 组\n",
+        plan.rule_families.len()
+    ));
+    for group in &plan.rule_families {
+        out.push_str(&format!(
+            "- {}｜{}：{} 条\n",
+            group.family,
+            group.class,
+            group.members.len()
+        ));
+        for member in &group.members {
+            out.push_str(&format!("  - {member}\n"));
+        }
+    }
+    out.push_str(&format!("\n同主题候选：{} 组\n", plan.topics.len()));
+    for group in &plan.topics {
+        out.push_str(&format!("- {}：{} 条\n", group.topic, group.members.len()));
+    }
+    out
+}
+
+/// 构造记忆写入器（ADR-062 §2.2）。
+///
+/// 未注入结构化存储（`TaskContext::db` 为 `None`）时写作器仍可用：它只写正文与摘要，
+/// 不产事实——本函数的调用方不需要为此分支，降级语义在写入器内部（含 `warn!`）。
+fn memory_writer(ctx: &TaskContext) -> tianyan::memory::MemoryWriter {
+    tianyan::memory::MemoryWriter::new(
+        ctx.vfs.clone(),
+        ctx.db
+            .as_ref()
+            .map(|db| tianyan::db::FactsRepo::new(db.clone())),
+    )
 }
 
 /// 降级路径的综述摘要：取输出首个非空行并截断（保证报告/水位线里可回溯）。
@@ -1496,7 +1935,12 @@ fn parse_category(category: &str) -> Result<MemoryCategory> {
     }
 }
 
-/// 采集单个命名空间的清单（L0 摘要首行；受条目上限约束）。
+/// 采集单个命名空间的清单（**递归**叶子 + L0 摘要首行；归档子树跳过；受条目上限约束）。
+///
+/// **必须递归**：旧实现遇到目录直接 `continue`，只列顶层文件。实测生产库 skill 402 条
+/// 叶子只有 73 条在顶层、agent/learned 801 条只有 125 条——**82% 的技能与 84% 的经验
+/// 从未进过综述材料**。看不见的知识不会被告知、被合并、被淘汰，它们只会一直占着库位：
+/// 「清单里没有」和「不存在」对综述员是同一件事。
 async fn collect_inventory_ns(
     ctx: &TaskContext,
     label: &str,
@@ -1504,7 +1948,11 @@ async fn collect_inventory_ns(
     out: &mut String,
     count: &mut usize,
     max: usize,
+    depth: usize,
 ) {
+    if depth > 4 || *count >= max {
+        return;
+    }
     let entries = match ctx.vfs.list(root).await {
         Ok(e) => e,
         Err(_) => return,
@@ -1514,16 +1962,81 @@ async fn collect_inventory_ns(
             break;
         }
         if entry.is_directory() {
-            // 清单只列条目（规则/技能文件）；跳过归档等子目录
+            // 归档/备份子树不是活跃知识，递归进去只会挤占预算。
+            if is_archive_path(entry.uri()) {
+                continue;
+            }
+            Box::pin(collect_inventory_ns(
+                ctx,
+                label,
+                entry.uri(),
+                out,
+                count,
+                max,
+                depth + 1,
+            ))
+            .await;
             continue;
         }
-        let name = entry.uri().path().last().cloned().unwrap_or_default();
+        let relative = entry.uri().path().join("/");
         let abstract_text = ctx.vfs.read_abstract(entry.uri()).await.unwrap_or_default();
         let first_line = abstract_text.lines().next().unwrap_or("").to_string();
-        out.push_str(&format!("{label}/{name}: {first_line}"));
+        out.push_str(&format!("{label}/{relative}: {first_line}"));
         out.push('\n');
         *count += 1;
     }
+}
+
+/// 归档/备份子树判定（清单递归时跳过——它们不是活跃知识）。
+fn is_archive_path(uri: &TianyanUri) -> bool {
+    uri.path()
+        .iter()
+        .any(|seg| seg == "_archive" || seg == "archive")
+}
+
+/// 递归统计活跃叶子条目数（分区清单里给「未展开区域」报数用）。
+async fn count_leaf_entries(ctx: &TaskContext, dir: &TianyanUri, depth: usize) -> usize {
+    if depth > 4 {
+        return 0;
+    }
+    let entries = match ctx.vfs.list(dir).await {
+        Ok(e) => e,
+        Err(_) => return 0,
+    };
+    let mut n = 0usize;
+    for entry in entries {
+        if entry.is_directory() {
+            if is_archive_path(entry.uri()) {
+                continue;
+            }
+            n += Box::pin(count_leaf_entries(ctx, entry.uri(), depth + 1)).await;
+            continue;
+        }
+        if memory_paths::is_operational_path(entry.uri()) {
+            continue;
+        }
+        n += 1;
+    }
+    n
+}
+
+/// 清单分区（Auto-Dreamer 的 selected working region）：每期只展开一个区域。
+///
+/// 区域顺序与 [`collect_inventory`] 里的分支一一对应（memory 走递归叶子采集器，
+/// 其余走通用递归采集器）。
+fn inventory_regions() -> [(&'static str, TianyanUri); INVENTORY_REGION_COUNT] {
+    [
+        ("memory", TianyanUri::new(ContextNamespace::Memory, vec![])),
+        ("skill", TianyanUri::new(ContextNamespace::Skill, vec![])),
+        (
+            "agent/learned",
+            TianyanUri::new(ContextNamespace::Agent, vec!["learned".to_string()]),
+        ),
+        (
+            "agent/roles",
+            TianyanUri::new(ContextNamespace::Agent, vec!["roles".to_string()]),
+        ),
+    ]
 }
 
 /// 递归采集记忆清单（叶子条目 + L0 摘要首行；运维子域跳过；受条目上限约束）。
@@ -1637,6 +2150,56 @@ mod tests {
         let config = Arc::new(config);
         TaskContext::new(vfs, summary_engine, None, config)
     }
+    /// ADR-062 §2.2：演化写入必须同时落结构化事实——它是「同主题单活值」的判据，
+    /// 也是以后旧结论能自动退场的唯一依据。
+    ///
+    /// 判别力：把 `apply_memory` 改回「只写正文与摘要」，本用例红（事实查不到）。
+    #[tokio::test]
+    async fn test_apply_memory_writes_structured_facts() {
+        let vfs = Arc::new(MockVfs::new());
+        let db = tianyan::db::Database::open_in_memory().unwrap();
+        db.init_schemas().await.unwrap();
+        let ctx = make_context_with_config(
+            vfs.clone() as Arc<dyn VirtualFileSystem>,
+            tianyan::config::TianyanConfig::default(),
+        )
+        .with_db(db.clone());
+        let task = new_task();
+
+        let plan = MemoryPlan {
+            action: "add".to_string(),
+            category: "fact".to_string(),
+            content: "用户偏好表格输出".to_string(),
+            importance: 0.8,
+            id: Some("user-prefers-table".to_string()),
+            merge_from: Vec::new(),
+            facts: vec![PlannedFact {
+                subject: "用户".to_string(),
+                predicate: "偏好输出".to_string(),
+                object: "表格".to_string(),
+            }],
+            topic: Some("表格输出偏好".to_string()),
+        };
+        task.apply_memory(&ctx, &plan, 0).await.unwrap();
+
+        let uri = TianyanUri::new(
+            ContextNamespace::Memory,
+            vec!["facts".to_string(), "user-prefers-table".to_string()],
+        );
+        // ① 正文带事实声明块（人读条目时看得见「这条主张了什么」）
+        let body = vfs.read_content(&uri, ContentLevel::Detail).await.unwrap();
+        assert!(body.contains("用户｜偏好输出｜表格"), "{body}");
+        // ② 事实落库且为活值
+        let facts = tianyan::db::FactsRepo::new(db)
+            .facts_of(uri.as_str())
+            .await
+            .unwrap();
+        assert_eq!(facts.len(), 1, "{facts:?}");
+        assert_eq!(facts[0].subject, "用户");
+        assert_eq!(facts[0].predicate, "偏好输出");
+        assert_eq!(facts[0].state, tianyan::db::FactState::Active);
+    }
+
     // ── 真实后端（SqliteBackend）集成验证 ────────────────────────────
     // find_entry 缺陷的教训：旧测试以"目录形态"Mock 条目掩盖了与生产
     // 数据形态（文件条目）的差异。以下测试在真实存储后端上锁定删除/合并链。
@@ -1748,6 +2311,8 @@ mod tests {
             importance: 0.8,
             id: Some("memory/facts/dup-id".to_string()),
             merge_from: Vec::new(),
+            facts: Vec::new(),
+            topic: None,
         };
         task.apply_memory(&ctx, &plan, 0).await.unwrap();
 
@@ -1793,6 +2358,8 @@ mod tests {
                 importance: 0.5,
                 id: None,
                 merge_from: Vec::new(),
+                facts: Vec::new(),
+                topic: None,
             };
             task.apply_memory(&ctx, &plan, seq).await.unwrap();
         }
@@ -1832,6 +2399,8 @@ mod tests {
             importance: 0.9,
             id: Some("tianyan://memory/facts/topic-x".to_string()),
             merge_from: Vec::new(),
+            facts: Vec::new(),
+            topic: None,
         };
         task.apply_memory_merge(&ctx, &plan).await.unwrap();
 
@@ -1929,6 +2498,8 @@ mod tests {
             importance: 0.9,
             id: Some("theme-a".to_string()),
             merge_from: vec!["theme-b".to_string()],
+            facts: Vec::new(),
+            topic: None,
         };
         task.apply_memory_merge(&ctx, &m).await.unwrap();
 
@@ -2061,6 +2632,8 @@ mod tests {
             importance: 0.8,
             id: Some("evo-test-fact".to_string()),
             merge_from: Vec::new(),
+            facts: Vec::new(),
+            topic: None,
         };
         task.apply_memory(&ctx, &m, 0).await.unwrap();
         let uri = MemoryCategory::Fact.default_uri("evo-test-fact");
@@ -2180,6 +2753,8 @@ mod tests {
             importance: 0.9,
             id: Some("theme-a".to_string()),
             merge_from: vec!["theme-b".to_string()],
+            facts: Vec::new(),
+            topic: None,
         };
         task.apply_memory_merge(&ctx, &m).await.unwrap();
 
@@ -2221,6 +2796,8 @@ mod tests {
             importance: 0.7,
             id: Some("brand-new".to_string()),
             merge_from: Vec::new(),
+            facts: Vec::new(),
+            topic: None,
         };
         task.apply_memory_merge(&ctx, &m).await.unwrap();
 
@@ -2266,6 +2843,8 @@ mod tests {
                 importance: 0.9,
                 id: Some("theme-a".to_string()),
                 merge_from: Vec::new(),
+                facts: Vec::new(),
+                topic: None,
             }],
             skills: Vec::new(),
             rules: Vec::new(),
@@ -2322,6 +2901,142 @@ mod tests {
         assert!(!out.contains("evolution_reports"), "运维子域应跳过: {out}");
         assert_eq!(count, 1);
     }
+    /// 技能/规则的**子目录**条目也必须进清单。
+    ///
+    /// 判别力：把 `collect_inventory_ns` 里遇到目录的 `Box::pin(...)` 改回 `continue`
+    /// （旧行为），本用例红——子目录里的条目一条都进不来。生产库实测 skill 402 条叶子
+    /// 只有 73 条在顶层，正是这个缺陷让 82% 的技能对综述员不存在。
+    #[tokio::test]
+    async fn test_inventory_ns_recurses_into_subdirs() {
+        let vfs = Arc::new(MockVfs::new());
+        let ctx = make_context(vfs.clone());
+        let skill_root = TianyanUri::new(ContextNamespace::Skill, vec![]);
+        let pkg = skill_root.append("godot-export");
+        vfs.create_directory(&skill_root).await.unwrap();
+        vfs.add_directory(&skill_root, &pkg);
+        let leaf = pkg.append("SKILL.md");
+        vfs.add_entry(&pkg, &leaf);
+        vfs.write_abstract(&leaf, "技能包入口摘要").await.unwrap();
+
+        // 归档子树必须跳过：它不是活跃知识，递归进去只会挤占预算
+        let archived = skill_root.append("_archive");
+        vfs.add_directory(&skill_root, &archived);
+        let retired = archived.append("retired.md");
+        vfs.add_entry(&archived, &retired);
+        vfs.write_abstract(&retired, "已归档条目").await.unwrap();
+
+        let mut out = String::new();
+        let mut count = 0usize;
+        collect_inventory_ns(&ctx, "skill", &skill_root, &mut out, &mut count, 200, 0).await;
+
+        assert!(
+            out.contains("skill/godot-export/SKILL.md"),
+            "子目录条目必须在清单里: {out}"
+        );
+        assert!(out.contains("技能包入口摘要"), "{out}");
+        assert!(!out.contains("retired"), "归档子树应跳过: {out}");
+        assert_eq!(count, 1, "只应计数活跃叶子: {out}");
+    }
+
+    /// 清单按游标轮转：不同 cursor 展开不同区域，其余区域只报条目数。
+    ///
+    /// 判别力：把 `collect_inventory` 的 `focus` 写死为 0（不分区），第二条断言红——
+    /// 那样 skill 明细永远不会出现在「memory 期」，而生产库里 skill/learned 才是大头。
+    #[tokio::test]
+    async fn test_inventory_focus_rotates_with_cursor() {
+        let vfs = Arc::new(MockVfs::new());
+        let ctx = make_context(vfs.clone());
+        let skill_root = TianyanUri::new(ContextNamespace::Skill, vec![]);
+        vfs.create_directory(&skill_root).await.unwrap();
+        let leaf = skill_root.append("demo-skill");
+        vfs.add_entry(&skill_root, &leaf);
+        vfs.write_abstract(&leaf, "技能摘要首行").await.unwrap();
+
+        let task = new_task();
+        // cursor = 1 → skill 区域（memory 是 0）
+        let focused = task.collect_inventory(&ctx, 1).await.unwrap();
+        assert!(
+            focused.contains("skill/demo-skill"),
+            "cursor=1 应展开 skill 区域: {focused}"
+        );
+        assert!(
+            focused.contains("本期未展开的区域"),
+            "其余区域必须报数（否则模型不知道还有别的区域）: {focused}"
+        );
+
+        // cursor = 4 取模回 0 → 回到 memory 区域，不再展开 skill 明细
+        let rotated = task.collect_inventory(&ctx, 4).await.unwrap();
+        assert!(
+            !rotated.contains("技能摘要首行"),
+            "cursor 取模应回到 memory 区域: {rotated}"
+        );
+    }
+    /// 工具失败率偏高时材料必须标出来——否则「工具层」永远在演化循环的视野之外：
+    /// 描述写在代码里、改不改由人决定，模型误用只沉进日志。
+    ///
+    /// 判别力：把 `collect_tool_health` 改成返回占位串，或去掉「须处置」的判定分支，
+    /// 本用例红（标记缺失）。
+    #[tokio::test]
+    async fn test_tool_health_flags_high_failure_rate() {
+        let db = tianyan::db::Database::open_in_memory().unwrap();
+        db.init_schemas().await.unwrap();
+        let repo = tianyan::db::execution::ExecutionRepo::new(db.clone());
+        let now = chrono::Utc::now().timestamp();
+
+        // 健康工具：12 次只失败 1 次（8.3%）
+        for i in 0..12 {
+            repo.record(
+                "s",
+                "read_file",
+                "file_operation",
+                "读文件",
+                i != 0,
+                5,
+                "[]",
+                "[]",
+                "ok",
+                now,
+            )
+            .await
+            .unwrap();
+        }
+        // 病态工具：12 次失败 8 次（66.7%，且调用量过门限）
+        for i in 0..12 {
+            repo.record(
+                "s",
+                "apply_patch",
+                "code_operation",
+                "打补丁",
+                i < 4,
+                5,
+                "[]",
+                "[]",
+                "err",
+                now,
+            )
+            .await
+            .unwrap();
+        }
+
+        let ctx = make_context(Arc::new(MockVfs::new())).with_db(db);
+        let task = new_task();
+        let text = task.collect_tool_health(&ctx).await;
+
+        assert!(text.contains("read_file"), "健康工具也应在表里: {text}");
+        assert!(text.contains("apply_patch"), "{text}");
+        assert!(
+            text.contains("失败率偏高"),
+            "失败率 66.7% 必须标「须处置」: {text}"
+        );
+        let healthy = text
+            .lines()
+            .find(|l| l.contains("read_file"))
+            .unwrap_or_default();
+        assert!(
+            !healthy.contains("须处置"),
+            "低失败率工具不该被标记（误报会让规则库膨胀）: {healthy}"
+        );
+    }
 
     #[test]
     fn test_build_review_input_consolidation_toggle() {
@@ -2337,7 +3052,10 @@ mod tests {
             true,
             "（示例增量）",
             "（技能统计）",
+            "（无工具数据）",
             "",
+            "（回看）",
+            "（无候选）",
         );
         assert!(on.contains("merge_from"), "启用巩固时输出格式含 merge 示例");
         assert!(on.contains("记忆治理（巩固）"));
@@ -2349,7 +3067,10 @@ mod tests {
             false,
             "（示例增量）",
             "（技能统计）",
+            "（无工具数据）",
             "",
+            "（回看）",
+            "（无候选）",
         );
         assert!(!off.contains("merge_from"), "关闭巩固时不含 merge 指导");
         assert!(!off.contains("记忆治理（巩固）"));
@@ -2431,7 +3152,10 @@ mod tests {
             true,
             "（近况材料）",
             "（技能统计）",
+            "（无工具数据）",
             "",
+            "（回看）",
+            "（无候选）",
         );
         assert!(
             !input.contains("consolidation_principle ="),
@@ -2451,6 +3175,33 @@ mod tests {
             input.matches("\"memories\"").count(),
             1,
             "memories 示例不重复"
+        );
+    }
+
+    /// 材料里必须有【上期变更回看】段（闭环第 ⑤ 环）。
+    ///
+    /// 判别力：把 `build_review_input` 里这一段删掉，本用例红——没有它，每期都在
+    /// 对着库的当前快照重猜，上期判断对不对永远没有反馈。
+    #[tokio::test]
+    async fn test_review_section_present_in_input() {
+        let task = new_task();
+        let input = task.build_review_input(
+            &None,
+            "inventory",
+            true,
+            "digest",
+            "usage",
+            "（无工具数据）",
+            "",
+            "共 2 条（零命中 1 条 / 无活跃事实 0 条）",
+            "（无候选）",
+        );
+        assert!(input.contains("【上期变更回看】"), "缺少回看段标题");
+        assert!(input.contains("零命中 1 条"), "回看内容必须进材料");
+        // 提示词要求模型处理这一节，而不是当作背景材料读过就算
+        assert!(
+            input.contains("必须处理【上期变更回看】"),
+            "提示词必须要求对回看结果采取动作"
         );
     }
 
@@ -2677,7 +3428,17 @@ mod tests {
             }),
             10,
         );
-        let input = task.build_review_input(&None, "skill/x: y", true, "（增量）", &rendered, "");
+        let input = task.build_review_input(
+            &None,
+            "skill/x: y",
+            true,
+            "（增量）",
+            &rendered,
+            "（无工具数据）",
+            "",
+            "（回看）",
+            "（无候选）",
+        );
         assert!(
             input.contains("【技能使用统计】（近 30 天，按调用次数降序"),
             "节标题含窗口天数（常量 {SKILL_USAGE_WINDOW_DAYS}）: {input}"
@@ -2719,7 +3480,17 @@ mod tests {
             }),
             10,
         );
-        let input = task.build_review_input(&None, "skill/x: y", true, "（增量）", &rendered, "");
+        let input = task.build_review_input(
+            &None,
+            "skill/x: y",
+            true,
+            "（增量）",
+            &rendered,
+            "（无工具数据）",
+            "",
+            "（回看）",
+            "（无候选）",
+        );
         assert!(
             input.contains("【技能使用统计】") && input.contains("无技能调用记录"),
             "占位说明随节进入材料: {input}"
@@ -2736,7 +3507,17 @@ mod tests {
             }),
             10,
         );
-        let input = task.build_review_input(&None, "skill/x: y", true, "（增量）", "（统计）", "");
+        let input = task.build_review_input(
+            &None,
+            "skill/x: y",
+            true,
+            "（增量）",
+            "（统计）",
+            "（无工具数据）",
+            "",
+            "（回看）",
+            "（无候选）",
+        );
         assert!(
             input.contains("**技能改进 / 删除必须参照上面的【技能使用统计】**"),
             "写前原则必须要求技能改动引用统计证据: {input}"
@@ -2759,6 +3540,8 @@ mod tests {
             importance: 0.8,
             id: id.map(str::to_string),
             merge_from: Vec::new(),
+            facts: Vec::new(),
+            topic: None,
         }
     }
 
@@ -2778,6 +3561,50 @@ mod tests {
             }),
             10,
         )
+    }
+    /// 候选合并组的成员正文必须被预读进材料。
+    ///
+    /// 综述员此前只看得到 L0 摘要首行：两条讲同一件事的记忆摘要往往长得很像却不该
+    /// 合并（一条讲结论、一条讲反例），只看摘要判别不了，于是「合并」退化成「把几条
+    /// 正文拼起来」——条数降了、信息没少、冗余还在。
+    ///
+    /// 判别力：把 `collect_merge_sources` 改成直接返回占位串，本用例红（材料里读不到
+    /// 成员正文）。
+    #[tokio::test]
+    async fn test_collect_merge_sources_reads_member_bodies() {
+        let vfs = Arc::new(MockVfs::new());
+        let a = TianyanUri::new(
+            ContextNamespace::Memory,
+            vec!["facts".to_string(), "a".to_string()],
+        );
+        let b = TianyanUri::new(
+            ContextNamespace::Memory,
+            vec!["facts".to_string(), "b".to_string()],
+        );
+        vfs.set_content(&a, ContentLevel::Detail, "结论：表格输出更好");
+        vfs.set_content(&b, ContentLevel::Detail, "反例：长文本用表格反而难读");
+
+        let ctx = make_context(vfs.clone());
+        let task = new_task();
+        let plan = tianyan::memory::ReorgPlan {
+            topics: vec![tianyan::memory::TopicGroup {
+                topic: "表格输出偏好".to_string(),
+                members: vec![a.as_str().to_string(), b.as_str().to_string()],
+            }],
+            ..Default::default()
+        };
+        let pair = (plan, tianyan::memory::ReorgOutcome::default());
+        let text = task.collect_merge_sources(&ctx, Some(&pair)).await;
+
+        assert!(text.contains("表格输出偏好"), "组标题缺失：{text}");
+        assert!(
+            text.contains("结论：表格输出更好"),
+            "成员 A 的正文必须在材料里：{text}"
+        );
+        assert!(
+            text.contains("反例：长文本用表格反而难读"),
+            "成员 B 的正文必须在材料里：{text}"
+        );
     }
 
     /// 记忆 add：可用 slug 直接成为 URI 文件名（不再是 `evo-{时间戳}`）。
@@ -3148,7 +3975,17 @@ mod tests {
     #[test]
     fn test_review_prompt_requires_scenario_action_abstract() {
         let task = new_task();
-        let input = task.build_review_input(&None, "inventory", true, "digest", "usage", "");
+        let input = task.build_review_input(
+            &None,
+            "inventory",
+            true,
+            "digest",
+            "usage",
+            "（无工具数据）",
+            "",
+            "（回看）",
+            "（无候选）",
+        );
         assert!(
             input.contains("触发场景 → 动作"),
             "提示词必须给出该形态要求"
@@ -3165,7 +4002,17 @@ mod tests {
         let task = new_task();
         let structure =
             "实体（被引用最多的）：\n- 上下文压缩（concept，2 条）\n\n重复 / 近重复候选：\n- a ↔ b（共享 2 个实体）";
-        let input = task.build_review_input(&None, "inventory", true, "digest", "usage", structure);
+        let input = task.build_review_input(
+            &None,
+            "inventory",
+            true,
+            "digest",
+            "usage",
+            "（无工具数据）",
+            structure,
+            "（回看）",
+            "（无候选）",
+        );
         assert!(input.contains("【知识状态】"), "缺少知识状态段：{input}");
         assert!(
             input.contains("共享 2 个实体"),
