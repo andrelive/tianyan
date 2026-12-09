@@ -17,3 +17,14 @@
 *.jpeg binary
 *.ico binary
 *.gif binary
+
+# 技能导入素材（第三方参考实现 + 技能包源文档），不是天演代码。
+#
+# 标记 vendored 后 GitHub 语言统计不再计入：仓库里 Go 8 个 / Luau 3 个 /
+# GDScript 5 个 / Python 14 个文件全部住在这两个目录下，此前被算成"天演用了
+# 这些语言"（Go 0.3% / Luau 0.3% / GDScript 0.2% / Python 4%）。
+#
+# 保留而不删除的理由：它们是 `tools-ops` 技能导入命令的输入，删了就无法从上游
+# 重建技能库。若确认不再需要重建，删除时只需移除本段规则。
+tools-ops/assets/import-skills/** linguist-vendored
+tools-ops/assets/import-skills-references/** linguist-vendored
