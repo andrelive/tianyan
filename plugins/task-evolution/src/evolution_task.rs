@@ -484,10 +484,22 @@ impl EvolutionTask {
         }
         let mut out = String::new();
         for group in plan.topics.iter().take(MERGE_SOURCE_GROUPS) {
+            // 冷热标注：同主题组内「有人被命中、它从未」的成员是**冗余证据**，
+            // 合并时应优先吸收它们；而全冷（主题没人用）往往只是 abstract 写坏了，
+            // 该改描述而不是合并——这两种情况对综述员的处置动作不同，必须在材料里分开。
+            let cold_of = |topic: &str| -> std::collections::HashSet<String> {
+                plan.topic_cold
+                    .iter()
+                    .filter(|c| c.topic == topic)
+                    .flat_map(|c| c.cold.iter().cloned())
+                    .collect()
+            };
+            let cold_set = cold_of(&group.topic);
             out.push_str(&format!(
-                "### 候选组「{}」（{} 条）\n",
+                "### 候选组「{}」（{} 条，其中冷 {} 条）\n",
                 group.topic,
-                group.members.len()
+                group.members.len(),
+                cold_set.len()
             ));
             for member in &group.members {
                 let Ok(uri) = TianyanUri::parse(member) else {
@@ -508,7 +520,12 @@ impl EvolutionTask {
                 } else {
                     ""
                 };
-                out.push_str(&format!("- `{member}`：{shown}{ellipsis}\n"));
+                let tag = if cold_set.contains(member) {
+                    "〔冷〕"
+                } else {
+                    ""
+                };
+                out.push_str(&format!("- `{member}`{tag}：{shown}{ellipsis}\n"));
             }
             out.push('\n');
         }
@@ -1614,6 +1631,25 @@ fn render_reorg_section(
     out.push_str(&format!("\n同主题候选：{} 组\n", plan.topics.len()));
     for group in &plan.topics {
         out.push_str(&format!("- {}：{} 条\n", group.topic, group.members.len()));
+    }
+    // 主题内相对零命中：单列一段，让「为什么删它」有据可查——这些条目的正文往往
+    // 看着没问题，判它冗余的依据是「同主题有别人被命中，而它从未」。
+    if !plan.topic_cold.is_empty() {
+        out.push_str(&format!(
+            "\n主题内冷条目（同主题有人被命中、它从未命中）：{} 组\n",
+            plan.topic_cold.len()
+        ));
+        for group in &plan.topic_cold {
+            out.push_str(&format!(
+                "- 「{}」热 {} 条 / 冷 {} 条\n",
+                group.topic,
+                group.hot.len(),
+                group.cold.len()
+            ));
+            for uri in &group.cold {
+                out.push_str(&format!("  - 冷：{uri}\n"));
+            }
+        }
     }
     out
 }

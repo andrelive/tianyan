@@ -239,14 +239,42 @@ pub struct ReorgPlan {
     pub rule_families: Vec<RuleFamilyGroup>,
     /// 合并候选（同主题声明）。
     pub topics: Vec<TopicGroup>,
+    /// **主题内相对零命中**：组内有热成员、但某些成员从未命中（见 [`TopicCold`]）。
+    pub topic_cold: Vec<TopicCold>,
     /// 因每日上限被截掉的归档候选数（不静默丢弃）。
     pub truncated: usize,
+}
+
+/// 主题内的冷热对比：同 `topic` 组里，有人在用、有人从未被命中。
+///
+/// 判据来源（用户 2026-12-09 一手判断）：「某主题最近有被调用，但主题内的其他记忆
+/// 始终零命中，意味着这些记忆应该进行移除或者和其他记忆进行归并。」
+///
+/// 为什么它比「全局零命中」强：全局零命中可能是**写法问题**（abstract 让人搜不到），
+/// 直接删会删掉唯一记录某个事实的条目；而「同主题有人被命中」证明这个主题的检索
+/// 路径是通的，那么冷成员就是「同一件事的另一种说法、但竞争不过热的那条」——冗余
+/// 证据，与「没人用这个主题」是两件事。
+///
+/// 它也**独立于容量超限**：现有归档判据在「未超限」时完全不产生候选
+/// （`entries.len() <= limit → continue`），于是 entity 7/30、event 43/60 这类
+/// 有富余的分类里，零命中条目永远不会被处置。这条判据补的就是这个缺口。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TopicCold {
+    /// 主题键。
+    pub topic: String,
+    /// 组内近期有命中记录的成员。
+    pub hot: Vec<String>,
+    /// 组内从未命中（`last_accessed` 为空）的成员。
+    pub cold: Vec<String>,
 }
 
 impl ReorgPlan {
     /// 计划是否为空（无候选、无超限）。
     pub fn is_empty(&self) -> bool {
-        self.archive.is_empty() && self.rule_families.is_empty() && self.topics.is_empty()
+        self.archive.is_empty()
+            && self.rule_families.is_empty()
+            && self.topics.is_empty()
+            && self.topic_cold.is_empty()
     }
 }
 
@@ -319,22 +347,6 @@ impl MemoryReorg {
             archive_candidates.extend(eligible);
         }
 
-        // 每日上限（第一道闸）：超出部分不丢弃，计入 `truncated` 供报告解释。
-        archive_candidates.sort_by(|a, b| {
-            b.zero_hit_days
-                .cmp(&a.zero_hit_days)
-                .then(a.importance.total_cmp(&b.importance))
-        });
-        if archive_candidates.len() > DAILY_CHANGE_LIMIT {
-            plan.truncated = archive_candidates.len() - DAILY_CHANGE_LIMIT;
-            archive_candidates.truncate(DAILY_CHANGE_LIMIT);
-        }
-        plan.archive = archive_candidates;
-        // 合并候选走**结构信号**（规则 id 族），不走 `vfs_facts`：后者是实体级关系，
-        // 不是条目主题（实测「用户｜要求」这类三元组会把不相干条目并到一起）。
-        if let Some(rules) = per_kind.get(&EntryKind::Rule) {
-            plan.rule_families = group_rule_families(rules);
-        }
         // 同主题声明（B 路）：写入方声明的 `topic` 一致即同主题。这是唯一可靠的
         // 「讲同一件事」信号，不依赖 id 形态或三元组抽取质量。
         let mut topic_map: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -353,11 +365,96 @@ impl MemoryReorg {
                 }
             }
         }
+        // 冷热判定需要 `last_accessed`，所以这里同时保留每条 EntryRow 的命中视图。
+        let mut hit_view: BTreeMap<String, Vec<(String, bool)>> = BTreeMap::new();
+        for entries in per_kind.values() {
+            for entry in entries {
+                if let Some(topic) = entry
+                    .topic
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                {
+                    hit_view
+                        .entry(topic.to_string())
+                        .or_default()
+                        .push((entry.uri.clone(), entry.last_accessed.is_some()));
+                }
+            }
+        }
         plan.topics = topic_map
             .into_iter()
             .filter(|(_, members)| members.len() >= 2)
             .map(|(topic, members)| TopicGroup { topic, members })
             .collect();
+        // 主题内相对零命中（用户判据 2026-12-09）：组内有人被命中、有人从未命中
+        // → 冷成员是冗余证据，与「整个主题没人用」（可能是写法问题）是两件事。
+        // 它与容量超限无关，因此能覆盖 `entries.len() <= limit` 那批「有富余的分类」。
+        plan.topic_cold = hit_view
+            .into_iter()
+            .filter(|(_, members)| members.len() >= 2)
+            .filter_map(|(topic, members)| {
+                let hot: Vec<String> = members
+                    .iter()
+                    .filter(|(_, hit)| *hit)
+                    .map(|(uri, _)| uri.clone())
+                    .collect();
+                let cold: Vec<String> = members
+                    .iter()
+                    .filter(|(_, hit)| !*hit)
+                    .map(|(uri, _)| uri.clone())
+                    .collect();
+                // 只有「主题在用 + 有冷成员」才构成冗余证据；全冷 = 主题没人用，不动。
+                (!hot.is_empty() && !cold.is_empty()).then_some(TopicCold { topic, hot, cold })
+            })
+            .collect();
+
+        // 同主题冷成员进归档候选：这类条目「同主题有人被用、它从未被命中」，与
+        // 「全局零命中但可能是写法问题」不同，不必等容量超限。
+        {
+            let mut seen: std::collections::HashSet<String> =
+                archive_candidates.iter().map(|c| c.uri.clone()).collect();
+            let mut by_uri: std::collections::HashMap<&str, (&EntryKind, &EntryRow)> =
+                std::collections::HashMap::new();
+            for (kind, entries) in &per_kind {
+                for e in entries {
+                    by_uri.insert(e.uri.as_str(), (kind, e));
+                }
+            }
+            for group in &plan.topic_cold {
+                for uri in &group.cold {
+                    if !seen.insert(uri.clone()) {
+                        continue;
+                    }
+                    let Some((kind, row)) = by_uri.get(uri.as_str()) else {
+                        continue;
+                    };
+                    archive_candidates.push(ArchiveCandidate {
+                        uri: uri.clone(),
+                        kind: **kind,
+                        zero_hit_days: row.zero_hit_days(now),
+                        importance: row.importance,
+                    });
+                }
+            }
+        }
+        // 每日上限（第一道闸）：**放在两个来源都产完之后**——超限候选与主题内冷成员
+        // 合并成一个池子再排序截断，否则后者的 push 进不了 `plan.archive`。
+        archive_candidates.sort_by(|a, b| {
+            b.zero_hit_days
+                .cmp(&a.zero_hit_days)
+                .then(a.importance.total_cmp(&b.importance))
+        });
+        if archive_candidates.len() > DAILY_CHANGE_LIMIT {
+            plan.truncated = archive_candidates.len() - DAILY_CHANGE_LIMIT;
+            archive_candidates.truncate(DAILY_CHANGE_LIMIT);
+        }
+        plan.archive = archive_candidates;
+        // 合并候选走**结构信号**（规则 id 族），不走 `vfs_facts`：后者是实体级关系，
+        // 不是条目主题（实测「用户｜要求」这类三元组会把不相干条目并到一起）。
+        if let Some(rules) = per_kind.get(&EntryKind::Rule) {
+            plan.rule_families = group_rule_families(rules);
+        }
         Ok(plan)
     }
 
@@ -769,6 +866,120 @@ mod tests {
             rusqlite::params![uri, importance, created],
         )
         .unwrap();
+    }
+    /// 插入带主题键与最后访问时间的条目（主题内冷热判据的输入）。
+    ///
+    /// `Some(t)` = 近期被命中过（热）；`None` = 从未命中（冷）。
+    async fn insert_entry_with_topic_and_access(
+        reorg: &MemoryReorg,
+        uri: &str,
+        topic: &str,
+        last_accessed: Option<DateTime<Utc>>,
+    ) {
+        let conn = reorg.db.lock().await;
+        let created = (Utc::now() - Duration::days(5))
+            .format("%Y-%m-%d %H:%M:%S")
+            .to_string();
+        let accessed = last_accessed.map(|t| t.format("%Y-%m-%d %H:%M:%S").to_string());
+        conn.execute(
+            "INSERT INTO vfs_entries
+               (uri, is_directory, abstract_content, importance, created_at, topic, last_accessed)
+             VALUES (?1, 0, 'x', 0.5, ?2, ?3, ?4)",
+            rusqlite::params![uri, created, topic, accessed],
+        )
+        .unwrap();
+    }
+
+    /// 主题内相对零命中（用户判据 2026-12-09）：同主题有人被命中、它从未命中
+    /// → 冷成员进归档候选，**且不依赖容量超限**（fact 上限 80，这里只插 2 条）。
+    ///
+    /// 判别力：把 `plan.topic_cold` 的计算去掉（或去掉「冷成员进归档候选」那段），
+    /// 本用例红——`archive` 里找不到冷条目。
+    #[tokio::test]
+    async fn test_reorg_archives_cold_member_of_active_topic() {
+        let reorg = reorg().await;
+        insert_entry_with_topic_and_access(
+            &reorg,
+            "tianyan://memory/facts/hot-one",
+            "定时任务旧实例退役",
+            Some(Utc::now() - Duration::hours(2)),
+        )
+        .await;
+        insert_entry_with_topic_and_access(
+            &reorg,
+            "tianyan://memory/facts/cold-one",
+            "定时任务旧实例退役",
+            None,
+        )
+        .await;
+
+        let plan = reorg
+            .plan(ReorgLimits::default(), Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(plan.topics.len(), 1, "{plan:?}");
+        assert_eq!(
+            plan.topic_cold.len(),
+            1,
+            "应识别出活跃主题里的冷成员: {plan:?}"
+        );
+        assert_eq!(
+            plan.topic_cold[0].cold,
+            vec!["tianyan://memory/facts/cold-one".to_string()]
+        );
+        assert!(
+            plan.archive
+                .iter()
+                .any(|c| c.uri == "tianyan://memory/facts/cold-one"),
+            "冷成员必须进归档候选（与容量超限无关）: {plan:?}"
+        );
+        assert!(
+            !plan
+                .archive
+                .iter()
+                .any(|c| c.uri == "tianyan://memory/facts/hot-one"),
+            "热成员不该被归档: {plan:?}"
+        );
+    }
+
+    /// 全冷（主题从没人用）→ 不动：可能是 abstract 写坏了，删了会丢唯一记录。
+    ///
+    /// 判别力：把 `(!hot.is_empty() && !cold.is_empty())` 里的 `!hot.is_empty()` 去掉，
+    /// 本用例红（全冷组也会产出 topic_cold 并进归档）。
+    #[tokio::test]
+    async fn test_reorg_keeps_all_cold_topic_untouched() {
+        let reorg = reorg().await;
+        insert_entry_with_topic_and_access(
+            &reorg,
+            "tianyan://memory/facts/c1",
+            "没人用的主题",
+            None,
+        )
+        .await;
+        insert_entry_with_topic_and_access(
+            &reorg,
+            "tianyan://memory/facts/c2",
+            "没人用的主题",
+            None,
+        )
+        .await;
+
+        let plan = reorg
+            .plan(ReorgLimits::default(), Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(plan.topics.len(), 1, "{plan:?}");
+        assert!(
+            plan.topic_cold.is_empty(),
+            "全冷主题不构成冗余证据: {plan:?}"
+        );
+        assert!(
+            !plan
+                .archive
+                .iter()
+                .any(|c| c.uri.contains("/c1") || c.uri.contains("/c2")),
+            "全冷主题的条目不该被归档: {plan:?}"
+        );
     }
 
     /// 插入带主题键的条目（B 路判据的输入）。
