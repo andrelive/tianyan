@@ -175,5 +175,23 @@ cargo clippy --workspace --all-targets -- -D warnings → OK
 
 ## 6. 后续演进
 
+### 6.1 测试分层：哪条测试守哪条机制（改动前必看）
+
+反向注入验证过（把实现改回错误形态，看哪条测试变红），结论如下——这是后续改这块代码时
+必须知道的边界：
+
+| 机制 | 守着它的测试 | 反向注入验证 |
+|---|---|---|
+| 换代**原位替换**（位置不变 / 指纹不变） | `test_replacement_keeps_registration_position` | 改成"删除再追加" → **FAILED** ✓ |
+| 撤销的**代次校验**（不误删后来者） | `test_stale_registration_undo_does_not_remove_newer` | 条件改成 `if false` → **FAILED** ✓ |
+| `rotate` 的**名字过滤**（只撤销消失的） | `rotate_retires_only_missing_tools` / `rotate_empty_fresh_retires_everything` | — |
+
+**注意 `rotate_keeps_replaced_instance_effective` 测不到代次校验**：`rotate` 先按名字 `filter`
+把换代过的旧句柄排除，根本不走到撤销，所以代次校验在 `rotate` 路径上只是**第二道保险**
+（filter 写错时兜底）。反向注入实测：禁用代次校验后该测试仍绿，core 那条才红。
+
+⇒ **改 `rotate` 的过滤逻辑时，别指望 server 侧测试能发现代次机制被破坏**；那条防线只有
+`core` 的 `test_stale_registration_undo_does_not_remove_newer` 在守。
+
 - P1 落地 MCP 差分 sync 与 `reload_agent` reconcile 时，本节补充「句柄在 server 侧的保存位置」
   与「撤销失败（代次不匹配）时的重试/重建策略」。
