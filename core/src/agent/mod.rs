@@ -61,7 +61,8 @@ pub use tool_params::{
 pub use tool_registry::{
     builtin_tool_names, known_tool_names, parse_params, safety_violation, wrap_tool_error,
     DynamicToolExecutor, ToolGuard, ToolPipelineFactory, ToolPipelineWiring,
-    ToolPostExecuteListener, ToolPreExecuteListener, ToolRegistry, TRACE_PARAMS_MAX_BYTES,
+    ToolPostExecuteListener, ToolPreExecuteListener, ToolRegistration, ToolRegistry,
+    TRACE_PARAMS_MAX_BYTES,
 };
 pub use types::{
     AgentResponse, AgentState, AgentStreamChunk, RequestPerf, SessionTotals, SkillCallInfo,

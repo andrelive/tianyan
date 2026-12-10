@@ -128,15 +128,22 @@ pub struct TianyanConfig {
 /// 加载器搬去 `tianyan-service-config` 之后（ADR-049 期 3-T4），内核不再依赖服务层
 /// （D2-1），槽位因此只承担两件事：**存**（[`set_config`]）与**读**
 /// （[`get_config`] / [`try_get_config`]）。
-static CONFIG: std::sync::OnceLock<TianyanConfig> = std::sync::OnceLock::new();
+///
+/// 从 `OnceLock<TianyanConfig>` 改为 `RwLock<Option<Arc<TianyanConfig>>>`（ADR-065）：
+/// 配置热重载必须让读槽位的消费者看到新值，否则「进程内两份配置」（`AppState` 里热更新
+/// 的那份 + 本槽位那份）长期不一致。**首次注入**语义仍由 [`set_config`] 单独把关，
+/// **运行期替换**走 [`replace_config`]。
+static CONFIG: std::sync::RwLock<Option<std::sync::Arc<TianyanConfig>>> =
+    std::sync::RwLock::new(None);
 
 /// 未注入时的回退配置（保持「没有配置文件也能跑」的语义）。
 ///
-/// 刻意与 [`CONFIG`] 分成两个 `OnceLock`：这样 [`get_config`] 在注入**之前**被
-/// 调用也不会把槽位占死。若沿用迁移前的 `get_or_init`（回退值直接写进同一个
+/// 刻意与 [`CONFIG`] 分开存放（一个 `OnceLock` 只存回退值）：这样 [`get_config`] 在注入
+/// **之前**被调用也不会把槽位占死。若沿用迁移前的 `get_or_init`（回退值直接写进同一个
 /// 槽位），「先有人读了配置、装配层再注入」就会静默失败——那是个只在装配顺序
 /// 出错时才暴露的陷阱，不值得为了少一个 `static` 留着。
-static FALLBACK_CONFIG: std::sync::OnceLock<TianyanConfig> = std::sync::OnceLock::new();
+static FALLBACK_CONFIG: std::sync::OnceLock<std::sync::Arc<TianyanConfig>> =
+    std::sync::OnceLock::new();
 
 /// 全局配置加载错误（仅首次写入生效）。
 ///
@@ -151,7 +158,9 @@ static CONFIG_LOAD_ERROR: std::sync::OnceLock<TianyanError> = std::sync::OnceLoc
 /// `TianyanConfig::default()`**——与迁移前「加载失败回退默认配置」的对外语义一致
 /// （调用方永远拿得到一份可用配置，不会 panic）。
 ///
-/// 返回 `&'static`（`OnceLock` 语义）：同一进程内指针稳定，可安全长期持有。
+/// 返回 `Arc`：同一份配置在所有调用方之间共享（`Arc::ptr_eq` 稳定，直到
+/// [`replace_config`] 换掉它）。**不要跨热重载缓存这个 `Arc`**——需要最新配置时
+/// 重新调用本函数（这正是一次热重载会改变它指向的内容的原因）。
 ///
 /// # 示例
 ///
@@ -163,10 +172,12 @@ static CONFIG_LOAD_ERROR: std::sync::OnceLock<TianyanError> = std::sync::OnceLoc
 ///     println!("数据目录：{:?}", config.storage.data_dir);
 /// }
 /// ```
-pub fn get_config() -> &'static TianyanConfig {
-    match CONFIG.get() {
+pub fn get_config() -> std::sync::Arc<TianyanConfig> {
+    match try_get_config() {
         Some(config) => config,
-        None => FALLBACK_CONFIG.get_or_init(TianyanConfig::default),
+        None => FALLBACK_CONFIG
+            .get_or_init(|| std::sync::Arc::new(TianyanConfig::default()))
+            .clone(),
     }
 }
 
@@ -184,7 +195,35 @@ pub fn get_config() -> &'static TianyanConfig {
 /// （`Result<(), TianyanConfig>` 会被 `clippy::result_large_err` 判为「Err 变体过大」：
 /// 这份配置 1.2KB，而调用方在注入失败时本来就用的是自己手里那份，无需回传）。
 pub fn set_config(config: TianyanConfig) -> Result<(), ConfigSlotOccupied> {
-    CONFIG.set(config).map_err(|_| ConfigSlotOccupied)
+    let mut slot = CONFIG.write().unwrap_or_else(|e| e.into_inner());
+    if slot.is_some() {
+        return Err(ConfigSlotOccupied);
+    }
+    *slot = Some(std::sync::Arc::new(config));
+    Ok(())
+}
+
+/// 替换已注入的配置（**热重载专用**，ADR-065）。
+///
+/// 与 [`set_config`] 的分工：`set_config` 是「首次注入即权威」——重复注入返回
+/// [`ConfigSlotOccupied`]，让装配层**察觉**有人抢先注入；本函数是「运行期权威变更」
+/// ——无条件替换，因为调用方（配置热更新的唯一入口）本来就知道自己在替换。
+///
+/// # 为什么必须有它
+///
+/// 配置热重载原本只更新 `AppState` 里的 `RwLock<TianyanConfig>`，进程级槽位从不更新，
+/// 于是凡读槽位的消费者在热重载后仍看到**启动时**配置。实测受害者：
+/// `tool_context::chat_model_capabilities`（`view_image` 的模型能力门控）——用户热切换
+/// 聊天模型后，门控仍按旧模型的能力标签判断：切到支持视觉的模型会被误拒（早失败报错），
+/// 反方向则放行后由上游报 400。
+///
+/// # Returns
+/// 被替换掉的旧配置（`None` = 此前未注入）。
+pub fn replace_config(config: TianyanConfig) -> Option<std::sync::Arc<TianyanConfig>> {
+    CONFIG
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .replace(std::sync::Arc::new(config))
 }
 
 /// [`set_config`] 的失败原因：槽位已被注入过。
@@ -197,8 +236,8 @@ pub struct ConfigSlotOccupied;
 ///
 /// 与 [`get_config`] 的区别：本函数**不做默认值回退**，用于装配期探针
 /// （「我到底注入了没有」）与测试。
-pub fn try_get_config() -> Option<&'static TianyanConfig> {
-    CONFIG.get()
+pub fn try_get_config() -> Option<std::sync::Arc<TianyanConfig>> {
+    CONFIG.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// 记录配置加载失败的原因（**装配层职责**，仅首次写入生效）。
@@ -364,7 +403,10 @@ mod tests {
         assert!(try_get_config().is_none(), "测试开始时槽位应为空");
         let fallback = get_config();
         assert!(!fallback.storage.data_dir.as_os_str().is_empty());
-        assert!(std::ptr::eq(fallback, get_config()));
+        assert!(
+            std::ptr::eq(fallback.as_ref(), get_config().as_ref()),
+            "回退默认值必须是**同一份分配**（Arc 共享，而不是每次新建一份配置）"
+        );
         assert!(
             try_get_config().is_none(),
             "回退默认值不得占用注入槽位（否则装配层的注入会静默失败）"
@@ -391,6 +433,25 @@ mod tests {
         };
         assert!(set_config(conflicting).is_err(), "槽位已满时应拒绝重复注入");
         assert_eq!(get_config().agent.max_turns, 42, "首次注入即权威");
+
+        // 3b. 热重载替换：与 `set_config` 相反，**允许**覆盖（ADR-065）。
+        let reloaded = TianyanConfig {
+            agent: AgentConfig {
+                max_turns: 99,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let previous = replace_config(reloaded);
+        assert!(
+            previous.is_some_and(|config| config.agent.max_turns == 42),
+            "替换应返回被替换掉的旧配置"
+        );
+        assert_eq!(
+            get_config().agent.max_turns,
+            99,
+            "热重载后槽位必须看到新值（否则读槽位的消费者停在启动期配置）"
+        );
 
         // 4. 诊断槽位：初值为空 → 首次写入可见 → 文案不被改写。
         assert!(last_config_error().is_none());

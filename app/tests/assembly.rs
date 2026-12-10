@@ -47,7 +47,7 @@ async fn full_registry() -> ToolRegistry {
     let registry = ToolRegistry::new(SecurityPolicy::default());
     let ctx = registry.context().clone();
     for tool in plugin_tools(&ctx) {
-        registry.register_dynamic_tool(tool).await;
+        let _ = registry.register_dynamic_tool(tool).await;
     }
     registry
 }
@@ -193,7 +193,7 @@ async fn test_plugin_factory_is_repeatable_across_agent_rebuilds() {
         let registry = ToolRegistry::new(SecurityPolicy::default());
         let ctx = registry.context().clone();
         for tool in factory(&ctx, make_services()) {
-            registry.register_dynamic_tool(tool).await;
+            let _ = registry.register_dynamic_tool(tool).await;
         }
         let mut names: Vec<String> = registry
             .definitions()

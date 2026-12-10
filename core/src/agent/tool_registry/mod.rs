@@ -192,7 +192,152 @@ pub trait DynamicToolExecutor: Send + Sync {
 /// 顺序是提示词前缀的一部分，必须确定且稳定——`HashMap` 遍历顺序不确定
 /// （随机种子），会让同一工具集每次请求产生不同字节序列、白白打掉前缀缓存，
 /// 也会让"新增工具"改变已有工具的排布。按名去重（重名注册被跳过）。
-type DynamicToolTable = Vec<(String, Arc<dyn DynamicToolExecutor>)>;
+///
+/// **代次（generation）**：每次生效的注册分配一个单调代次，撤销时用它做身份校验。
+/// 没有它就会出现「A 注册 → B 换代 → A 撤销时把 B 删掉」——撤销必须只作用于
+/// 自己产生的那一代状态。
+struct DynamicToolEntry {
+    /// 工具名（与 `executor.tool_name()` 一致；表内唯一）。
+    name: String,
+    /// 当前生效的执行体。
+    executor: Arc<dyn DynamicToolExecutor>,
+    /// 分配时的代次（单调递增，跨注册共享一个计数器）。
+    generation: u64,
+}
+
+/// 动态工具表本体：条目 + 代次计数器（同一把锁保护，判定与写入不跨临界区）。
+#[derive(Default)]
+struct DynamicToolTable {
+    entries: Vec<DynamicToolEntry>,
+    next_generation: u64,
+}
+
+impl DynamicToolTable {
+    /// 分配下一个代次（从 1 起；0 保留给"未生效"，便于撤销时快速判否）。
+    fn alloc_generation(&mut self) -> u64 {
+        self.next_generation += 1;
+        self.next_generation
+    }
+}
+
+/// 一次动态工具注册的**结果形态**（决定撤销语义）。
+enum RegistrationOutcome {
+    /// 被拒绝（与内置工具重名）：未产生任何写入，撤销为 no-op。
+    Rejected,
+    /// 幂等跳过（同一 `Arc` 实例已注册）：未产生任何写入，撤销为 no-op。
+    Unchanged,
+    /// 已生效：携带**精确恢复**所需的前值。
+    Applied {
+        /// 被替换掉的执行体与其代次；`None` = 本次为**新增**（撤销即移除该条目）。
+        previous: Option<(Arc<dyn DynamicToolExecutor>, u64)>,
+        /// 注册前的展示意图；`None` = 注册前该名无展示意图（撤销即移除）。
+        previous_card: Option<ToolPresentation>,
+    },
+}
+
+/// 动态工具注册的**撤销句柄**（可逆效应的最小形态）。
+///
+/// 注册不再是"只增不减"的单向操作：每次生效的注册返回一个句柄，`undo()` 把该次
+/// 注册造成的状态变化**精确回滚**（新增 → 移除；换代 → 恢复被替换的执行体与前代次）。
+///
+/// # 三条纪律
+///
+/// 1. **带身份撤销**：`undo()` 先校验代次。若该工具已被后续注册覆盖，撤销返回
+///    `false` 且**不动**任何状态——绝不会把后来者误删。
+/// 2. **位置不动**：换代是**原地替换**（保持注册顺序的 index）。工具顺序是提示词
+///    前缀的一部分，改变排布会打掉前缀缓存、并引入无谓压缩。
+/// 3. **丢弃即放弃撤销**：本类型 `#[must_use]`，显式 `let _ =` 表示"装配期一次性
+///    注册、不打算单独回收"（MCP 工具移除走配置热重载的整体重建）。
+#[must_use = "注册返回撤销句柄：丢弃即放弃撤销能力（工具换代后无法回收，只能重建整个 agent）"]
+pub struct ToolRegistration {
+    name: String,
+    /// 本次注册分配的代次（`0` = 未生效，撤销直接判否）。
+    generation: u64,
+    outcome: RegistrationOutcome,
+    table: Arc<Mutex<DynamicToolTable>>,
+    presentations: Arc<std::sync::RwLock<HashMap<String, ToolPresentation>>>,
+}
+
+impl ToolRegistration {
+    /// 被拒绝 / 幂等 / 未生效的句柄（撤销为 no-op）。
+    fn inert(
+        name: String,
+        outcome: RegistrationOutcome,
+        table: Arc<Mutex<DynamicToolTable>>,
+        presentations: Arc<std::sync::RwLock<HashMap<String, ToolPresentation>>>,
+    ) -> Self {
+        Self {
+            name,
+            generation: 0,
+            outcome,
+            table,
+            presentations,
+        }
+    }
+
+    /// 本次注册的工具名。
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// 本次注册是否真的改变了注册表（新增 / 换代）——被拒与幂等均返回 `false`。
+    pub fn is_applied(&self) -> bool {
+        matches!(self.outcome, RegistrationOutcome::Applied { .. })
+    }
+
+    /// 撤销本次注册：把状态精确恢复到注册之前。
+    ///
+    /// # Returns
+    /// `true` = 本次撤销生效（新增已移除 / 换代已恢复前值）；
+    /// `false` = 无需或不允许撤销——被拒绝或幂等注册、已被后续注册覆盖
+    /// （代次不匹配）、条目已不存在。调用方据此可安全地忽略返回值。
+    pub async fn undo(self) -> bool {
+        let RegistrationOutcome::Applied {
+            previous,
+            previous_card,
+        } = self.outcome
+        else {
+            return false;
+        };
+        let mut table = self.table.lock().await;
+        let Some(idx) = table.entries.iter().position(|e| e.name == self.name) else {
+            return false;
+        };
+        // 身份校验：代次不匹配说明本次注册已被后续注册覆盖，撤销会误删后来者。
+        if table.entries[idx].generation != self.generation {
+            tracing::debug!(
+                tool = %self.name,
+                "动态工具撤销跳过：已被后续注册覆盖（代次不匹配）"
+            );
+            return false;
+        }
+        match previous {
+            Some((executor, generation)) => {
+                // 换代撤销：恢复被替换的执行体与它的代次（保持位置不变）。
+                table.entries[idx].executor = executor;
+                table.entries[idx].generation = generation;
+            }
+            None => {
+                // 新增撤销：整条移除（后续条目自动前移，顺序仍为注册顺序）。
+                table.entries.remove(idx);
+            }
+        }
+        // 展示意图与工具表在同一临界区内成对回滚——绝不允许"表回了、卡片没回"。
+        let mut cards = self
+            .presentations
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        match previous_card {
+            Some(card) => {
+                cards.insert(self.name, card);
+            }
+            None => {
+                cards.remove(&self.name);
+            }
+        }
+        true
+    }
+}
 
 /// 已迁至插件、但**渲染契约仍需稳定**的工具（工具名 → 展示意图）。
 ///
@@ -397,7 +542,7 @@ impl ToolRegistry {
             post_execute_listeners: Vec::new(),
             presentations: Arc::new(std::sync::RwLock::new(HashMap::new())),
             definitions: Vec::new(),
-            dynamic_tools: Arc::new(Mutex::new(Vec::new())),
+            dynamic_tools: Arc::new(Mutex::new(DynamicToolTable::default())),
             delegation_level: 0,
             role_registry: Arc::new(RoleRegistry::builtin()),
             delegation_cancel: Arc::new(Mutex::new(HashMap::new())),
@@ -793,30 +938,101 @@ impl ToolRegistry {
         self.background_tasks.set_notification_sink(sink).await;
     }
 
-    /// 注册动态工具（如 MCP 工具桥接）。
+    /// 注册动态工具（如 MCP 工具桥接），返回该次注册的撤销句柄。
     ///
-    /// 与内置工具或已注册的动态工具重名时跳过并告警，防止 LLM 收到歧义定义。
-    pub async fn register_dynamic_tool(&self, executor: Arc<dyn DynamicToolExecutor>) {
+    /// 同名处理的三种语义（**不再一律"跳过并告警"**）：
+    ///
+    /// | 情形 | 语义 | 返回值 |
+    /// |------|------|--------|
+    /// | 与**内置**工具重名 | 拒绝注册（不产生任何写入） | inert 句柄（`undo` 为 no-op） |
+    /// | 与已注册动态工具同名、**同一个 `Arc`** | 幂等跳过（重复注册同一能力） | inert 句柄 |
+    /// | 与已注册动态工具同名、**不同实例** | **换代**：原地替换执行体 + 同步展示意图 | 可撤销句柄 |
+    ///
+    /// 第三行是本次修复的要点：MCP server 重连 / 升级属于"provider 被新身份替换"，
+    /// 与"同一能力的等价副本重复注册"是两件事。旧实现把两者都按重名跳过，且
+    /// **先写 `presentations`、后跳重名**，于是换代后留下「卡片是新实例、执行体是
+    /// 旧实例」的永久漂移（前端按新实例渲染、调用打到已断开的旧 client）。
+    ///
+    /// 顺序契约（前缀缓存生命线）不变且更严：
+    /// - 新工具**追加末尾**——不移位已有工具，前缀只从末尾变起；
+    /// - 换代**原地替换**——保持 index 不变（"删了再 push"会把工具挪到末尾，
+    ///   工具表指纹随之变化，白打前缀缓存并引发无谓压缩）。
+    pub async fn register_dynamic_tool(
+        &self,
+        executor: Arc<dyn DynamicToolExecutor>,
+    ) -> ToolRegistration {
         let name = executor.tool_name();
         if self.definitions.iter().any(|d| d.function.name == name) {
-            tracing::warn!(tool = %name, "动态工具注册被跳过：与内置工具重名");
-            return;
+            tracing::warn!(tool = %name, "动态工具注册被拒绝：与内置工具重名");
+            return ToolRegistration::inert(
+                name,
+                RegistrationOutcome::Rejected,
+                self.dynamic_tools.clone(),
+                self.presentations.clone(),
+            );
         }
-        // 展示意图先登记（A2）：插件自带，避免动态工具一律退化为 Generic。
-        // 在拿动态工具表锁**之前**写入，避免两把锁嵌套。
-        let presentation = executor.presentation();
+        // 展示意图先取（不改状态）：undo 时需要它做精确恢复。
+        let card = executor.presentation();
+        let previous_card = self
+            .presentations
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&name)
+            .copied();
+
+        // 判定与写入在**同一临界区**内一次完成，中间没有 early-return，
+        // 因此不存在"某处已写、另一处未写"的可观测中间态。
+        let mut table = self.dynamic_tools.lock().await;
+        let existing_idx = table.entries.iter().position(|e| e.name == name);
+        let (generation, previous) = match existing_idx {
+            Some(idx) => {
+                if Arc::ptr_eq(&table.entries[idx].executor, &executor) {
+                    tracing::debug!(tool = %name, "动态工具注册跳过：同一实例（幂等）");
+                    return ToolRegistration::inert(
+                        name,
+                        RegistrationOutcome::Unchanged,
+                        self.dynamic_tools.clone(),
+                        self.presentations.clone(),
+                    );
+                }
+                // 换代：记住被替换的执行体与其代次（撤销时精确恢复），位置不变。
+                let previous = (
+                    table.entries[idx].executor.clone(),
+                    table.entries[idx].generation,
+                );
+                let generation = table.alloc_generation();
+                table.entries[idx].executor = executor;
+                table.entries[idx].generation = generation;
+                tracing::info!(tool = %name, "动态工具已换代（原位替换，位置不变）");
+                (generation, Some(previous))
+            }
+            None => {
+                let generation = table.alloc_generation();
+                table.entries.push(DynamicToolEntry {
+                    name: name.clone(),
+                    executor,
+                    generation,
+                });
+                tracing::info!(tool = %name, "已注册动态工具");
+                (generation, None)
+            }
+        };
+        // 展示意图与执行体**成对更新**：写在释放表锁之前，锁顺序恒为「表 → 卡片」。
         self.presentations
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(name.clone(), presentation);
-        let mut tools = self.dynamic_tools.lock().await;
-        if tools.iter().any(|(n, _)| n == &name) {
-            tracing::warn!(tool = %name, "动态工具注册被跳过：已存在同名动态工具");
-            return;
+            .insert(name.clone(), card);
+        drop(table);
+        ToolRegistration {
+            name,
+            generation,
+            outcome: RegistrationOutcome::Applied {
+                previous,
+                previous_card,
+            },
+            table: self.dynamic_tools.clone(),
+            presentations: self.presentations.clone(),
         }
-        // 追加末尾：新工具不移位已有工具（前缀只从末尾变起，缓存失效范围最小）
-        tools.push((name.clone(), executor));
-        tracing::info!(tool = %name, "已注册动态工具");
     }
 
     /// 注入/清理会话取消标志（coordinator 每请求进入前设置、退出后清理；
@@ -904,8 +1120,8 @@ impl ToolRegistry {
     pub async fn definitions(&self) -> Vec<ToolDefinition> {
         let mut defs = self.definitions.clone();
         // 注册顺序遍历（Vec）：顺序确定——前缀稳定性的前提
-        for (_, executor) in self.dynamic_tools.lock().await.iter() {
-            defs.push(executor.definition());
+        for entry in self.dynamic_tools.lock().await.entries.iter() {
+            defs.push(entry.executor.definition());
         }
         defs
     }
@@ -1020,11 +1236,12 @@ impl ToolRegistry {
                 // 串成 200 ms）；且动态工具若在内部调 `definitions()`（同一把锁）或
                 // `register_dynamic_tool`，就是自死锁。
                 let executor = {
-                    let tools = self.dynamic_tools.lock().await;
-                    tools
+                    let table = self.dynamic_tools.lock().await;
+                    table
+                        .entries
                         .iter()
-                        .find(|(n, _)| n == &call.function.name)
-                        .map(|(_, e)| e.clone())
+                        .find(|e| e.name == call.function.name)
+                        .map(|e| e.executor.clone())
                 };
                 match executor {
                     Some(executor) => {
@@ -1234,7 +1451,7 @@ mod tests {
             .any(|d| d.function.name == "mcp_echo"));
 
         // 注册后：定义可见
-        registry
+        let _ = registry
             .register_dynamic_tool(Arc::new(EchoDynamicTool))
             .await;
         let defs = registry.definitions().await;
@@ -1259,22 +1476,35 @@ mod tests {
         assert_eq!(res.as_ref().unwrap()["echo"], r#"{"input":"hi"}"#);
     }
 
+    /// 迁移后的真实语义：`read_file` 已迁至 `plugins/tools-fs`（ADR-049 期 1），
+    /// core 注册表里**没有**这个内置工具，因此同名动态注册**不会被拒绝**——它以
+    /// 普通动态工具身份注册成功。
+    ///
+    /// 本测试守的是"迁移后的边界事实"：插件工具在 core 侧**没有内置保护**，
+    /// 别指望注册表替你拦住与插件同名的工具。真正的"内置重名→拒绝"由
+    /// `test_rejected_registration_leaves_no_presentation_residue` 覆盖。
+    ///
+    /// **腐化史（本次修正）**：原名 `test_dynamic_tool_name_conflict_skipped`，
+    /// 注释称"与内置工具重名→拒绝注册""内置定义不应被动态注册覆盖"，但 `read_file`
+    /// 迁走后它从未被拒绝过——`count == 1` 只证明"注册了一次"，测试名与注释都在
+    /// 说谎，守不住它声称要守的东西。
     #[tokio::test]
-    async fn test_dynamic_tool_name_conflict_skipped() {
+    async fn test_migrated_plugin_tool_name_registers_as_dynamic() {
         let registry = ToolRegistry::new(SecurityPolicy::default());
-
-        // 与内置工具重名：拒绝注册
-        registry
+        let registration = registry
             .register_dynamic_tool(Arc::new(TestConflictingTool))
             .await;
-        // 内置 read_file 仍只有一个定义（未被覆盖）
+        assert!(
+            registration.is_applied(),
+            "read_file 已迁插件、core 侧无此内置工具 → 同名动态注册应成功（不被拒绝）"
+        );
         let defs = registry.definitions().await;
         assert_eq!(
             defs.iter()
                 .filter(|d| d.function.name == "read_file")
                 .count(),
             1,
-            "内置工具定义不应被动态注册覆盖"
+            "同名注册只能产生一条定义（不覆盖、不重复）"
         );
     }
 
@@ -1404,7 +1634,7 @@ mod tests {
     async fn test_dynamic_tool_order_is_registration_order_and_stable() {
         let registry = ToolRegistry::new(SecurityPolicy::default());
         for name in ["mcp_a", "mcp_b", "mcp_c"] {
-            registry
+            let _ = registry
                 .register_dynamic_tool(Arc::new(NamedDynamicTool(name)))
                 .await;
         }
@@ -1436,10 +1666,10 @@ mod tests {
     #[tokio::test]
     async fn test_dynamic_tool_duplicate_name_skipped() {
         let registry = ToolRegistry::new(SecurityPolicy::default());
-        registry
+        let _ = registry
             .register_dynamic_tool(Arc::new(NamedDynamicTool("mcp_dup")))
             .await;
-        registry
+        let _ = registry
             .register_dynamic_tool(Arc::new(NamedDynamicTool("mcp_dup")))
             .await;
 
@@ -1462,12 +1692,349 @@ mod tests {
         let b = registry.toolset_fingerprint().await;
         assert_eq!(a, b, "同一注册表两次指纹必须相同");
 
-        registry
+        let _ = registry
             .register_dynamic_tool(Arc::new(NamedDynamicTool("mcp_fp")))
             .await;
         let c = registry.toolset_fingerprint().await;
         let d = registry.toolset_fingerprint().await;
         assert_eq!(c, d, "注册动态工具后指纹仍须确定");
         assert_ne!(a, c, "新增动态工具必须改变指纹（变化检测的依据）");
+    }
+
+    // ===== P0 闭环：运行期能力的「换代 / 撤销」缺口 =====
+    //
+    // 这一组测试锁定的是**规格**（应该怎样），不是现状（现在怎样）。
+    // 「provider 换代」与「同一能力的等价副本重复注册」是两件事：
+    // - 后者幂等去重是对的（`test_dynamic_tool_duplicate_name_skipped` 已固化）；
+    // - 前者（MCP server 重连 / 升级，同名工具、新实现、新 client）必须路由到新实例，
+    //   否则注册表永久持有已断开连接的旧桥接。
+    //
+    // 当前 `register_dynamic_tool` 对两者都按「重名→跳过」处理，且顺序是
+    // 「先写 presentations、后查 dynamic_tools 重名」，于是换代时：
+    //   - `dynamic_tools` 保留**旧** executor（执行仍走旧实例）
+    //   - `presentations` 被**新** executor 覆盖（前端卡片按新实例渲染）
+    // ⇒ 展示意图与实际行为漂移，且外部无法替换（唯一出路是重建整个 agent）。
+    //
+    // 下面 `test_provider_replacement_*` 两条在改动实现前**必然失败**——失败即缺口证据；
+    // 改法（撤销令牌 / 原子注册 / 按身份 reconcile）落地后应转绿。
+    // `test_rejected_registration_*` 则是**守护**断言（现状为绿），防止改法引入新残留。
+
+    /// 可换代的动态工具：同名、不同实现、不同展示意图。
+    struct VersionedTool {
+        generation: u32,
+        card: ToolPresentation,
+    }
+
+    #[async_trait]
+    impl DynamicToolExecutor for VersionedTool {
+        fn tool_name(&self) -> String {
+            "mcp_versioned".to_string()
+        }
+
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::function(crate::model::types::FunctionDefinition::new(
+                "mcp_versioned",
+                "Versioned test tool",
+                serde_json::json!({ "type": "object" }),
+            ))
+        }
+
+        fn presentation(&self) -> ToolPresentation {
+            self.card
+        }
+
+        async fn execute(
+            &self,
+            _session_id: &str,
+            _arguments: &str,
+        ) -> crate::common::error::Result<serde_json::Value> {
+            Ok(serde_json::json!({ "generation": self.generation }))
+        }
+    }
+
+    /// 调一次 `mcp_versioned`，返回实际生效执行体的返回值。
+    async fn call_versioned(registry: &ToolRegistry) -> serde_json::Value {
+        let call = ToolCall {
+            id: "call_v".to_string(),
+            call_type: crate::common::types::tool::ToolCallType::Function,
+            function: crate::common::types::tool::FunctionCall {
+                name: "mcp_versioned".to_string(),
+                arguments: "{}".to_string(),
+            },
+        };
+        let results = registry
+            .execute_parallel(&[call], "test-session", false)
+            .await;
+        let (_, res) = &results[0];
+        res.as_ref().expect("换代工具应执行成功").clone()
+    }
+
+    /// **规格**：换代后必须路由到最新实例。
+    ///
+    /// 曾作为 P0 缺口证据以 `#[ignore]` 挂起（当时实现保留旧 executor，测试必红）；
+    /// 改法落地（`ToolRegistration` + 换代原地替换）后转绿，ignore 已移除。
+    /// 若此测试再次变红，说明"换代替换"语义被回退——这是 MCP 重连失效的前兆。
+    #[tokio::test]
+    async fn test_provider_replacement_routes_to_latest_instance() {
+        let registry = ToolRegistry::new(SecurityPolicy::default());
+        let _ = registry
+            .register_dynamic_tool(Arc::new(VersionedTool {
+                generation: 1,
+                card: ToolPresentation::Read,
+            }))
+            .await;
+        // MCP server 重连：同名工具、新实现（旧桥接持有的 client 已断开）
+        let _ = registry
+            .register_dynamic_tool(Arc::new(VersionedTool {
+                generation: 2,
+                card: ToolPresentation::Write,
+            }))
+            .await;
+
+        let value = call_versioned(&registry).await;
+        assert_eq!(
+            value["generation"], 2,
+            "换代后必须路由到最新实例：当前保留了旧 executor，\
+             真实后果是 MCP 重连后工具调用仍打到已断开的 client"
+        );
+    }
+
+    /// **预期红**：展示意图必须描述「真正会被调用的那个执行体」。
+    ///
+    /// 对应论文的 committed view 判据——记的是**提供者身份**而非取值，
+    /// 身份不一致就说明视图陈旧、需要 reconcile。
+    #[tokio::test]
+    async fn test_presentation_matches_effective_executor() {
+        let registry = ToolRegistry::new(SecurityPolicy::default());
+        let _ = registry
+            .register_dynamic_tool(Arc::new(VersionedTool {
+                generation: 1,
+                card: ToolPresentation::Read,
+            }))
+            .await;
+        let _ = registry
+            .register_dynamic_tool(Arc::new(VersionedTool {
+                generation: 2,
+                card: ToolPresentation::Write,
+            }))
+            .await;
+
+        let value = call_versioned(&registry).await;
+        let effective = value["generation"].as_u64().expect("generation 是数字");
+        let expected_card = if effective == 1 {
+            ToolPresentation::Read
+        } else {
+            ToolPresentation::Write
+        };
+        assert_eq!(
+            registry.presentation("mcp_versioned"),
+            expected_card,
+            "展示意图与实际执行体漂移：presentation 被新实例覆盖，\
+             但 dynamic_tools 仍是旧实例（前端卡片按新实例渲染、行为是旧的）"
+        );
+    }
+
+    /// **守护**（现状应为绿）：被拒绝的注册不得留下展示意图残留。
+    ///
+    /// 与**内置**工具重名时，注册在写 `presentations` **之前**就返回了；改法若把
+    /// 写入提前、或改成"先写后校验"，这条会红。
+    ///
+    /// 名字必须锚定 `BUILTIN_TOOLS`（core 自有工具），**不能硬编码 `read_file`**：
+    /// 插件工具（read_file / write_file / grep …）已迁至 `plugins/tools-fs`
+    /// （ADR-049 期 1），它们在注册表里同样以"动态工具"身份存在，用它们测不到
+    /// 本分支（实测：`presentation("read_file")` 注册前是 `Generic`，即 core 无此内置）。
+    struct ShadowBuiltinTool {
+        name: String,
+    }
+
+    #[async_trait]
+    impl DynamicToolExecutor for ShadowBuiltinTool {
+        fn tool_name(&self) -> String {
+            self.name.clone()
+        }
+
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition::function(crate::model::types::FunctionDefinition::new(
+                &self.name,
+                "shadow",
+                serde_json::json!({}),
+            ))
+        }
+
+        fn presentation(&self) -> ToolPresentation {
+            ToolPresentation::Write
+        }
+
+        async fn execute(
+            &self,
+            _session_id: &str,
+            _arguments: &str,
+        ) -> crate::common::error::Result<serde_json::Value> {
+            Ok(serde_json::json!({}))
+        }
+    }
+
+    #[tokio::test]
+    async fn test_rejected_registration_leaves_no_presentation_residue() {
+        let builtin_name = BUILTIN_TOOLS.first().expect("内置工具表不应为空").name;
+        let registry = ToolRegistry::new(SecurityPolicy::default());
+        let before = registry.presentation(builtin_name);
+        // 与内置工具重名 → 注册被拒绝
+        let _ = registry
+            .register_dynamic_tool(Arc::new(ShadowBuiltinTool {
+                name: builtin_name.to_string(),
+            }))
+            .await;
+        assert_eq!(
+            registry.presentation(builtin_name),
+            before,
+            "被拒绝的注册不得改动内置工具的展示意图（内置={builtin_name}）"
+        );
+        let defs = registry.definitions().await;
+        assert_eq!(
+            defs.iter()
+                .filter(|d| d.function.name == builtin_name)
+                .count(),
+            1,
+            "被拒绝的注册不得产生第二条定义（内置={builtin_name}）"
+        );
+    }
+
+    // ===== 撤销语义（ToolRegistration）：可逆效应的四条不变量 =====
+
+    /// 换代撤销：恢复被替换的执行体，且展示意图与之成对回滚。
+    #[tokio::test]
+    async fn test_replacement_undo_restores_previous_instance() {
+        let registry = ToolRegistry::new(SecurityPolicy::default());
+        let first = registry
+            .register_dynamic_tool(Arc::new(VersionedTool {
+                generation: 1,
+                card: ToolPresentation::Read,
+            }))
+            .await;
+        let second = registry
+            .register_dynamic_tool(Arc::new(VersionedTool {
+                generation: 2,
+                card: ToolPresentation::Write,
+            }))
+            .await;
+        assert_eq!(call_versioned(&registry).await["generation"], 2);
+
+        assert!(second.undo().await, "换代注册应可撤销");
+        assert_eq!(
+            call_versioned(&registry).await["generation"],
+            1,
+            "撤销换代必须恢复被替换的执行体"
+        );
+        assert_eq!(
+            registry.presentation("mcp_versioned"),
+            ToolPresentation::Read,
+            "展示意图必须随执行体一同回滚（不能只回滚一半）"
+        );
+
+        assert!(first.undo().await, "新增注册应可撤销");
+        let defs = registry.definitions().await;
+        assert!(
+            !defs.iter().any(|d| d.function.name == "mcp_versioned"),
+            "撤销新增后工具必须从定义中消失"
+        );
+        assert_eq!(
+            registry.presentation("mcp_versioned"),
+            ToolPresentation::Generic,
+            "撤销新增后展示意图不得残留"
+        );
+    }
+
+    /// 身份隔离：已被后续注册覆盖的旧句柄，撤销必须判否且**不动**后来者。
+    #[tokio::test]
+    async fn test_stale_registration_undo_does_not_remove_newer() {
+        let registry = ToolRegistry::new(SecurityPolicy::default());
+        let stale = registry
+            .register_dynamic_tool(Arc::new(VersionedTool {
+                generation: 1,
+                card: ToolPresentation::Read,
+            }))
+            .await;
+        let _newer = registry
+            .register_dynamic_tool(Arc::new(VersionedTool {
+                generation: 2,
+                card: ToolPresentation::Write,
+            }))
+            .await;
+
+        assert!(
+            !stale.undo().await,
+            "代次不匹配的旧句柄撤销必须判否（否则会把后来者删掉）"
+        );
+        assert_eq!(
+            call_versioned(&registry).await["generation"],
+            2,
+            "后来者必须仍然生效"
+        );
+        assert_eq!(
+            registry.presentation("mcp_versioned"),
+            ToolPresentation::Write,
+            "后来者的展示意图不得被旧句柄的撤销破坏"
+        );
+    }
+
+    /// 幂等注册：同一实例重复注册不产生变更，其撤销是 no-op（不得移除既有工具）。
+    #[tokio::test]
+    async fn test_idempotent_registration_undo_is_noop() {
+        let registry = ToolRegistry::new(SecurityPolicy::default());
+        let tool: Arc<dyn DynamicToolExecutor> = Arc::new(VersionedTool {
+            generation: 7,
+            card: ToolPresentation::Read,
+        });
+        let first = registry.register_dynamic_tool(tool.clone()).await;
+        let second = registry.register_dynamic_tool(tool).await;
+
+        assert!(first.is_applied(), "首次注册应生效");
+        assert!(!second.is_applied(), "同一实例重复注册应幂等跳过");
+        assert!(
+            !second.undo().await,
+            "幂等注册没有产生变更，撤销必须是 no-op"
+        );
+        assert_eq!(
+            call_versioned(&registry).await["generation"],
+            7,
+            "幂等注册的撤销不得移除工具"
+        );
+    }
+
+    /// 位置稳定（前缀缓存生命线）：换代不得移动工具位置。
+    ///
+    /// "删了再 push" 会把工具挪到末尾 → 工具表指纹变化 → 白打前缀缓存并触发
+    /// 无谓压缩。换代必须是**原位替换**。
+    #[tokio::test]
+    async fn test_replacement_keeps_registration_position() {
+        let registry = ToolRegistry::new(SecurityPolicy::default());
+        for name in ["mcp_a", "mcp_b", "mcp_c"] {
+            let _ = registry
+                .register_dynamic_tool(Arc::new(NamedDynamicTool(name)))
+                .await;
+        }
+        let before = registry.toolset_fingerprint().await;
+        // 对中间那个工具换代（不同实例、同名）
+        let _ = registry
+            .register_dynamic_tool(Arc::new(NamedDynamicTool("mcp_b")))
+            .await;
+
+        let names: Vec<String> = registry
+            .definitions()
+            .await
+            .iter()
+            .map(|d| d.function.name.clone())
+            .collect();
+        let pos = |n: &str| names.iter().position(|x| x == n).expect("工具应在定义中");
+        assert!(
+            pos("mcp_a") < pos("mcp_b") && pos("mcp_b") < pos("mcp_c"),
+            "换代必须原位替换，不得改变注册顺序: {names:?}"
+        );
+        assert_eq!(
+            before,
+            registry.toolset_fingerprint().await,
+            "同名换代若不改定义内容，工具表指纹必须不变（否则每次重连都会打掉前缀缓存）"
+        );
     }
 }

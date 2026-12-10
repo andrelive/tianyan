@@ -1,6 +1,6 @@
 # 架构决策记录（ADR）索引
 
-> 共 63 份。**正文不改**：决策变了在文末加「后续演进」，或新开一份并在旧文标注 superseded。
+> 共 66 份。**正文不改**：决策变了在文末加「后续演进」，或新开一份并在旧文标注 superseded。
 > 被否决的方向（避免重复讨论）→ [REJECTED.md](REJECTED.md)
 
 ## 怎么用
@@ -74,3 +74,6 @@
 | 061 | 会话归档与保留策略（两级软硬删除） | [061-session-archive-retention.md](061-session-archive-retention.md) |
 | 062 | 记忆闭环（写入契约 / 修订契约 / 消费回执） | [062-memory-closed-loop.md](062-memory-closed-loop.md) |
 | 063 | 记忆重整循环（容量上限 / 分类型判据 / 三道闸） | [063-memory-reorganization.md](063-memory-reorganization.md) |
+| 064 | 运行期能力注册的可逆化（注册句柄 / 三态同名语义 / 原位替换） | [064-runtime-capability-registration-reversibility.md](064-runtime-capability-registration-reversibility.md) |
+| 065 | 配置槽位可替换（热重载一致性 / 进程内两份配置合一） | [065-config-slot-replaceable.md](065-config-slot-replaceable.md) |
+| 066 | 唤醒轮剥离上一轮 reasoning（消除续写重放诱导） | [066-wake-turn-strip-stale-reasoning.md](066-wake-turn-strip-stale-reasoning.md) |

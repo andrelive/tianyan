@@ -338,6 +338,17 @@ pub struct AppState {
     model_services: Arc<RwLock<crate::model_services::ModelServices>>,
     /// MCP 客户端生命周期管理器（跨 agent reload 保持连接一致）
     mcp_tools: Arc<McpToolManager>,
+    /// 当前已注册到 agent 的 **MCP 工具撤销句柄**（ADR-064：差分撤销的唯一凭证）。
+    ///
+    /// 为什么必须保存：撤销是**带身份**的（代次校验）。没有句柄就无法在 MCP 服务器
+    /// 被移除时，把它的工具从**运行中**的注册表里摘掉——只能重建整个 agent；
+    /// 而重建会丢掉进行中会话的上下文缓存与模型客户端池。
+    /// 重建 agent 时整批清空（旧句柄指向已销毁的旧工具表）。
+    ///
+    /// `Arc` 包裹（与 `clipboard_outbox` 同惯例）：`AppState` 是 `Clone` 的，
+    /// 而 `tokio::sync::Mutex` 本身不是；`Arc` 同时保证 clone 出去的句柄共享**同一批**
+    /// 注册凭证（各自持有一份 `Vec` 会让撤销漏掉对方注册的工具）。
+    mcp_registrations: crate::mcp_registrations::RegistrationSlot,
     /// 定时任务调度器（无启用的模型 Provider 时为 None，在 `start_server` 中装配）
     scheduler: Arc<RwLock<Option<Arc<TaskScheduler>>>>,
     /// 定时智能体任务管理器（start_server 创建后装配；无 Provider 时为 None）。
@@ -627,6 +638,7 @@ impl AppState {
             snapshot_manager: Arc::new(std::sync::RwLock::new(snapshot_manager)),
             model_services: Arc::new(RwLock::new(model_services)),
             mcp_tools,
+            mcp_registrations: Arc::new(tokio::sync::Mutex::new(Vec::new())),
             scheduler: Arc::new(RwLock::new(None)),
             scheduled_agent_tasks: Arc::new(RwLock::new(None)),
             scheduled_task_tx: Arc::new(RwLock::new(None)),
@@ -746,7 +758,27 @@ impl AppState {
     /// # Errors
     /// * Agent 构建失败时返回相应错误
     pub async fn update_config(&self, config: TianyanConfig) -> TianyanResult<()> {
-        *self.config.write().await = config;
+        let previous = self.config.read().await.clone();
+        // 判定必须在写入新配置**之前**做（写入后旧值就没了）。
+        let mcp_only = crate::config_diff::only_mcp_changed(&previous, &config);
+        *self.config.write().await = config.clone();
+        // 进程级配置槽位同步（ADR-065）：读槽位的消费者（`view_image` 的模型能力
+        // 门控经 `tool_context::chat_model_capabilities`）必须看到热重载后的值，
+        // 否则切换模型后仍按**启动时**的能力标签判，误拒或误放行。
+        tianyan::config::replace_config(config.clone());
+        if mcp_only {
+            // 仅 `[mcp]` 段变化：重连 + **差分**更新工具，不重建 agent（ADR-064）。
+            // 重建会丢掉进行中会话的上下文缓存、模型客户端池与已有工具注册句柄，
+            // 而 `[mcp]` 段不参与 agent 的任何构造决策。
+            self.mcp_tools.sync(&config.mcp.servers).await;
+            let agent = self.agent().await;
+            let count = self.apply_mcp_tools(agent.as_ref()).await;
+            tracing::info!(
+                tools = count,
+                "配置已更新（仅 MCP 段）：工具差分应用完成，未重建 agent"
+            );
+            return Ok(());
+        }
         self.reload_agent().await
     }
 
@@ -877,6 +909,9 @@ impl AppState {
 
         *self.agent.write().await = new_agent.clone();
         *self.model_services.write().await = model_services;
+        // 新 agent 的工具表是全新的：旧句柄指向已销毁的旧表。差分撤销只对"当前
+        // agent 的工具表"有意义，清空以免旧句柄被当作有效凭证误用。
+        self.mcp_registrations.lock().await.clear();
         // T0-12：快照管理器随新配置替换（builder 成功后才提交，避免半更新
         // 状态——旧实现根本不重建，快照/回退停留在旧工作目录）
         *self
@@ -1090,7 +1125,31 @@ impl AppState {
             return;
         }
         tracing::info!(count = tools.len(), "插件工具已注册");
-        agent.register_dynamic_tools(tools).await;
+        // 装配期注入：句柄随 agent 失效，插件工具的运行期移除不在 P0 范围。
+        let _ = agent.register_dynamic_tools(tools).await;
+    }
+
+    /// 把**当前 MCP 连接**的工具**差分**应用到 `agent`（ADR-064 的撤销句柄在此落地）。
+    ///
+    /// # 顺序是语义：先注册、后撤销
+    ///
+    /// 1. 先对新工具逐个生效注册：同名工具完成**换代**（原位替换，位置与工具表指纹
+    ///    都不变，不扰动提示词前缀缓存）。
+    /// 2. 再撤销上一批句柄中「名字已不在新拓扑里」的那些。换代过的旧句柄因**代次
+    ///    失配**自动 no-op——这正是身份校验存在的理由；没有它，第 2 步会把刚注册
+    ///    的新实例删掉。
+    ///
+    /// 反过来（先撤销后注册）会把「换代」误判成「先消失再新增」：工具被挪到末尾，
+    /// 白打一次前缀缓存。
+    ///
+    /// # Returns
+    /// 本次生效的工具数（供调用方判断"是否拿到了任何工具"）。
+    pub(crate) async fn apply_mcp_tools(&self, agent: &dyn AgentCoordinator) -> usize {
+        let tools = self.mcp_tools.bridges().await;
+        let fresh = agent.register_dynamic_tools(tools).await;
+        // 差替换本身在 `crate::mcp_registrations`（纯逻辑 + 单测）：
+        // 这里只负责「取连接 → 注册 → 换批次并撤销消失的」编排。
+        crate::mcp_registrations::rotate(&self.mcp_registrations, fresh).await
     }
 
     /// 后台预热 MCP 连接（启动时延治理，1.0.1）。
@@ -1124,17 +1183,17 @@ impl AppState {
             tracing::info!("MCP 后台预热开始（不阻塞启动）");
 
             state.mcp_tools.sync(&servers).await;
-            let tools = state.mcp_tools.bridges().await;
-            if tools.is_empty() {
+            let agent = state.agent().await;
+            // 走差分应用：同名工具换代·原位替换，已从拓扑中消失的工具按句柄撤销
+            // （ADR-064）。因此重复预热是幂等的，不会累积残留工具。
+            let count = state.apply_mcp_tools(agent.as_ref()).await;
+            if count == 0 {
                 tracing::warn!(
                     elapsed_ms = started.elapsed().as_millis() as u64,
                     "MCP 后台预热结束：未取得任何工具（连接失败或服务端无工具）"
                 );
                 return;
             }
-            let count = tools.len();
-            let agent = state.agent().await;
-            agent.register_dynamic_tools(tools).await;
             tracing::info!(
                 tools = count,
                 elapsed_ms = started.elapsed().as_millis() as u64,

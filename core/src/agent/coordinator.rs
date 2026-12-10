@@ -195,10 +195,13 @@ pub trait AgentCoordinator: Send + Sync {
 
     /// 运行时注册动态工具（server 层在 agent 构建后追加工具，如 schedule_task）。
     /// 默认空实现（无工具装配的适配器/测试替身直接继承）。
+    ///
+    /// 返回每个工具的注册句柄；默认实现不注册任何工具，返回空列表。
     async fn register_dynamic_tools(
         &self,
         _tools: Vec<Arc<dyn crate::agent::DynamicToolExecutor>>,
-    ) {
+    ) -> Vec<crate::agent::ToolRegistration> {
+        Vec::new()
     }
 
     /// 工具执行上下文快照（装配层构造插件工具用；ADR-049 期 1）。
@@ -556,7 +559,10 @@ impl AgentCoordinator for Agent {
         self.agent_loop.tool_registry().definitions().await
     }
 
-    async fn register_dynamic_tools(&self, tools: Vec<Arc<dyn crate::agent::DynamicToolExecutor>>) {
+    async fn register_dynamic_tools(
+        &self,
+        tools: Vec<Arc<dyn crate::agent::DynamicToolExecutor>>,
+    ) -> Vec<crate::agent::ToolRegistration> {
         self.register_dynamic_tools(tools).await
     }
 

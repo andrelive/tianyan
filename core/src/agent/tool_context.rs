@@ -311,7 +311,7 @@ impl ToolContext {
                 (Some(pref.provider.clone()), pref.model.clone())
             }
         };
-        lookup_model_capabilities(config, provider.as_deref(), &model)
+        lookup_model_capabilities(config.as_ref(), provider.as_deref(), &model)
     }
 }
 

@@ -50,15 +50,15 @@ async fn main() {
         tianyan::config::WebConfig::default(),
     );
     for tool in tianyan_assembly::plugin_factory()(&ctx, services) {
-        registry.register_dynamic_tool(tool).await;
+        let _ = registry.register_dynamic_tool(tool).await;
     }
 
     // 组件工具：一次性通道装配（只为取 definition，不执行任何操作）。
     let (req_tx, _req_rx) = tokio::sync::mpsc::channel(1);
-    registry
+    let _ = registry
         .register_dynamic_tool(Arc::new(ScheduleTaskTool::new(req_tx.clone())))
         .await;
-    registry
+    let _ = registry
         .register_dynamic_tool(Arc::new(UpdateScheduledTaskTool::new(req_tx)))
         .await;
 

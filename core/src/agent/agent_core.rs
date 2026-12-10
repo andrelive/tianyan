@@ -548,6 +548,10 @@ impl Agent {
     ) -> Vec<Message> {
         // 会话历史 + 前缀 + 会话定位（与用户轮共用组装；无用户消息注入）
         let mut messages = self.assemble_context(state, "").await;
+        // 唤醒轮**不是续写**：剥离历史末条 assistant 的 reasoning，否则模型会把
+        // 「上一轮 reasoning + 上一轮正文 + 唤醒提示」当成未完成文本继续写
+        // （ADR-066；症状见 `strip_last_assistant_reasoning` 文档）。
+        strip_last_assistant_reasoning(&mut messages);
 
         // 感知任务状态：任一**本会话、近期**后台任务/命令失败 → 失败场景
         let now_ms = chrono::Utc::now().timestamp_millis();
@@ -653,13 +657,24 @@ impl Agent {
     ///
     /// 由 server 层在 Agent 构建后注入：配置中的 MCP 服务器工具经
     /// 桥接注册后，对 LLM 可见并可执行（与内置工具同等地位）。
-    pub async fn register_dynamic_tools(&self, tools: Vec<Arc<dyn DynamicToolExecutor>>) {
+    /// # Returns
+    /// 每个工具的注册句柄（[`crate::agent::ToolRegistration`]）。装配期一次性注入的
+    /// 调用方可以 `let _ =` 丢弃——句柄随 agent 一同失效，无需单独回收；
+    /// 需要**运行期移除/换代**的调用方必须保存句柄，撤销时用它做身份校验。
+    pub async fn register_dynamic_tools(
+        &self,
+        tools: Vec<Arc<dyn DynamicToolExecutor>>,
+    ) -> Vec<crate::agent::ToolRegistration> {
+        let mut registrations = Vec::with_capacity(tools.len());
         for tool in tools {
-            self.agent_loop
-                .tool_registry()
-                .register_dynamic_tool(tool)
-                .await;
+            registrations.push(
+                self.agent_loop
+                    .tool_registry()
+                    .register_dynamic_tool(tool)
+                    .await,
+            );
         }
+        registrations
     }
 
     /// 工具执行上下文快照（**装配层构造插件工具用**；ADR-049 期 1）。
@@ -1994,9 +2009,82 @@ impl crate::executor::CommandWaker for CommandWakeAdapter {
     }
 }
 
+/// 唤醒轮：剥离历史中**最后一条** assistant 消息的 `reasoning_content`（ADR-066）。
+///
+/// # 为什么只在这里做
+///
+/// 天演把 `reasoning_content` 回传（`model-provider-notes`：provider 续写需要它），
+/// **用户轮**依赖这份连续性，不能动。但唤醒轮**不是续写**——它是「收到后台通知后
+/// 新起一轮处理」。输入尾部形如 assistant(reasoning + 正文) + system(唤醒提示)，
+/// 模型很容易把这一整段当成未完成的文本继续写下去。
+///
+/// # 实测症状（2026-12-10，session-18efd616f0c09938 seq=320）
+///
+/// 唤醒轮产出的那条 assistant 消息里出现了：上一轮的 reasoning（"两个都在跑。等通知…"）、
+/// 上一轮的正文，以及下一条消息的角色标记 + 通知全文。Markdown 吞掉单换行后两者粘连，
+/// 用户看到的就是"渲染错乱"。全库统计：assistant 正文引用后台通知是常态（56 条 / 10 个
+/// 会话），但带角色标记前缀的只有 1 例——模型偶发的续写/标记泄漏，不是确定性的文本拼接。
+///
+/// # Returns
+/// 是否真的剥掉了内容（供日志与测试断言）。
+fn strip_last_assistant_reasoning(messages: &mut [Message]) -> bool {
+    for msg in messages.iter_mut().rev() {
+        if msg.role == MessageRole::Assistant {
+            return msg.reasoning_content.take().is_some();
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// 唤醒轮剥离上一轮 reasoning（ADR-066）：只清最后一条 assistant，更早的与唤醒
+    /// 提示都不受影响；幂等（已剥过返回 `false`）。
+    #[test]
+    fn strip_last_assistant_reasoning_only_touches_last_assistant() {
+        let mut older = Message::system("更早的正文");
+        older.role = MessageRole::Assistant;
+        older.reasoning_content = Some("更早的思考".to_string());
+
+        let mut last = Message::system("上一轮正文");
+        last.role = MessageRole::Assistant;
+        last.reasoning_content = Some("两个都在跑。等通知。".to_string());
+
+        let mut messages = vec![older, last, Message::system("[后台命令完成] cmd_104")];
+
+        assert!(
+            strip_last_assistant_reasoning(&mut messages),
+            "应剥掉最后一条 assistant 的 reasoning"
+        );
+        assert_eq!(
+            messages[1].reasoning_content, None,
+            "最后一条 assistant 的 reasoning 必须清空（否则模型续写重放）"
+        );
+        assert_eq!(
+            messages[0].reasoning_content.as_deref(),
+            Some("更早的思考"),
+            "更早的 assistant 不受影响（只动最后一条）"
+        );
+        assert_eq!(
+            messages[2].content, "[后台命令完成] cmd_104",
+            "唤醒提示不得被改动"
+        );
+        assert!(
+            !strip_last_assistant_reasoning(&mut messages),
+            "已剥过再调应返回 false（幂等）"
+        );
+    }
+
+    /// 没有 assistant 时不动任何东西（唤醒轮首轮 / 纯通知场景）。
+    #[test]
+    fn strip_last_assistant_reasoning_is_noop_without_assistant() {
+        let mut messages = vec![Message::system("前缀"), Message::user("问题")];
+        assert!(!strip_last_assistant_reasoning(&mut messages));
+        assert_eq!(messages[0].content, "前缀");
+        assert_eq!(messages[1].content, "问题");
+    }
+
     use crate::agent::session_state::SessionState;
     use crate::common::error::TianyanError;
     use crate::common::types::{InjectableContext, MessageRole};

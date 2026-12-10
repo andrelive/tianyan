@@ -224,8 +224,12 @@ impl AgentBuilderFactory {
             .build()
             .map_err(|e| TianyanError::Custom(format!("内部错误：Agent 构建失败：{}", e)))?;
 
-        // 注入动态工具（如 MCP 工具桥接）——失败仅告警，不阻塞 Agent 启动
-        agent.register_dynamic_tools(dynamic_tools).await;
+        // 注入动态工具（如 MCP 工具桥接）——失败仅告警，不阻塞 Agent 启动。
+        //
+        // 丢弃注册句柄：装配期一次性注入，句柄随本 agent 一同失效（工具表随之销毁），
+        // 无需单独回收。运行期移除/换代（MCP 配置差分）是 P1 reconcile 的职责，
+        // 届时在此保存句柄——现在不预留字段（不为"未来可能需要"引入抽象）。
+        let _ = agent.register_dynamic_tools(dynamic_tools).await;
 
         // ADR-013：注册任务唤醒器（Weak 自引用转发器 → Agent::process_wake）。
         // 后台任务全部完成/失败时自动触发主 agent 新一轮生成。

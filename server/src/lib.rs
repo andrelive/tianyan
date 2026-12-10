@@ -27,11 +27,15 @@ pub mod agent_builder;
 pub mod api;
 /// 装配扩展点（ADR-049：插件工具清单 + 向量存储工厂）。
 pub mod assembly;
+/// 配置差异判定（ADR-064 §4.3：仅 `[mcp]` 段变化 ⇒ 不重建 agent）。
+pub mod config_diff;
 /// 嵌入用量入账（usage_logs）。
 pub mod embedding_usage;
 pub mod event_push;
 pub mod evolution_executor;
 pub mod mcp_bridge;
+/// MCP 工具注册凭证的差替换（ADR-064 差分撤销；从 `AppState` 抽出以便单测）。
+mod mcp_registrations;
 pub mod migration;
 mod model_services;
 pub mod notification;
@@ -802,7 +806,7 @@ async fn start_server_inner(
             //
             // `todo` / `goal` 已迁至 `plugins/tools-todo`（ADR-049 期 1），
             // 由插件清单在 `create_app_inner` 里注册——server 库不依赖插件 crate。
-            state
+            let _ = state
                 .agent_lock()
                 .read()
                 .await
