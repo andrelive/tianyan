@@ -298,6 +298,21 @@ impl ClientApp {
     /// 把后者显示成 default 等于替用户断言了一个他不一定选过的事实
     /// （实测反馈：冷启动打开设了 `max` 的会话，先显示 default 再跳成 max）。
     pub(crate) fn thinking_label(&self) -> String {
+        // 空会话（还没创建会话记录）没有服务端值可等：`thinking == None` 就是**确定的**
+        // default，不存在「未加载」。只有「已选中某个会话、`GET /sessions/{id}/model`
+        // 还在路上」才该显示「…」——那条判据（1.2.17）针对的是「冷启动打开设了 max
+        // 的会话先显示 default 再跳成 max」，与空会话无关。
+        //
+        // 漏掉这个分支的后果：应用启动直接进入的空会话不经过 `start_new_session`，
+        // `thinking_loaded` 一直是默认的 `false`，于是**不管选哪个档位都显示「…」**
+        // （用户实测）。
+        if self.current_session.is_none() {
+            return self
+                .data()
+                .thinking
+                .clone()
+                .unwrap_or_else(|| "default".to_string());
+        }
         if !self.data().thinking_loaded {
             return "…".to_string();
         }
@@ -314,6 +329,11 @@ impl ClientApp {
         self.thinking_menu_open = false;
         self.model_menu_open = false;
         self.data_mut().thinking = effort.clone();
+        // 用户**显式选择**即权威值：「未知」只该存在于「还没选、也还没从服务端
+        // 读到」的那段时间。选择动作本身就把这段时间结束了 —— 若等加载路径来收敛，
+        // 空会话（没有 `load_session_model` 可跑）会一直卡在「…」，用户会以为
+        // 自己的选择没生效。
+        self.data_mut().thinking_loaded = true;
         let Some(sid) = self.current_session.clone() else {
             cx.notify();
             return;

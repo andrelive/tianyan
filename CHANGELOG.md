@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.4] - 2026-12-10
+
+### Fixed
+- **空会话里思考强度永远显示「…」**：`thinking_loaded` 是「当前显示的值是否已确认」，
+  只为两种情况置真——`load_session_model` 的回调（**要求有会话 id**）、以及
+  `start_new_session` 里的 `current_session.is_none()` 分支。而应用启动直接进入的空会话
+  **两条路都不走**：`SessionData::default()` 的 `thinking_loaded` 是 `false`，选择器于是
+  一直停在「…」；`select_thinking` 只写了 `thinking`、没动 `thinking_loaded`，所以
+  「不管选哪个档位都显示三个点」（用户实测）。
+  两处修：① `thinking_label` 对**空会话**直接用本地值——没有会话记录就没有服务端值可等，
+  `thinking == None` 就是确定的 default，不存在「未加载」（1.2.17 那条「不能把未知压成
+  default」针对的是「已选中会话、请求在飞」，与空会话无关）；② `select_thinking` 里
+  用户**显式选择**即置 `thinking_loaded = true`——「未知」只该存在于「还没选、也还没从
+  服务端读到」的那段时间，选择动作本身就把这段时间结束了。
+
 ## [1.3.3] - 2026-12-10
 
 ### Added
