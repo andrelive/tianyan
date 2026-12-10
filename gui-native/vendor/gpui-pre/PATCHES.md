@@ -76,6 +76,15 @@ patch 只保证「引擎不主动改坏位置」。应用层按 `gpui_component:
 
 - **跟随判定只有引擎一份**：`follows_tail() = is_following_tail()`；
   `msg_scrolled_up` 退化为 park / restore 与自动化 `/state` 的旁路值；
+- **切回定位的判据只依赖引擎跟随状态**（2026-12-10）：
+  `restore_is_exact = !followed_tail_at_park`。曾用过的两个旁路输入都已从签名里删掉：
+  `anchor_offset > 0` 在 0.3.15 的贴底表示下恒真（0.3.15 贴底锚点是归一化后的具体项）；
+  `msg_scrolled_up` 只由 `scroll()` 的滚动回调更新，**滚动条拖动**
+  （`set_offset_from_scrollbar`）与 `scroll_by()` 都不经过那条路。两者同时为假时
+  ——「视口顶恰好对齐某条消息的顶部，偏移 == 0」——判据会把「上滚看历史」读成
+  「贴底」，切回跳到会话最底部（往往正是最后一条长输出的中下部），且该状态会
+  自我延续（恢复值本身是 0 ⇒ 下次 park 又存 0）。用户原话：「切回来位置在长输出
+  中间附近，不能 100% 复现」。
 - `scroll_to_end_if_following`：只在引擎处于跟随态时贴底；
 - `restore_view_state` 复用快照 `ListState`；**不再** `measure_all()` /
   `remeasure_all()`、**不再**给未测量项设估值，`overdraw` 400px（官方值）。
@@ -86,7 +95,7 @@ patch 只保证「引擎不主动改坏位置」。应用层按 `gpui_component:
    解包替换本目录（**保留本文件**）。
 2. 与旧版逐文件 diff（`src/elements/list.rs` 是唯一有 patch 的文件）。
 3. 把 **4 个 marker** 逐条平移到新版。上游可能又吸收了若干 —— 用 `scroll-probe`
-   的 7 条用例判定：**删掉某处 patch 后 7 条仍全绿** 才允许退役。
+   的 13 条用例判定：**删掉某处 patch 后 13 条仍全绿** 才允许退役。
    `cargo test --manifest-path gui-native\scroll-probe\Cargo.toml`
 4. 跑行为自测（顺序无关，全部通过才算同步完成）：
    - 切回一个**上滚过**的会话：位置不跳、不贴底、不闪
@@ -100,7 +109,7 @@ patch 只保证「引擎不主动改坏位置」。应用层按 `gpui_component:
    - 首次打开会话：不闪（首帧不落到「总高 − overdraw」）
    - 流式输出中上滚：不被拽回底部；回到底部后继续跟随
 5. 门禁：`cargo fmt --check` / `cargo clippy -- -D warnings` / `cargo test`
-   （gui-native 157 个单测）+ `scroll-probe` 11 条 + 一次 `build-msi.ps1` 出包冒烟。
+   （gui-native 157 个单测）+ `scroll-probe` 13 条 + 一次 `build-msi.ps1` 出包冒烟。
 
 **漏同步的后果是静默的**：编译照过、测试照绿（单测覆盖不到滚动引擎内部），
 只有用户切回会话时才表现为「又跳了」。

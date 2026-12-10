@@ -190,8 +190,12 @@ impl DualLayerRetriever {
     ) -> Result<Vec<RetrievalResult>> {
         let results = self.vfs.search(query, top_k, namespace).await?;
 
-        // 系统/运维路径不作为检索结果：归档/评审/运维子域不得复活注入上下文
-        // （存量向量兜底过滤——新增由摘要与索引采集侧拦截）
+        // 系统/运维路径不作为检索结果：归档/评审/运维子域不得复活注入上下文。
+        //
+        // **主过滤已下推到向量库**（`system_paths::excluded_uri_prefixes()` →
+        // LanceDB `only_if`，ADR-001「系统/归档路径排除同样下推」）——下推是必须
+        // 的：归档条目的向量仍在库里，若只在取回 top_k 之后剔除，它们占掉的正是
+        // 活跃条目的名额。这里保留一层内存兜底，覆盖「后端未实现下推」与历史数据。
         let mut results: Vec<RetrievalResult> = results
             .into_iter()
             .filter(|sr| !system_paths::is_system_path(&sr.uri))

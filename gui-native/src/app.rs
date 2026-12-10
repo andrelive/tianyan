@@ -825,8 +825,15 @@ impl ClientApp {
                     }
                 }
             }
+            // 列表空着（`item_count == 0`）时「保护正在展示的流式内容」没有意义：
+            // 屏幕上本来就没有任何内容可保护，而保护分支会一直跳过 splice —— 列表
+            // 就永远停在 0 项。这个状态确实会被制造出来：`open_session` 的 Miss 分支
+            // 会把 `msg_list_state` 换成 0 项列表（重复点击同一会话的旧路径就是这么
+            // 触发的，用户实测「点两下会话 → 空白，点输入框又恢复」）。宁可让这条
+            // 快照帧重建列表，也不要把「保护」用在一个空列表上。
             let protect_inflight = (self.busy() || self.running_sessions.contains(&sid))
-                && !self.data().messages.is_empty();
+                && !self.data().messages.is_empty()
+                && self.msg_list_state.item_count() > 0;
             if !protect_inflight {
                 // **保留阅读位置**：快照会把窗口整表替换，但用户可能正滚在历史里。
                 //

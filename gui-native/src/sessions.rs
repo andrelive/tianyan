@@ -68,12 +68,22 @@ pub(crate) fn projection_usable(
 /// 把贴底改成归一化后的具体项（`(11, 1860px)`，偏移必然 > 0）——判据于是把
 /// 「在底部」读成「在上滚」，走像素精确恢复：切走期间最后几条长高多少，切回就偏
 /// 多少（实测 200px）。贴底必须由引擎状态判定，不能用偏移数值反推。
-pub(crate) fn restore_is_exact(
-    followed_tail_at_park: bool,
-    scrolled_up_at_park: bool,
-    anchor_offset: gpui_kit::Pixels,
-) -> bool {
-    !followed_tail_at_park && (scrolled_up_at_park || anchor_offset > px(0.))
+///
+/// ⚠️ 修订（2026-12-10）：判据进一步收敛到**只留引擎状态**，去掉另两个旁路输入。
+///
+/// 触发这次的现场：用户切回会话，位置落在「长输出中间附近」而不是离开处，且
+/// **不能 100% 复现**。链条是
+/// `msg_scrolled_up`（应用层旁路标志）**只由 `scroll()` 的滚动回调更新** ——
+/// 滚动条拖动（`set_offset_from_scrollbar`）与 `scroll_by()` 都不经过那条路；
+/// 而「视口顶恰好对齐某条消息顶部」时 `anchor_offset == 0`，两个条件同时为假，
+/// 判据于是宣布「他没上滚过」→ 走 `scroll_to_end()` → 贴到会话最底部，而那里
+/// 往往正是最后一条长输出的中下部。
+///
+/// 偏移恰好为 0 在真实使用里不罕见：拖动滚动条、`scroll_to_reveal_item`、
+/// 以及**上一次恢复本身就是偏移 0**（于是每次切走都存 0，每次切回都贴底，
+/// 表现为「越切越靠下」）。判据每多依赖一个旁路状态，就多一次静默回归。
+pub(crate) fn restore_is_exact(followed_tail_at_park: bool) -> bool {
+    !followed_tail_at_park
 }
 /// 在 **parked 快照**上删掉锚点消息及其后（服务端回退已生效，但前端当时已切走）。
 ///
@@ -388,7 +398,6 @@ impl ClientApp {
         // `new_msg_list_state(0, …)` —— 它内部会 `scrolled_up.set(false)`（新列表
         // 一律贴底）。字段顺序若写成「先 replace 再读」，读到的就是已经被清掉的
         // false，于是"用户滚离过底部"这个事实在 park 时就被抹掉，切回必然贴底。
-        let msg_scrolled_up_at_park = self.msg_scrolled_up.get();
         // park 那一刻引擎的贴底状态 —— `restore_view_state` 的唯一权威判据
         // （见 `restore_is_exact`）。同样必须在下面 `mem::replace` **之前**取：
         // 换进来的是一个全新列表（`new_msg_list_state`），它没有「用户在哪」的信息。
@@ -406,7 +415,6 @@ impl ClientApp {
                     self.last_viewport_h,
                 ),
             )),
-            msg_scrolled_up: msg_scrolled_up_at_park,
             followed_tail: msg_followed_tail,
             composer_images: std::mem::take(&mut self.composer_images),
         };
@@ -519,9 +527,6 @@ impl ClientApp {
             self.data().messages.len()
         );
         // 消息数据不在这里搬：它一直留在 `session_state` 那个槽里（切走时没被搬走）
-        // 意图先落定：恢复锚点**不改变**「用户滚离过底部」这个事实，所以取快照里
-        // 存的值，而不是下面那句按 `item_ix` 反推。
-        let scrolled_up_at_park = snap.msg_scrolled_up;
         // park 那一刻是否贴底跟随（引擎状态，唯一权威；判据见 `restore_is_exact`）。
         // 必须在下面把 `snap` 拆开之前取 —— `snap.msg_list_state` 会被 `match` 移走。
         let followed_tail_at_park = snap.followed_tail;
@@ -530,13 +535,12 @@ impl ClientApp {
         let restored_ix = anchor_seq
             .and_then(|seq| self.data().messages.iter().position(|m| m.seq == seq))
             .or_else(|| anchor_ix.filter(|ix| *ix < self.data().messages.len()));
-        // 「要不要精确恢复位置」：**贴底一律不精确恢复**，非贴底才看「是否上滚过 /
-        // 视口顶部是否落在某条消息内部」（判据与理由见 `restore_is_exact`）。
+        // 「要不要精确恢复位置」：**贴底一律不精确恢复，其余一律精确恢复**。
+        // 只看引擎的跟随状态一条（判据与两次静默回归的缘由见 `restore_is_exact`）。
         //
         // 精确恢复的代价是这一次不再自动跟底（`scroll_to` 会 `stop_following`），
         // 但那正是「保持我离开时看的东西」的语义；要继续看最新，滚到底即可。
-        let restore_exact =
-            restore_is_exact(followed_tail_at_park, scrolled_up_at_park, anchor_offset);
+        let restore_exact = restore_is_exact(followed_tail_at_park);
         // ⚠️ **复用**快照里那个 `ListState`，不要新建。
         //
         // 这是「上滚一屏后切回必贴底」的根因所在，也是唯一不需要任何补帧动作的修法。
@@ -812,14 +816,27 @@ impl ClientApp {
         mut window: Option<&mut Window>,
         cx: &mut Context<Self>,
     ) {
-        // 切换前先存当前会话的草稿（写了一半的 prompt 不能因为点另一个会话就没了）
-        // + park 视图状态（滚动位置 / 折叠 / 分页游标 / 面板）
-        if self.current_session.as_deref() != Some(id.as_str()) {
-            self.park_input();
-            self.park_view_state();
-            // 针对具体会话的弹窗不能跟着切过去（否则会误删上一个会话）
-            self.dismiss_session_scoped_dialogs();
+        // 重复点击**当前会话**是幂等的：什么都不该重建。
+        //
+        // 没有这行早退时，「点两下同一个会话」会掉进 `restore_view_state` 的 Miss 分支
+        // ——同一会话切过来时快照已被 `parked.remove` 取走，自然取不到——于是
+        // `reset_view_state()` 把 `msg_list_state` 换成 **0 项**列表；紧随其后的服务端
+        // 快照帧又被 `apply_snapshot` 的 `protect_inflight`（流式中且消息非空）跳过
+        // splice，消息区就一直空白。用户侧表现：「重复点会话就空白了，再点输入框
+        // 又恢复」（恢复是因为下一次快照帧恰好落到非保护分支）。
+        //
+        // 幂等也符合交互直觉：点已选中的行不该有任何副作用（滚动位置、折叠态、
+        // 分页游标、输入框草稿都不该被重置）。
+        if self.current_session.as_deref() == Some(id.as_str()) {
+            return;
         }
+        // 切换前先存当前会话的草稿（写了一半的 prompt 不能因为点另一个会话就没了）
+        // + park 视图状态（滚动位置 / 折叠 / 分页游标 / 面板）。
+        // 到这里一定是**切到不同会话**（同一会话已在函数开头早退）。
+        self.park_input();
+        self.park_view_state();
+        // 针对具体会话的弹窗不能跟着切过去（否则会误删上一个会话）
+        self.dismiss_session_scoped_dialogs();
         self.current_session = Some(id.clone());
         // 订阅用的 id 副本：下面 `load_messages(id, …)` 会把 `id` move 走
         let sid_for_subscribe = id.clone();
@@ -1684,33 +1701,29 @@ mod projection_tests {
 
     /// 贴底（引擎跟随）park：偏移 > 0 是引擎的正常表示，**不得**据此精确恢复。
     ///
-    /// 判别力：这条用例在旧判据下必红（旧实现返回 `true`，实测切回偏 200px）。
+    /// 判别力：这条用例在「偏移 > 0 ⇒ 上滚过」的旧判据下必红（实测切回偏 200px）。
     #[test]
     fn pinned_bottom_park_never_restores_exactly() {
         assert!(
-            !restore_is_exact(true, false, px(1860.)),
+            !restore_is_exact(true),
             "贴底时偏移>0 是 0.3.15 正常的贴底表示，据此精确恢复会让「在底部」\
              切回后偏「切走期间内容增长量」（实测 200px）"
         );
     }
 
-    /// 用户确实上滚过（非贴底）→ 精确恢复到原处。
+    /// 非贴底一律精确恢复：**包括视口顶恰好对齐消息边界（偏移 == 0）**。
+    ///
+    /// 后者是本次修复的判别点：旧判据 `scrolled_up || offset > 0` 在
+    /// 「偏移 0 且旁路标志未更新」时返回 false → `scroll_to_end()` → 切回贴到
+    /// 会话底部（往往正是最后一条长输出的中下部）。偏移 0 不罕见：拖滚动条、
+    /// `scroll_to_reveal_item`、以及「上次恢复本身就是 0」都会停在这里。
     #[test]
-    fn scrolled_up_park_restores_exactly() {
-        assert!(restore_is_exact(false, true, px(0.)));
-    }
-
-    /// 非贴底、未上滚、视口顶部落在长消息**内部** → 精确恢复（否则只带 `seq`
-    /// 会把视口钉到该消息顶部，切回整体上移 —— 2026-11-24 修的那条）。
-    #[test]
-    fn long_message_interior_park_restores_exactly() {
-        assert!(restore_is_exact(false, false, px(1860.)));
-    }
-
-    /// 非贴底、未上滚、视口顶对齐消息边界 → 与「贴底」等价，走 `scroll_to_end`。
-    #[test]
-    fn boundary_aligned_park_falls_back_to_bottom() {
-        assert!(!restore_is_exact(false, false, px(0.)));
+    fn boundary_aligned_park_restores_exactly() {
+        assert!(
+            restore_is_exact(false),
+            "非跟随态下偏移 0 是「视口顶对齐消息边界」的正常表示，\
+             判成贴底会让切回跳到会话最底部"
+        );
     }
 
     /// `restore_view_state` 的返回值三分：无快照 = Miss，有快照但投影不可用 = Stale。

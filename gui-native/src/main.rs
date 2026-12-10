@@ -808,14 +808,6 @@ pub(crate) struct SessionSnapshot {
     // ── 会话语义：消息主屏的**视图**部分（数据在 `SessionData`）──
     /// 虚拟列表状态：滚动位置 + 每项测量缓存（见上面的 `mem::replace` 说明）
     pub(crate) msg_list_state: Option<GpuiListState>,
-    /// 「用户已经滚离底部」这个**意图**，随会话一起存。
-    ///
-    /// 不能等恢复时再用 `item_ix + 1 < len` 推导：视口顶部落在**最后一条长消息
-    /// 内部**时（工具卡片密集的会话，单条几千 px），`item_ix` 恰好是 `len-1`，
-    /// 推导结果说「你在底部」——于是切回后任何跟随逻辑都名正言顺地贴底。
-    /// 意图是用户行为的结果（`scroll` handler 里按 `visible_range` 判定），
-    /// 存下来才是真的。见 `restore_view_state`。
-    pub(crate) msg_scrolled_up: bool,
     /// park 那一刻**引擎**是否处于「贴底跟随」（`ListState::is_following_tail`）。
     ///
     /// 这是「用户离开时在底部」的唯一权威判据，`restore_view_state` 据此决定

@@ -136,6 +136,41 @@ pub mod system_paths {
             .iter()
             .any(|sub| super::path_starts_with(&path, sub))
     }
+
+    /// 系统/运维路径的 URI 前缀清单（[`is_system_path`] 的**字符串形态**）。
+    ///
+    /// 检索不能只在取回 top-k **之后**逐条调用 [`is_system_path`] 过滤：那样
+    /// 归档条目已经占掉名额（每列只取 top_k 行，滤掉几条就少几条），表现为
+    /// 「库里明明有内容，检索却返回空」。因此把同一判定物化成前缀清单，交给
+    /// 向量后端**下推**成 SQL 过滤（在 ANN 之前筛行）。
+    ///
+    /// 与 [`is_system_path`] 同源：前缀全部由同一组 `*_SUBDIRS` 派生，不另立
+    /// 第二份清单；两者一致性由本模块单测锁定（新增子域只改一处）。
+    pub fn excluded_uri_prefixes() -> &'static [String] {
+        static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+        CACHE.get_or_init(|| {
+            let mut prefixes = Vec::new();
+            for (namespace, subdirs) in [
+                (super::ContextNamespace::Agent, AGENT_SUBDIRS),
+                (super::ContextNamespace::Skill, SKILL_SUBDIRS),
+                (super::ContextNamespace::User, USER_SUBDIRS),
+                (
+                    super::ContextNamespace::Memory,
+                    super::memory_paths::OPERATIONAL_SUBDIRS,
+                ),
+            ] {
+                for sub in subdirs {
+                    prefixes.push(format!(
+                        "{}://{}/{}/",
+                        super::TIANYAN_URI_SCHEME,
+                        namespace.dir_name(),
+                        sub.join("/")
+                    ));
+                }
+            }
+            prefixes
+        })
+    }
 }
 
 /// 用于标识上下文条目的 Tianyan URI。
@@ -490,6 +525,71 @@ mod tests {
                 system_paths::is_system_path(&uri),
                 expected,
                 "uri={uri_str}"
+            );
+        }
+    }
+
+    /// 检索下推用的前缀清单必须与 `is_system_path` **等价**。
+    ///
+    /// 两者一旦漂移就是静默故障：清单漏一条 → 归档内容被重新检索回上下文
+    /// （「删了又出现」）；清单多一条 → 活跃内容被从检索里吞掉（表现为
+    /// 「明明有这条，却检索不到」）。所以按「前缀→子路径必判系统路径」+
+    /// 「活跃路径不被任何前缀命中」+「归档路径必须被某前缀命中」三向锁定。
+    #[test]
+    fn test_excluded_prefixes_match_is_system_path() {
+        let prefixes = system_paths::excluded_uri_prefixes();
+        assert!(
+            !prefixes.is_empty(),
+            "前缀清单不得为空（空清单会让下推退化成不过滤）"
+        );
+        // ① 每条前缀本身都必须是系统路径域：拼一个子条目验证。
+        for prefix in prefixes {
+            let child = format!("{prefix}probe-entry");
+            let uri = TianyanUri::parse(&child).unwrap();
+            assert!(
+                system_paths::is_system_path(&uri),
+                "前缀与判定漂移（该前缀不在系统路径域内）：{prefix}"
+            );
+        }
+        // ② 活跃路径不得被任何前缀命中（防误伤，含相似前缀）。
+        let active = [
+            "tianyan://agent/learned/rule-1",
+            "tianyan://agent/roles/reviewer",
+            "tianyan://skill/learned/tianyan-release-build",
+            "tianyan://memory/facts/evo-1789280062",
+            "tianyan://memory/events/decisions/evo-1789280062",
+            "tianyan://user/preferences/evo-x",
+            "tianyan://user/entities/project-digital-brain",
+            "tianyan://knowledge/docs/api.md",
+            "tianyan://agent/roles/_archive_notes/x",
+            "tianyan://skill/_reviews_notes/x",
+            "tianyan://agent/learned/archive_notes/x",
+            "tianyan://user/archive_notes/x",
+            "tianyan://memory/archive_notes/x",
+            "tianyan://memory/events/extraction_state_notes",
+        ];
+        for uri_str in active {
+            assert!(
+                !prefixes.iter().any(|p| uri_str.starts_with(p.as_str())),
+                "活跃路径被前缀误伤：{uri_str}"
+            );
+        }
+        // ③ 归档路径必须被某条前缀命中（漏一条 = 归档条目重新占检索名额）。
+        let retired = [
+            "tianyan://memory/archive/old-entry",
+            "tianyan://memory/events/evolution_reports/r.md",
+            "tianyan://memory/events/task_states/s.json",
+            "tianyan://agent/_archive/learned/old-rule",
+            "tianyan://agent/roles/_archive/retired-role",
+            "tianyan://agent/learned/archive/stale-rule",
+            "tianyan://skill/_archive/old-skill",
+            "tianyan://skill/_reviews/tianyan-release-build.jsonl",
+            "tianyan://user/archive/1786779936",
+        ];
+        for uri_str in retired {
+            assert!(
+                prefixes.iter().any(|p| uri_str.starts_with(p.as_str())),
+                "归档路径未被前缀覆盖：{uri_str}"
             );
         }
     }

@@ -42,6 +42,13 @@
 - **命名空间过滤必须下推**：`search(_, _, Some(ns))` 的 `namespace` 过滤要在
   DB 层（`only_if`，`prefilter` 默认开），不能取回 top-k 后再内存筛 —— 全局
   top-k 被别的命名空间占满时，过滤后一条不剩（知识检索恒空的真因）。
+- **系统/归档路径排除同样下推**：归档是 `move_entry` 搬迁——内容与向量一起搬到
+  `archive/`，**向量仍在库里**；只在取回 top-k 后 `is_system_path` 剔除，就等于
+  让归档条目占名额（`agent/learned` 实测 806 条里约 677 条在归档区，活跃条目被饿死）。
+  判定经 `system_paths::excluded_uri_prefixes()` 物化为前缀清单（与
+  `is_system_path` 同源，单测锁定一致性），由
+  `VectorStorage::search_abstract_and_overview_excluding` 下推到 `only_if`；
+  出口侧的过滤只作兜底（后端换实现时不把退役内容注入上下文），不是主路径。
 
 ## 禁止模式清单
 

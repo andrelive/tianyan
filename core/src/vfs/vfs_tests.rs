@@ -276,6 +276,72 @@ async fn test_update_summary_vectors_delegates_to_index_entry() {
     let _ = VectorType::Abstract;
 }
 
+/// 检索的系统/归档路径排除必须由 VFS **传下去**（下推到向量后端）。
+///
+/// 端到端判别：库里放 2 条归档 + 1 条活跃，`search` 只应返回 1 条。
+/// 若 `vfs_impl::search` 忘了传 `system_paths::excluded_uri_prefixes()`（传空
+/// 切片），归档条目会被原样返回——那条路径一旦回到上层，就同时造成「归档
+/// 占检索名额」与「退役内容复活注入」两个后果。
+#[tokio::test]
+async fn test_search_excludes_system_paths() {
+    use std::sync::Arc;
+    use tempfile::tempdir;
+
+    use crate::common::types::EntryMetadata;
+    use crate::config::StorageConfig;
+    use crate::test_utils::{InMemoryVectorStorage, MockEmbeddingService};
+    use crate::vfs::backend::LocalFileBackend;
+    use crate::vfs::types::VectorPoint;
+    use crate::vfs::vector::VectorStorage;
+    use crate::vfs::CURRENT_SCHEMA_VERSION;
+
+    let dir = tempdir().unwrap();
+    let config = StorageConfig {
+        data_dir: dir.path().into(),
+        ..Default::default()
+    };
+    let storage = Arc::new(LocalFileBackend::new(config.clone()));
+    let vector_storage: Arc<dyn VectorStorage> = Arc::new(InMemoryVectorStorage::new());
+    let vfs = VirtualFileSystemImpl::new(storage, vector_storage.clone(), config)
+        .with_embedding_provider(Arc::new(MockEmbeddingService), "test-embedding");
+    vfs.initialize().await.unwrap();
+
+    let make_uri = |path: &[&str]| {
+        TianyanUri::new(
+            ContextNamespace::Agent,
+            path.iter().map(|s| s.to_string()).collect(),
+        )
+    };
+    let retired = [
+        make_uri(&["learned", "archive", "r1"]),
+        make_uri(&["_archive", "learned", "r2"]),
+    ];
+    let live = make_uri(&["learned", "r-live"]);
+    for uri in retired.iter().chain(std::iter::once(&live)) {
+        vector_storage
+            .upsert_point(&VectorPoint {
+                schema_version: CURRENT_SCHEMA_VERSION,
+                id: uri.to_point_id(),
+                abstract_vector: Some(vec![1.0f32; 8]),
+                overview_vector: Some(vec![1.0f32; 8]),
+                visual_vector: None,
+                payload: EntryMetadata::new(uri.clone(), "agent".to_string()),
+            })
+            .await
+            .unwrap();
+    }
+
+    let results = vfs.search("任意查询", 10, None).await.unwrap();
+    let uris: Vec<&str> = results.iter().map(|r| r.uri.as_str()).collect();
+    assert_eq!(
+        uris,
+        vec![live.as_str()],
+        "归档条目必须被排除（实际返回 {} 条：{:?}）——排除前缀没有从 VFS 传下去",
+        uris.len(),
+        uris
+    );
+}
+
 /// P1-36 回归：move_entry 入口校验 URI（此前不校验，非法 URI 直达后端）。
 #[tokio::test]
 async fn test_move_entry_validates_uri() {

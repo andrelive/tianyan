@@ -495,3 +495,173 @@ fn pinned_bottom_park_restore_stays_pinned(cx: &mut TestAppContext) {
         f32::from(total - px(540.) - top_px)
     );
 }
+
+// ─── 高元素（长输出 / 工具卡）下的上滚像素精确性 ─────────────────────────
+
+/// 与 `app` 同构的视图：项高由外部表给出，可含超长项。
+struct TallView {
+    state: ListState,
+    heights: Rc<Vec<f32>>,
+}
+
+impl Render for TallView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let heights = self.heights.clone();
+        list(self.state.clone(), move |ix, _, _| {
+            let h = heights.get(ix).copied().unwrap_or(100.);
+            div().h(px(h)).w_full().into_any()
+        })
+        .w_full()
+        .h_full()
+    }
+}
+
+/// 视口顶的**真实**像素位置：用真实项高换算，而不是引擎的累计估值。
+///
+/// 引擎内部用 `summary().height`（未测量项按 0 / hint 计）做换算；本函数用真值，
+/// 两者的差就是「落点错项」的可观测量。
+fn real_top_px(state: &ListState, heights: &[f32]) -> f32 {
+    let t = state.logical_scroll_top();
+    let mut p: f32 = t.offset_in_item.into();
+    for h in heights.iter().take(t.item_ix.min(heights.len())) {
+        p += h;
+    }
+    p
+}
+
+/// 用户上滚 60px（一格滚轮），视口顶必须恰好上移 60px —— **高元素散布时也一样**。
+///
+/// 故障形态：未测量项按 `px(0.)` 计入累计高度，`scroll()` 在「估值坐标」里做
+/// `像素 ⇄ item` 换算；一旦落点跨越尚未测量的项，视觉上就会跳过一大段。天演的
+/// 消息列表恰好是「短消息 + 长输出」混排（用户原话「全都和高元素有关」），
+/// 一条 3000px 的长输出与一条 100px 的短消息混在一起时，估值误差是 30 倍量级。
+#[gpui::test]
+fn scroll_up_steps_are_pixel_exact_with_tall_items(cx: &mut TestAppContext) {
+    let cx = cx.add_empty_window();
+    // 每 4 项一条 3000px 的长输出，其余 100px
+    let heights: Rc<Vec<f32>> = Rc::new(
+        (0..30)
+            .map(|i| if i % 4 == 0 { 3000.0 } else { 100.0 })
+            .collect(),
+    );
+    let state = ListState::new(30, gpui::ListAlignment::Top, px(OVERDRAW));
+    state.set_follow_mode(FollowMode::Tail);
+    let s = state.clone();
+    let hs = heights.clone();
+    let view = cx.update(|_, cx| {
+        cx.new(|_| TallView {
+            state: s,
+            heights: hs,
+        })
+    });
+    draw(cx, &view);
+    state.scroll_to_end();
+    draw(cx, &view);
+
+    let mut prev = real_top_px(&state, &heights);
+    // 40 × 60px = 2400px：**远超过**「视口 400 + overdraw 400」的已测量区，
+    // 必然滚进尚未渲染过的区域 —— 那里每项的高度在引擎里还是 0/hint。
+    for step in 0..40 {
+        state.scroll_by(px(-60.));
+        draw(cx, &view);
+        let cur = real_top_px(&state, &heights);
+        assert!(
+            (prev - cur - 60.).abs() <= 1.5,
+            "第 {step} 次上滚 60px 实际移动了 {:.1}px（prev={prev:.1} cur={cur:.1} top={:?}）",
+            prev - cur,
+            state.logical_scroll_top()
+        );
+        prev = cur;
+    }
+}
+
+/// 切回会话：锚点落在一条长输出内部，而切走期间它**变矮了**（思考块折叠 /
+/// 工具卡收起 / 内容被替换）——锚点**不得离开那条消息**。
+///
+/// 故障形态：`offset_in_item` 保存的是「视口顶在当时的项高里多深」；项变矮后它
+/// 可能超过新高度。此时布局的「向上填充」分支会重算锚点（`rendered_height -
+/// available_height`），一路走到内容填充满视口为止 —— 视口顶于是落到**前面很远
+/// 的某条消息**上。用户原话正是「在长输出中间附近，切回来位置不对」。
+///
+/// 期望语义：内容变矮时那个像素位置不存在了，但**用户至少该还看着这条消息**——
+/// 钳到该项内部（底部），而不是跳到会话更早处。
+#[gpui::test]
+fn restore_anchor_beyond_shrunk_tall_item_keeps_the_item(cx: &mut TestAppContext) {
+    let cx = cx.add_empty_window();
+    // 12 项：前 11 条 100px，末条 3000px（长输出）
+    let tall = Rc::new(Cell::new(3000.0f32));
+    let heights: Rc<Vec<f32>> = Rc::new(
+        (0..12)
+            .map(|i| if i == 11 { 0. } else { 100. })
+            .collect(),
+    );
+    let state = ListState::new(12, gpui::ListAlignment::Top, px(OVERDRAW));
+    state.set_follow_mode(FollowMode::Tail);
+    let s = state.clone();
+    let hs = heights.clone();
+    let tall_c = tall.clone();
+    let view = cx.update(|_, cx| {
+        cx.new(|_| DynView {
+            state: s,
+            heights: hs,
+            tall: tall_c,
+        })
+    });
+    draw(cx, &view);
+
+    // 用户停在末条内部 1500px 处
+    state.scroll_to(gpui::ListOffset {
+        item_ix: 11,
+        offset_in_item: px(1500.),
+    });
+    draw(cx, &view);
+    let park = state.logical_scroll_top();
+    assert_eq!(park.item_ix, 11, "前置条件：锚点应落在末条内部（{park:?}）");
+
+    // 切走期间末条变矮到 500px（思考块折叠）——offset 1500 现在超出项高
+    tall.set(500.);
+    // 切回序列（与 `sessions.rs::restore_view_state` 同形）：
+    // ① 重测锚点及其后 ② 清 pending ③ 按像素锚点定位
+    state.remeasure_items(11..12);
+    state.scroll_to_end();
+    state.scroll_to(gpui::ListOffset {
+        item_ix: 11,
+        offset_in_item: px(1500.),
+    });
+    for _ in 0..3 {
+        draw(cx, &view);
+    }
+
+    let top = state.logical_scroll_top();
+    assert_eq!(
+        top.item_ix, 11,
+        "锚点被重算到了别的消息上：park={park:?} → top={top:?}（项 11 只剩 500px 高，\
+         内容不足以填满视口时布局把视口顶推到了前面）"
+    );
+    assert!(
+        f32::from(top.offset_in_item) <= 500. + 1.,
+        "offset 应钳在项内（≤500），实际 {}（top={top:?}）",
+        f32::from(top.offset_in_item)
+    );
+}
+
+/// 与 `TallView` 同构，但末条高度可中途变化（模拟内容变矮）。
+struct DynView {
+    state: ListState,
+    heights: Rc<Vec<f32>>,
+    tall: Rc<Cell<f32>>,
+}
+
+impl Render for DynView {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let heights = self.heights.clone();
+        let tall = self.tall.get();
+        list(self.state.clone(), move |ix, _, _| {
+            let h = heights.get(ix).copied().unwrap_or(100.);
+            let h = if ix == 11 { tall } else { h };
+            div().h(px(h)).w_full().into_any()
+        })
+        .w_full()
+        .h_full()
+    }
+}

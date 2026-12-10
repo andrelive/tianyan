@@ -7,7 +7,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-## [1.3.3] - 2026-12-09
+## [1.3.3] - 2026-12-10
 
 ### Added
 - **演化综述能读到合并候选的原文**（CLS 的重放）：综述员此前只看得到清单里的 L0 摘要
@@ -113,6 +113,50 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   粒度的 `try_recv` 轮询——旧实现在 600 秒窗口下是 3 万次唤醒。
 
 ### Fixed
+
+- **切回会话的定位判据收敛到引擎跟随状态**（「切回来位置在长输出中间附近，不能
+  100% 复现」）：旧判据 `!followed_tail && (msg_scrolled_up || anchor_offset > 0)`
+  的后两项都是旁路状态——`msg_scrolled_up` 只由 `scroll()` 的滚动回调更新，**滚动条
+  拖动**与 `scroll_by()` 都不经过它；`anchor_offset > 0` 在「视口顶恰好对齐某条消息
+  顶部」时为假。两者同时为假时判据把「上滚看历史」读成「贴底」，走 `scroll_to_end()`
+  → 切回跳到会话最底部（往往正是最后一条长输出的中下部），而且该状态自我延续
+  （恢复值本身是 0 ⇒ 下次 park 又存 0 ⇒ 越切越靠下）。现在只依赖引擎的
+  `is_following_tail`，两个旁路输入已从 `restore_is_exact` 签名里删除。
+  `scroll-probe` 新增两条用例（上滚 2400px 跨未测量区仍逐次精确 60px；切回时锚点
+  所在长条缩到 1/6 也不离开那条消息）—— 两条都绿，把「引擎重算导致跳位」这个
+  嫌疑排除在外。
+  顺带修掉同一族的隐患：`scroll_to`（程序滚动 / 自动化 `scroll_messages`）**不触发**
+  滚动监听，旧判据下「程序滚到某处」等于「没上滚过」，下一个流式增量就贴回底部
+  （`automation.rs` 里那条「实测复现」的注释就是它）。新判据读引擎的 `follow_state`
+  ——`scroll_to` 会正确 `stop_following`——于是不再依赖「谁记得更新旁路标志」。
+
+- **重复点击当前会话导致消息区空白**：`open_session` 只在「切到不同会话」时 park
+  视图态，却**总会**调 `restore_view_state()`；同一会话的快照在切过来时已被
+  `parked.remove` 取走，于是必然落到 Miss 分支 → `reset_view_state()` 把
+  `msg_list_state` 换成 **0 项**列表。紧随其后的服务端快照帧又被 `apply_snapshot`
+  的 `protect_inflight`（流式中且消息非空）跳过 `splice`，列表就一直停在 0 项。
+  用户侧表现：「重复点会话就空白了，再点输入框又恢复」（恢复是下一次快照帧恰好
+  落到非保护分支）。修法两处：① 同一会话点击**幂等早退**，不再重建任何视图态
+  （滚动位置 / 折叠 / 分页游标 / 草稿都不该被重置）；② `protect_inflight` 追加
+  `item_count > 0` —— 列表空着时「保护正在展示的流式内容」是空命题，它兜住的不只是
+  这条路径，还有「快照被 LRU 挤掉后重进一个正在跑的会话」这类同形状态。
+
+- **滚动诊断日志加时间戳**：`%LOCALAPPDATA%\tianyan\logs\gui-scroll.log` 每行前缀
+  `[HH:MM:SS.mmm]`。此前没有时间字段，「相邻两行」既可能是同一帧的两次变化、也可能
+  隔了几十秒，现场判读会得出相反结论。
+
+- **归档/系统路径退出检索空间（过滤下推到向量库，不再占 top-k 名额）**：归档是
+  `move_entry` 搬迁——内容与向量一起搬到 `archive/` 路径，**向量仍在库里**；而
+  「不参与检索」此前只在取回 top_k **之后**用 `system_paths::is_system_path` 逐条
+  剔除。每列只取 top_k 行，归档条目挤掉的正是活跃条目的名额（`agent/learned`
+  实测 806 条里约 677 条在归档区），表现为「库里明明有内容，检索却返回空」。
+  修法：把同一判定物化成前缀清单（`system_paths::excluded_uri_prefixes()`，与
+  `is_system_path` 同源，一致性由单测锁定），经
+  `VectorStorage::search_abstract_and_overview_excluding`（S 级契约的**新增**方法，
+  带默认实现）**下推**到 LanceDB `only_if`，在 ANN 之前筛行；出口侧保留一层兜底。
+  与 namespace 过滤当年踩的是同一个坑（取回后 `retain` → 全局 top_k 被占满）。
+  判别测试：5 条归档（cos=1）+ 5 条活跃（cos=0.9）、top_k=5，下推后必须返回 5 条
+  活跃条目（旧实现返回 0 条）。
 
 - **同主题合并产物的 L0 摘要是一串 uri（合并即失联）**：`merge_group` 把成员正文按
   `## 合并自 <uri>` 拼起来，而 `MemoryWriter::render_abstract` 在 `abstract_text` 为空

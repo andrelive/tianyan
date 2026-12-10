@@ -494,7 +494,12 @@ impl VfsSearch for VirtualFileSystemImpl {
         // 内部请求 limit * 2 保证融合质量（每列独立搜索后融合），返回前截断到 limit。
         let results = self
             .vector_storage
-            .search_abstract_and_overview(query_vector, limit * 2, category_filter.as_deref())
+            .search_abstract_and_overview_excluding(
+                query_vector,
+                limit * 2,
+                category_filter.as_deref(),
+                system_paths::excluded_uri_prefixes(),
+            )
             .await?;
 
         let mut results: Vec<SearchResult> = results

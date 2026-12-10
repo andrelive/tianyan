@@ -212,6 +212,129 @@ impl LanceDbVectorStore {
         )
         .map_err(|e| TianyanError::Custom(format!("向量数据库错误：构建 RecordBatch 失败: {e}")))
     }
+
+    /// 融合检索的**唯一实现**：namespace 等值过滤与 URI 前缀排除都在这里下推。
+    ///
+    /// 两个 trait 入口（`search_fused` 无排除、`search_abstract_and_overview_excluding`
+    /// 带排除）都转调本方法——同一段 RRF 逻辑只留一份，避免两份副本各自漂移。
+    async fn fused_search_filtered(
+        &self,
+        query_vector: Vec<f32>,
+        vector_types: &[VectorType],
+        top_k: usize,
+        category_filter: Option<&str>,
+        min_score: Option<f32>,
+        exclude_uri_prefixes: &[String],
+    ) -> Result<Vec<VectorSearchResult>> {
+        /// RRF 常数 k，用于平滑排序差异（标准值为 60）。
+        const RRF_K: f32 = 60.0;
+
+        if vector_types.is_empty() {
+            return Ok(vec![]);
+        }
+
+        // 对每个向量列独立搜索，收集带排名的结果。
+        // point_id → (fused_rrf_score, best_similarity, best_result)
+        // RRF 分数（1/(rank+k)）仅用于跨列排序；暴露给调用方的 score 取各列中
+        // 最高的相似度（1.0 - distance，与单列 search() 同尺度），
+        // 供 ContentLoadStrategy 的绝对阈值（0.6）使用。
+        let mut merged: HashMap<String, (f32, f32, VectorSearchResult)> = HashMap::new();
+
+        for &vec_type in vector_types {
+            let column = batch::vector_column_name(vec_type);
+
+            // 过滤一律**下推**到 DB 层（`only_if`；`QueryRequest.prefilter` 默认为
+            // true，即先在过滤后的行集上做 ANN 再取 top_k）。两种条件都踩过同一个
+            // 坑——只在取回 top_k 之后内存 `retain`，而每列只取 top_k 行：
+            // ① namespace：全局 top_k 被条目多的命名空间占满，实测知识库 20 条
+            //    **全部**有 L0/L1 向量，`search(q, 20, Knowledge)` 却恒返回 0；
+            // ② 系统/归档路径：归档条目同样占名额，`agent/learned` 实测 806 条里
+            //    约 677 条在归档区，剔除动作发生在取回之后就等于让活跃条目饿死。
+            let mut base = self.table.query();
+            if let Some(expr) = filter_expr(category_filter, exclude_uri_prefixes) {
+                base = base.only_if(expr);
+            }
+
+            let stream = match base
+                .nearest_to(query_vector.clone())
+                .map_err(|e| TianyanError::Custom(format!("向量数据库错误：RRF 搜索失败: {e}")))?
+                // T1-14：每列取 top_k 参与 RRF 融合（默认 top-k=10 会让
+                // top_k>10 的请求静默退化）
+                .limit(top_k)
+                .column(column)
+                // 与单列 `search` 同口径的余弦距离（见那边的注释）：默认 L2 会让
+                // 暴露给上层的 score 变成 `2cos-1`，知识检索因此出现整排负分。
+                .distance_type(DistanceType::Cosine)
+                .execute()
+                .await
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::warn!(error = %e, column, "RRF 单列搜索失败，跳过");
+                    continue;
+                }
+            };
+
+            let batches: Vec<RecordBatch> = match stream.try_collect().await {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(error = %e, column, "RRF 收集结果失败，跳过");
+                    continue;
+                }
+            };
+
+            let mut rank: usize = 0;
+            for batch in &batches {
+                let results = batch::batch_to_results(batch)?;
+                for res in results {
+                    rank += 1;
+                    let rrf = 1.0 / (rank as f32 + RRF_K);
+                    let point_id = res.id.clone();
+
+                    merged
+                        .entry(point_id)
+                        .and_modify(|(rrf_acc, best_sim, _)| {
+                            *rrf_acc += rrf;
+                            *best_sim = best_sim.max(res.score);
+                        })
+                        .or_insert_with(|| (rrf, res.score, res));
+                }
+            }
+        }
+
+        // 按 RRF 融合分数排序（排序依据），暴露的 score 为最高相似度（加载深度依据）。
+        let mut fused: Vec<(f32, VectorSearchResult)> = merged
+            .into_values()
+            .map(|(rrf_score, best_sim, mut res)| {
+                res.score = best_sim;
+                (rrf_score, res)
+            })
+            .collect();
+
+        fused.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut fused: Vec<VectorSearchResult> = fused.into_iter().map(|(_, res)| res).collect();
+
+        // 出口兜底（防御，不是主路径）：下推已把两类条件送进 DB，这里再筛一遍
+        // 只为「后端换了实现/过滤表达式失效」时不把退役内容注入上下文。
+        if let Some(cat) = category_filter {
+            fused.retain(|res| res.payload.uri.namespace().to_string() == cat);
+        }
+        if !exclude_uri_prefixes.is_empty() {
+            fused.retain(|res| {
+                let uri = res.payload.uri.as_str();
+                !exclude_uri_prefixes
+                    .iter()
+                    .any(|p| uri.starts_with(p.as_str()))
+            });
+        }
+        if let Some(ms) = min_score {
+            fused.retain(|res| res.score >= ms);
+        }
+
+        fused.truncate(top_k);
+        Ok(fused)
+    }
 }
 
 // ─── VectorStorage trait impl ───
@@ -301,10 +424,10 @@ impl VectorStorage for LanceDbVectorStore {
                 self.embedding_dim
             )));
         }
-        let base = match query.category_filter.as_deref() {
-            Some(cat) => self.table.query().only_if(namespace_filter(cat)),
-            None => self.table.query(),
-        };
+        let mut base = self.table.query();
+        if let Some(expr) = filter_expr(query.category_filter.as_deref(), &[]) {
+            base = base.only_if(expr);
+        }
         let stream = base
             .nearest_to(query.vector)
             .map_err(|e| TianyanError::Custom(format!("向量数据库错误：搜索失败: {e}")))?
@@ -391,103 +514,36 @@ impl VectorStorage for LanceDbVectorStore {
         category_filter: Option<&str>,
         min_score: Option<f32>,
     ) -> Result<Vec<VectorSearchResult>> {
-        /// RRF 常数 k，用于平滑排序差异（标准值为 60）。
-        const RRF_K: f32 = 60.0;
+        self.fused_search_filtered(
+            query_vector,
+            vector_types,
+            top_k,
+            category_filter,
+            min_score,
+            &[],
+        )
+        .await
+    }
 
-        if vector_types.is_empty() {
-            return Ok(vec![]);
-        }
-
-        // 对每个向量列独立搜索，收集带排名的结果。
-        // point_id → (fused_rrf_score, best_similarity, best_result)
-        // RRF 分数（1/(rank+k)）仅用于跨列排序；暴露给调用方的 score 取各列中
-        // 最高的相似度（1.0 - distance，与单列 search() 同尺度），
-        // 供 ContentLoadStrategy 的绝对阈值（0.6）使用。
-        let mut merged: HashMap<String, (f32, f32, VectorSearchResult)> = HashMap::new();
-
-        for &vec_type in vector_types {
-            let column = batch::vector_column_name(vec_type);
-
-            // namespace 过滤**下推**到 DB 层（`only_if`；`QueryRequest.prefilter`
-            // 默认为 true，即先在过滤后的行集上做 ANN 再取 top_k）。此前只在取回
-            // top_k 之后用内存 `retain` 过滤，而每列只取 top_k 行：全局 top_k 被
-            // 技能 / 记忆 / agent 这些条目多的命名空间占满时，过滤后一条不剩 ——
-            // 实测知识库 20 条**全部**有 L0/L1 向量，`search(q, 20, Knowledge)` 却
-            // 恒返回 0，同一 query 不加过滤能命中 7 条 knowledge（搜索页永远空的真因）。
-            let base = match category_filter {
-                Some(cat) => self.table.query().only_if(namespace_filter(cat)),
-                None => self.table.query(),
-            };
-
-            let stream = match base
-                .nearest_to(query_vector.clone())
-                .map_err(|e| TianyanError::Custom(format!("向量数据库错误：RRF 搜索失败: {e}")))?
-                // T1-14：每列取 top_k 参与 RRF 融合（默认 top-k=10 会让
-                // top_k>10 的请求静默退化）
-                .limit(top_k)
-                .column(column)
-                // 与单列 `search` 同口径的余弦距离（见那边的注释）：默认 L2 会让
-                // 暴露给上层的 score 变成 `2cos-1`，知识检索因此出现整排负分。
-                .distance_type(DistanceType::Cosine)
-                .execute()
-                .await
-            {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::warn!(error = %e, column, "RRF 单列搜索失败，跳过");
-                    continue;
-                }
-            };
-
-            let batches: Vec<RecordBatch> = match stream.try_collect().await {
-                Ok(b) => b,
-                Err(e) => {
-                    tracing::warn!(error = %e, column, "RRF 收集结果失败，跳过");
-                    continue;
-                }
-            };
-
-            let mut rank: usize = 0;
-            for batch in &batches {
-                let results = batch::batch_to_results(batch)?;
-                for res in results {
-                    rank += 1;
-                    let rrf = 1.0 / (rank as f32 + RRF_K);
-                    let point_id = res.id.clone();
-
-                    merged
-                        .entry(point_id)
-                        .and_modify(|(rrf_acc, best_sim, _)| {
-                            *rrf_acc += rrf;
-                            *best_sim = best_sim.max(res.score);
-                        })
-                        .or_insert_with(|| (rrf, res.score, res));
-                }
-            }
-        }
-
-        // 按 RRF 融合分数排序（排序依据），暴露的 score 为最高相似度（加载深度依据）。
-        let mut fused: Vec<(f32, VectorSearchResult)> = merged
-            .into_values()
-            .map(|(rrf_score, best_sim, mut res)| {
-                res.score = best_sim;
-                (rrf_score, res)
-            })
-            .collect();
-
-        fused.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
-
-        let mut fused: Vec<VectorSearchResult> = fused.into_iter().map(|(_, res)| res).collect();
-
-        if let Some(cat) = category_filter {
-            fused.retain(|res| res.payload.uri.namespace().to_string() == cat);
-        }
-        if let Some(ms) = min_score {
-            fused.retain(|res| res.score >= ms);
-        }
-
-        fused.truncate(top_k);
-        Ok(fused)
+    async fn search_abstract_and_overview_excluding(
+        &self,
+        query_vector: Vec<f32>,
+        top_k: usize,
+        category_filter: Option<&str>,
+        exclude_uri_prefixes: &[String],
+    ) -> Result<Vec<VectorSearchResult>> {
+        // **下推的落点**：排除前缀进 `only_if`，在 ANN 之前筛行。
+        // 若沿用 trait 默认实现（取回 top_k 后 `retain`），归档条目先把名额占满，
+        // 活跃条目一条都进不来——这正是「归档条目占检索名额」的可观测形态。
+        self.fused_search_filtered(
+            query_vector,
+            &[VectorType::Abstract, VectorType::Overview],
+            top_k,
+            category_filter,
+            None,
+            exclude_uri_prefixes,
+        )
+        .await
     }
 }
 
@@ -497,6 +553,38 @@ impl VectorStorage for LanceDbVectorStore {
 /// 用户输入；仍按 SQL 单引号规则转义，避免将来有人把用户串拼进来时无声注入。
 fn namespace_filter(namespace: &str) -> String {
     format!("namespace = '{}'", namespace.replace('\'', "''"))
+}
+
+/// 构造 `only_if` 的完整过滤表达式（namespace 等值 + URI 前缀排除）。
+///
+/// 返回 `None` 表示两个条件都为空——不要给 `only_if` 传空串（空谓词不是
+/// 「不过滤」的合法写法）。
+///
+/// 前缀里的下划线（`_archive` / `_reviews` / `extraction_state` …）在 SQL
+/// `LIKE` 里是单字符通配符，这里**不转义**：放宽之后只会多匹配「该位置换成
+/// 任意字符」的路径（如 `agent/xarchive/`），而库里不存在这种形状的 URI，实际
+/// 无影响；严格转义需要 `LIKE … ESCAPE`，而 LanceDB 的 filter 解析路径对该
+/// 子句的支持未经实测，宁可留这个可解释的宽松点，也不引入未验证的语法。
+fn filter_expr(namespace: Option<&str>, exclude_prefixes: &[String]) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(ns) = namespace {
+        parts.push(namespace_filter(ns));
+    }
+    // 值来自 `system_paths::excluded_uri_prefixes()`（编译期常量拼装），不是用户
+    // 输入；仍按 SQL 单引号规则转义，避免将来有人把外部串拼进来时无声注入。
+    let likes: Vec<String> = exclude_prefixes
+        .iter()
+        .filter(|p| !p.is_empty())
+        .map(|p| format!("uri LIKE '{}%'", p.replace('\'', "''")))
+        .collect();
+    if !likes.is_empty() {
+        parts.push(format!("NOT ({})", likes.join(" OR ")));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" AND "))
+    }
 }
 
 /// 表内 FixedSizeList 列宽与配置维度是否不一致（小写辅助：任一缺失或不等 = 重建）。

@@ -80,4 +80,35 @@ pub trait VectorStorage: Send + Sync {
         )
         .await
     }
+
+    /// 摘要+概览融合检索，并排除指定 URI 前缀（系统/运维/归档路径）。
+    ///
+    /// 本方法是 S 级契约上的**新增方法**（ADR-049 D3：只增不改、必须带默认实现），
+    /// 因此旧后端不改也能编译通过，语义按「取回 top_k 后内存过滤」降级——**正确
+    /// 但不够**：排除项已经占掉 top_k 名额（每列只取 top_k 行，滤掉几条就少几条），
+    /// 归档条目会把活跃条目挤出去。真实后端（`storage-vector`）必须**下推**成
+    /// DB 层过滤（LanceDB `only_if`），否则本方法的名字只是在骗人。
+    ///
+    /// 同类问题的先例：namespace 过滤曾经也只在取回后内存 `retain`，导致
+    /// 「知识库 20 条全都有向量，`search(q, 20, Knowledge)` 恒返回 0」。
+    async fn search_abstract_and_overview_excluding(
+        &self,
+        query_vector: Vec<f32>,
+        top_k: usize,
+        category_filter: Option<&str>,
+        exclude_uri_prefixes: &[String],
+    ) -> Result<Vec<VectorSearchResult>> {
+        let mut results = self
+            .search_abstract_and_overview(query_vector, top_k, category_filter)
+            .await?;
+        if !exclude_uri_prefixes.is_empty() {
+            results.retain(|r| {
+                let uri = r.payload.uri.as_str();
+                !exclude_uri_prefixes
+                    .iter()
+                    .any(|p| uri.starts_with(p.as_str()))
+            });
+        }
+        Ok(results)
+    }
 }

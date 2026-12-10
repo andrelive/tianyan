@@ -437,3 +437,87 @@ async fn test_embedding_dim_exposes_table_dimension() {
     use tianyan::vfs::VectorStorage as _;
     assert_eq!(store.embedding_dim(), 8);
 }
+
+// ─── 系统/归档路径排除必须**下推**（否则占 top_k 名额） ───
+//
+// 故障形态：归档是 `move_entry` 搬迁——内容与向量一起搬到 `archive/` 路径，
+// 向量仍在库里。若排除只发生在取回 top_k 之后（trait 默认实现），归档条目
+// 会先把名额占满，活跃条目一条都进不来。实测 `agent/learned` 806 条里约
+// 677 条在归档区，这不是理论风险。
+
+/// 构造一条单位向量：与查询向量的余弦相似度为 `cos`。
+fn unit_vec_with_cos(cos: f32) -> Vec<f32> {
+    let sin = (1.0 - cos * cos).max(0.0).sqrt();
+    let mut v = vec![0.0f32; 8];
+    v[0] = cos;
+    v[1] = sin;
+    v
+}
+
+#[tokio::test]
+async fn test_excluding_search_does_not_consume_topk() {
+    use tianyan::vfs::VectorStorage as _;
+    let (store, _dir) = create_store().await;
+
+    // 归档条目与查询向量**完全一致**（cos=1），活跃条目略偏（cos=0.9）：
+    // 这样「不看过滤」取回的 top-5 必然是 5 条归档。
+    let exact = unit_vec_with_cos(1.0);
+    let near = unit_vec_with_cos(0.9);
+    for i in 0..5 {
+        let p = make_point(
+            &format!("tianyan://agent/learned/archive/r{i}"),
+            Some(exact.clone()),
+            Some(exact.clone()),
+        );
+        store.upsert_point(&p).await.unwrap();
+    }
+    for i in 0..5 {
+        let p = make_point(
+            &format!("tianyan://agent/learned/r{i}"),
+            Some(near.clone()),
+            Some(near.clone()),
+        );
+        store.upsert_point(&p).await.unwrap();
+    }
+    let prefixes = vec!["tianyan://agent/learned/archive/".to_string()];
+
+    // ① 装置自检：不加排除时，归档条目必须占满 top-5（否则本测试没有判别力）。
+    let without = store
+        .search_abstract_and_overview(test_vec(), 5, None)
+        .await
+        .unwrap();
+    assert_eq!(without.len(), 5, "装置自检：不加排除时应取满 5 条");
+    assert!(
+        without
+            .iter()
+            .all(|r| r.payload.uri.as_str().contains("/archive/")),
+        "装置自检：归档条目应占满 top_k，实际取到 {:?}",
+        without
+            .iter()
+            .map(|r| r.payload.uri.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    // ② 判别：下推之后 5 条活跃必须全部返回，一个名额都不许被归档占用。
+    let with = store
+        .search_abstract_and_overview_excluding(test_vec(), 5, None, &prefixes)
+        .await
+        .unwrap();
+    assert_eq!(
+        with.len(),
+        5,
+        "归档条目占掉了 top_k 名额：排除没有下推到 DB 层（取回后再过滤 = 只剩 {} 条）",
+        with.len()
+    );
+    let mut got: Vec<&str> = with.iter().map(|r| r.payload.uri.as_str()).collect();
+    got.sort_unstable();
+    let mut expect: Vec<String> = (0..5)
+        .map(|i| format!("tianyan://agent/learned/r{i}"))
+        .collect();
+    expect.sort();
+    assert_eq!(
+        got,
+        expect.iter().map(|s| s.as_str()).collect::<Vec<_>>(),
+        "结果集应恰好是 5 条活跃条目（既不许混入归档，也不许被 LIKE 误伤）"
+    );
+}

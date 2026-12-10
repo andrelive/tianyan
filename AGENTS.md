@@ -237,7 +237,7 @@ Harness 工程（外部资料整理，非天演机制）→ [`docs/reference/har
 | `todos` | `core/src/todos/` | 待办清单（会话绑定） | ⚠️ 例外：运行期结构化产物 |
 | `notification` | `core/src/notification.rs` | 通知通道抽象（`NotificationSink`；桌面实现在 gui-native） | |
 
-> **注（VFS 检索两铁律，ADR-001「对子系统的约束」）**：① 分数 = **余弦相似度**（查询侧显式 `DistanceType::Cosine`；默认 L2 会让 `1 - distance` 变成 `2cos-1`，0.6 阈值实际要求余弦 0.8 ⇒ 永远只加载 L0）；② 命名空间过滤**必须下推 DB 层**（`only_if`），取回 top-k 再内存筛会因全局 top-k 被占满而归零。
+> **注（VFS 检索两铁律，ADR-001「对子系统的约束」）**：① 分数 = **余弦相似度**（查询侧显式 `DistanceType::Cosine`；默认 L2 会让 `1 - distance` 变成 `2cos-1`，0.6 阈值实际要求余弦 0.8 ⇒ 永远只加载 L0）；② 过滤**必须下推 DB 层**（`only_if`），取回 top-k 再内存筛会因全局 top-k 被占满而归零——两类都踩过：namespace（知识检索恒空）、**系统/归档路径**（归档是 `move_entry` 搬迁，向量仍在库里；`system_paths::excluded_uri_prefixes()` → `search_abstract_and_overview_excluding` 下推，取回后再 `is_system_path` 剔除等于让活跃条目被饿死）。
 >
 > **注**：MCP 桥接（`server/src/mcp_bridge.rs`）返回的图片（浏览器截图等）落盘于 `{data_dir}/mcp_images/`，与 snapshot 同级运行时产物例外，不经 VFS（ADR-010）。
 >
