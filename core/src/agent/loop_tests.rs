@@ -2239,6 +2239,11 @@ async fn test_inject_skips_non_notice_and_picks_up_new_notice() {
 }
 
 /// ADR-035 §4（条件唤醒）：只有「有未消费新消息」时才补唤醒。
+///
+/// ⚠️ 唤醒现在是**延后**发出的：`wake_if_pending_notices` 在轮内被调用、此刻会话
+/// 排他锁被本轮持有，同步 `request_wake` 会被 `AgentWakeForwarder` 的 `turn_try_lock`
+/// 挡掉（「后台任务完成却没有汇总」的真凶）。所以断言前必须等一小段；重试是幂等的，
+/// 次数只断下界不做精确匹配。
 #[tokio::test]
 async fn test_wake_only_when_unconsumed() {
     let (agent_loop, _store, working_sets) = make_loop_with_store().await;
@@ -2253,9 +2258,14 @@ async fn test_wake_only_when_unconsumed() {
     // 已消费到库尾 → 不唤醒（9 轮风暴的直接来源之一）
     ws.mark_consumed(ws.last_seq());
     agent_loop.wake_if_pending_notices("s1").await;
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "无未消费消息时一次都不该唤醒"
+    );
 
-    // 新通知落库（未消费）→ 补一轮唤醒
+    // 新通知落库（未消费）→ 延后补一轮唤醒
     ws.append(
         &StructuredMessage::system("s1".to_string(), "[后台任务完成] 审查（bt_1）".to_string()),
         true,
@@ -2263,15 +2273,34 @@ async fn test_wake_only_when_unconsumed() {
     .await
     .unwrap();
     agent_loop.wake_if_pending_notices("s1").await;
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // 判别力（这条是本次修复的锁）：**调用返回时就该是 0 次**。
+    // 若有人把它改回同步 `request_wake`，这一行立刻变红 —— 那正是「后台任务
+    // 完成却没汇总」的根源（同步请求在轮内持锁时会被 `turn_try_lock` 挡掉）。
+    // 只断「等一会儿 ≥ 1」是抓不住回退的：同步实现也满足它。
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "唤醒必须**延后**发出：同步 request_wake 在轮内持锁时会被 try_lock 挡掉"
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        calls.load(Ordering::SeqCst) >= 1,
+        "有未消费通知时必须补唤醒（延后生效；同步请求会被轮内持锁挡掉）"
+    );
 
-    // 注入后（消费水位推进）→ 不再重复唤醒
+    // 注入后（消费水位推进）→ 不再重复唤醒。
+    // 先等上一段的重试链**完整**跑完：三次 `sleep` 是顺序累加的
+    // （150 + 500 + 1500 = 2150ms），不是取最大值——等少了会让最后一次重试
+    // 落在快照之后，把「已消费不该再唤醒」的断言撞红（第一版就是这么错的）。
+    tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+    let before = calls.load(Ordering::SeqCst);
     let mut messages: Vec<Message> = Vec::new();
     assert!(agent_loop.inject_pending_if_any(&mut messages, "s1").await);
     agent_loop.wake_if_pending_notices("s1").await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        1,
+        before,
         "已消费后不得重复唤醒（取代 T1-23 的水位失效判定）"
     );
 }

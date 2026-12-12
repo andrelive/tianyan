@@ -792,7 +792,23 @@ impl ClientApp {
         }
         // 服务端权威轮状态（与 `streaming` 并联进按钮判定，见 `ClientApp::busy`）
         if self.current_session.as_deref() == Some(sid.as_str()) {
+            let was_running = self.turn_running;
             self.turn_running = running;
+            // 回合**结束**（running → idle）是左栏时间线唯一可靠的刷新点。
+            //
+            // 为什么必须在这里：`session_rows` 的排序与副行时间都取自
+            // `sessions_data[i].updated_at`，而那份数据**只在 `load_sessions()`
+            // 时整体替换**（启动 / 切归档视图 / 增删改）。回合结束不刷新的话，
+            // 刚聊过的会话会一直显示上次拉列表时的时间（用户实测：当前会话
+            // 刚沟通完，左栏仍写「1 天前」），排序也不会把它顶到最上面。
+            //
+            // 为什么选这个时刻而不是每条消息：服务端 `updated_at` 随回合收尾
+            // 才算定稿（首条消息还会**创建**会话记录与标题），逐条刷新既浪费
+            // 又拿不到最终值。一次 `GET /sessions` 在服务端是 0.2ms（走
+            // `seq DESC LIMIT 1` 的早期终止），代价可以忽略。
+            if was_running && !running {
+                self.load_sessions(cx);
+            }
         }
 
         if self.current_session.as_deref() == Some(sid.as_str()) {
@@ -1454,6 +1470,17 @@ impl ClientApp {
                     self.streaming = state == "running";
                     if !self.turn_running && !self.streaming {
                         self.set_status(format!("空闲 · {sid}"));
+                        // 回合结束 → 左栏时间线刷新（与 `apply_snapshot` 里同一处
+                        // 刷新的理由一致：`sessions_data.updated_at` 只在
+                        // `load_sessions()` 时整体替换，不刷新就永远显示上次拉列表
+                        // 的时间——用户实测「刚聊完的会话仍写 1 天前」）。
+                        //
+                        // 这里放的是**服务端必发**的回合结束信号（ADR-045），比
+                        // 快照帧更直接；两处都刷是刻意的冗余：`turn_state` 可能被
+                        // 有界通道挤掉（事件总线 4096，尽力而为），快照帧兜底。
+                        // 重复时多一次 `GET /sessions`（服务端 0.2ms，走
+                        // `seq DESC LIMIT 1` 早期终止），代价可忽略。
+                        self.load_sessions(cx);
                         // 底部统计行不在这里刷：`request_perf` 事件每步就刷过（含会话
                         // 累计），这里再拉一次纯属重复 —— 刷新点越少越不容易出现
                         // 「某个入口忘了刷 / 两个入口互相覆盖」。

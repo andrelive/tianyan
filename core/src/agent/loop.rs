@@ -370,12 +370,32 @@ impl AgentLoop {
             // 未装配工作集（测试桩）：保持旧行为（请求唤醒，不自行判定）
             None => true,
         };
-        if has_unconsumed {
-            self.tool_registry
-                .background_tasks
-                .request_wake(session_id)
-                .await;
+        if !has_unconsumed {
+            return;
         }
+        // ⚠️ 本方法在**轮内**被调用（`run_agent_turn` / `process_wake_locked` 全程持有
+        // 会话排他锁），而真正的唤醒入口 `AgentWakeForwarder::wake` 第一步就是
+        // `turn_try_lock` —— 同一把锁，**必然拿不到**，于是它打印一句 debug 就返回。
+        // 也就是说：在这里同步 `request_wake` 是**空操作**。
+        //
+        // 失败形态（用户实测「后台任务执行完却没有汇总」，多次、间歇）：
+        //   轮内最后一个 `inject_pending_if_any` 已经检查过（没看到通知）
+        //   → 后台任务完成、通知落进工作集
+        //   → 轮收尾走到这里，`has_unconsumed == true`，同步唤醒却被自己的锁挡掉
+        //   → 轮退出放锁后，**没有任何人再唤醒**：通知躺在库里，直到用户下次发消息。
+        //
+        // 所以必须延后到放锁之后再请求。三次递增重试覆盖「收尾还有落库/事件/压缩续跑
+        // 等收尾工作」的耗时；幂等由 `AgentWakeForwarder` 双重保证——`turn_try_lock`
+        // 拒绝重复 loop，`has_unconsumed` 拒绝已消费的空转轮。若期间用户发了一轮并
+        // 消化了通知，后续重试会因「无未消费」自行退出。
+        let tasks = self.tool_registry.background_tasks.clone();
+        let sid = session_id.to_string();
+        tokio::spawn(async move {
+            for delay_ms in [150u64, 500, 1500] {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                tasks.request_wake(&sid).await;
+            }
+        });
     }
 
     /// `run_turns` 的收尾包装（T1-23）：轮结束后检查是否有未投递事件通知
