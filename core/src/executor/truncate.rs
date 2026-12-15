@@ -120,8 +120,12 @@ fn truncate_tail_with_marker(text: &str, marker: &str) -> Truncated {
     }
 }
 
-/// 同 [`truncate_head`]，但将完整原文写入 `{spill_dir}/{tag}-{unix_ms}.txt`，
-/// 设置 `spill_path`，标记消息追加 `，全文已保存至 {path}`。
+/// 同 [`truncate_head`]，但将完整原文写入
+/// `{spill_dir}/{tag}-{unix_ms}-{rand8}.txt`，设置 `spill_path`，标记消息追加
+/// `，全文已保存至 {path}`。
+///
+/// 文件名带 8 位随机 hex：只靠毫秒时间戳时，同一毫秒内同标签的两次落盘
+/// （并行工具调用 / 两个会话）会互相覆盖——目录是跨进程持久的共享目录。
 pub async fn truncate_spill(
     text: &str,
     spill_dir: &Path,
@@ -165,7 +169,12 @@ pub async fn truncate_spill_with(
             spill_dir.display()
         ))
     })?;
-    let path = spill_dir.join(format!("{}-{unix_ms}.txt", sanitize_tag(tag)));
+    let rand_hex = uuid::Uuid::new_v4().simple().to_string();
+    let path = spill_dir.join(format!(
+        "{}-{unix_ms}-{}.txt",
+        sanitize_tag(tag),
+        &rand_hex[..8]
+    ));
     tokio::fs::write(&path, text).await.map_err(|e| {
         TianyanError::Custom(format!(
             "executor: truncate_spill 写入溢出文件失败 {}: {e}",

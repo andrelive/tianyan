@@ -131,8 +131,10 @@ command_output 事件
 
 - 归属过滤：面板按任务的 `parent_session_id`（父会话）过滤：当前会话只看自己的任务；
 - 事件丢失不影响正确性：重连/切回会重新拉取列表（SQL 权威）与消息快照；
-- 命令输出**完整性由日志文件保证**（`{data_dir}/command_logs/{id}.log`），
-  事件只承载实时视图（见 event-protocol.md §7 可靠性分层）。
+- 命令输出**完整性由日志文件保证**（`{data_dir}/command_logs/{session_key}/{id}.log`：
+  按会话分桶，`id` = `cmd_{uuid12}` 跨进程唯一——**不得**用进程内序号，否则
+  重启后新会话会覆盖上一轮的同名日志），事件只承载实时视图（见
+  event-protocol.md §7 可靠性分层）。
 
 ---
 

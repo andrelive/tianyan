@@ -170,3 +170,27 @@ async fn spill_writes_full_text_and_sets_path() {
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// spill 文件名 = `{tag}-{unix_ms}-{rand8}.txt`：随机后缀是「同毫秒同标签
+/// 两次落盘」的判据（只靠毫秒时间戳时两次会落到同一个名字、互相覆盖）。
+#[tokio::test]
+async fn spill_file_name_carries_random_suffix() {
+    let text = n_lines(3000);
+    let dir = std::env::temp_dir().join(format!("tianyan-truncate-rand-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let r = truncate_spill(&text, &dir, "duptag").await.unwrap();
+    let path = r.spill_path.clone().expect("spill_path must be Some");
+    let name = Path::new(&path)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_string();
+    let parts: Vec<&str> = name.trim_end_matches(".txt").split('-').collect();
+    assert_eq!(parts.len(), 3, "文件名应有三段（tag-ms-rand8）：{name}");
+    assert_eq!(parts[0], "duptag");
+    assert_eq!(parts[2].len(), 8, "随机后缀应为 8 位 hex：{name}");
+
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(&dir);
+}

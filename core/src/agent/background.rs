@@ -441,7 +441,10 @@ impl BackgroundTaskManager {
         working_directory: Option<String>,
     ) -> String {
         self.ensure_reloaded().await;
-        let id = format!("bt_{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+        // 12 位 hex（48 bit）而不是 8 位（32 bit）：id 既是任务句柄，也是
+        // 结果文件名（`task_results/{session_key}/{id}.md`）的组成部分——目录
+        // 跨进程持久、只增不删，32 bit 在万级文件下已有可观的生日碰撞概率。
+        let id = format!("bt_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let seq = self
             .next_seq
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -566,12 +569,24 @@ impl BackgroundTaskManager {
         .await;
     }
 
-    /// 把完整结果落盘为 `{results_dir}/{id}.md`（U2）。
+    /// 把完整结果落盘为 `{results_dir}/{session_key}/{id}.md`（U2）。
     ///
+    /// 按会话分桶（与 `command_logs` 同一口径：`results_dir` 是全体会话共享的
+    /// 持久目录，不分桶分不清归属；`session_key` 是净化后的会话 id）。
     /// 目录未配置或写入失败时返回 None（通知回退为不带路径的短摘要）。
     async fn persist_result_file(&self, id: &str, result: &str) -> Option<String> {
         let dir = self.results_dir.as_ref()?;
-        if let Err(e) = tokio::fs::create_dir_all(dir).await {
+        // 任务可能已被逐出（`complete` 之后才调用的情况不存在，但取不到就
+        // 退回 `_unknown` 桶，不因为分桶失败丢掉落盘）。
+        let session = self
+            .tasks
+            .lock()
+            .await
+            .get(id)
+            .map(|t| t.parent_session_id.clone())
+            .unwrap_or_default();
+        let dir = dir.join(crate::common::path::session_dir_key(&session));
+        if let Err(e) = tokio::fs::create_dir_all(&dir).await {
             tracing::warn!(task_id = %id, error = %e, "任务结果目录创建失败（通知不含路径）");
             return None;
         }
@@ -1711,8 +1726,9 @@ mod tests {
         let long_result = "结".repeat(2500);
         manager.complete(&id, long_result.clone()).await;
 
-        // ① 完整结果落盘（超过 2000 截断上限仍完整）
-        let path = dir.join(format!("{id}.md"));
+        // ① 完整结果落盘（超过 2000 截断上限仍完整）——按会话分桶落在
+        //    `s1/` 子目录（`s1` 是 register 传入的 parent_session_id）
+        let path = dir.join("s1").join(format!("{id}.md"));
         let content = std::fs::read_to_string(&path).expect("结果文件应存在");
         assert_eq!(content, long_result, "落盘必须是完整结果（未截断）");
 

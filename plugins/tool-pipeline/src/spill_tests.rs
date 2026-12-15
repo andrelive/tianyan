@@ -76,6 +76,10 @@ async fn test_oversized_result_spills_and_replaces() {
     );
     assert!(value["preview"].is_string(), "应保留预览");
     let path = value["spill_path"].as_str().expect("应携带落盘路径");
+    assert!(
+        std::path::Path::new(path).starts_with(tmp.path().join("s")),
+        "spill 应按会话分桶（session = \"s\"）：{path}"
+    );
     let spilled = std::fs::read_to_string(path).expect("落盘文件应存在");
     // 判别核心：落盘的是完整原文（含预览之外的尾部行）
     assert!(

@@ -8,6 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **后台命令日志互相覆盖：文件名用了进程内计数器**（`command_logs/` 是全体会话
+  共享、跨进程持久的目录，而日志名是 `{id}.log`，`id` = `cmd_{seq}` 里的 `seq` 是
+  `CommandManager` 的进程内 `AtomicU64`，每次 `CommandManager::new`——进程启动、
+  每次非 MCP 配置热重载重建 agent——归零）。现场取证（`D:\tianyan\command_logs`，
+  722 个 `cmd_*.log`）：按 mtime 分组恰好是 6 轮进程的「最高水位残片」——12-08
+  跑到 721、12-10 跑到 315、12-14 跑到 297 / 264、12-15 两轮跑到 58 / 48；后一轮
+  从 `cmd_0` 重写把前一轮的 0..N truncate 掉，累计约 1,700 条命令只剩 722 个文件
+  （约 6 成已丢）。修法：① 任务 id 改 `cmd_{uuid12}`（48 bit 随机）——顺带修同一
+  根因的第二面：id 会随结果/通知留在会话消息里，重启后复用旧序号会让历史里的
+  `task_id` 指到另一个任务；② 日志落 `{logs_dir}/{session_key}/{id}.log`
+  （按会话分桶，`session_dir_key` 净化 session id 防 `..` / `/` 穿越）；③ 同族命名
+  一并收：`bt_{uuid8}` → `bt_{uuid12}` 且 `task_results/{session_key}/{id}.md`、
+  `tool_output/{session_key}/{tag}-{ms}-{rand8}.txt`、旧同步路径
+  `exec-{uuid8}.log` → `exec-{uuid12}.log`。判别测试
+  `test_command_log_survives_manager_rebuild`（重建 manager 再跑一条——旧实现两次
+  都是 `cmd_0.log` 必红）+ `test_command_log_is_session_scoped_and_sanitized`；
+  `session_dir_key` 单测（穿越串 / 空串 / Windows 保留名 / 超长）。
 - **「后台命令完成后不自动汇总」——自动轮保险丝把正常的长任务接力误杀了**
   （用户实测 2026-12-15：`cmd_18` 的「后台命令完成」条已出现，之后再无汇总轮）。
   取证（session-18f0fa63c424bbbc）：08:46:20–08:55:16 连续 10 次自动轮，每轮都由

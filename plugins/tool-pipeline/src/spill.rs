@@ -113,7 +113,7 @@ impl ToolPostExecuteListener for ToolOutputSpillListener {
     async fn on_post_execute(
         &self,
         call: &ToolCall,
-        _session_id: &str,
+        session_id: &str,
         result: &mut Result<Value, TianyanError>,
         _elapsed: std::time::Duration,
     ) {
@@ -147,6 +147,9 @@ impl ToolPostExecuteListener for ToolOutputSpillListener {
             return;
         }
 
+        // 按会话分桶（与 command_logs / task_results 同一口径：`tool_output` 是
+        // 全体会话共享的持久目录，不分桶分不清归属；sanitize 防路径穿越）。
+        let dir = dir.join(tianyan::common::path::session_dir_key(session_id));
         match truncate_spill_with(&text, &dir, &call.function.name, max_lines, max_bytes).await {
             Ok(truncated) => {
                 // 竞态兜底：判定超限但落盘未截断（配置并发变更）→ 不改写。

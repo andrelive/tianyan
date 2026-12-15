@@ -186,3 +186,12 @@ DSH 的全局钩子同构，符合"已有链路不叠加抽象"。
 - **全量**：`cargo fmt --all --check` / `cargo clippy --workspace` /
   `cargo test -p tianyan-core --lib` / `cargo test -p tianyan-server` +
   `.\scripts\test.ps1 lint` 统一门禁。
+
+## 修订（2026-12-15）：落盘文件名与分桶
+
+`tool_output/` 是全体会话共享、跨进程持久的目录，落盘文件名原先只有
+`{tag}-{unix_ms}` 一个时间键（同一毫秒内同标签的两次落盘会互相覆盖），
+且不分会话。现与 `command_logs` / `task_results` 同一口径：
+`{data_dir}/tool_output/{session_key}/{tag}-{unix_ms}-{rand8}.txt`
+（`session_key` = `common::path::session_dir_key(session_id)`，净化防路径穿越；
+`rand8` = uuid4 前 8 位 hex，由 `truncate_spill_with` 生成）。

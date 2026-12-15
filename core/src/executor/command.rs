@@ -11,6 +11,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Mutex, Semaphore};
 
 use crate::common::error::{Result, TianyanError};
+use crate::common::path::session_dir_key;
 use crate::executor::truncate;
 
 pub(super) const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 30;
@@ -31,6 +32,19 @@ pub const INLINE_WAIT_SECS: u64 = 5;
 
 /// 后台命令任务 ID 前缀（`cmd_`；与委托后台任务的 `bt_` 区分）。
 pub const COMMAND_TASK_PREFIX: &str = "cmd_";
+
+/// 生成**跨进程唯一**的命令任务 id：`cmd_` + uuid4 前 12 位 hex（48 bit 随机）。
+///
+/// **不能用进程内计数器（`self.seq`）**：id 会随工具结果/完成通知永久留在
+/// 会话消息里，日志文件名又由它派生——而计数器每次 `CommandManager::new`
+/// （进程启动、agent 重建）归零，新进程复用旧 id 就会覆盖上一轮的同名日志
+/// （`command_logs/` 是全体会话共享、跨进程持久的目录）。
+///
+/// `seq` 仍保留为 [`CommandTask::seq`]（排序 / 逐出用），不再参与命名。
+fn new_command_id() -> String {
+    let hex = uuid::Uuid::new_v4().simple().to_string();
+    format!("{COMMAND_TASK_PREFIX}{}", &hex[..12])
+}
 
 /// 后台命令并发上限（防失控扇出；超出时排队等待许可）。
 ///
@@ -128,6 +142,10 @@ pub struct CommandTask {
     /// 进程 PID（spawn 成功后 Some）。
     pub pid: Option<u32>,
     /// 日志文件路径（完整输出；配置了 logs_dir 时 Some）。
+    ///
+    /// 形如 `{logs_dir}/{session_key}/{id}.log`：按会话分桶（`session_key` 是
+    /// 净化后的会话 id，见 [`session_dir_key`]），文件名用跨进程唯一的 `id`
+    /// （`cmd_{uuid12}`）——**不是**进程内序号，否则重启后新会话会覆盖旧日志。
     pub log_file: Option<String>,
     /// 输出尾部（截断，UTF-8 安全）。
     pub output_tail: String,
@@ -328,13 +346,12 @@ impl CommandManager {
             .await
             .map_err(|_| TianyanError::Custom("executor: 后台命令调度器已关闭".to_string()))?;
 
-        let id = format!(
-            "{}{}",
-            COMMAND_TASK_PREFIX,
-            self.seq.fetch_add(1, AtomicOrdering::SeqCst)
-        );
+        let seq = self.seq.fetch_add(1, AtomicOrdering::SeqCst);
+        let id = new_command_id();
         let now = now_ms();
-        let log_file = self.prepare_command_log(&id, command, cwd).await;
+        let log_file = self
+            .prepare_command_log(session_id, &id, command, cwd)
+            .await;
 
         let mut child = Self::spawn_shell_child(command, cwd)?;
         let pid = child.id();
@@ -356,7 +373,7 @@ impl CommandManager {
             output_tail: String::new(),
             created_at: now,
             completed_at: None,
-            seq: self.seq.load(AtomicOrdering::SeqCst) - 1,
+            seq,
             anchor_seq,
             cancel_source: None,
             working_directory,
@@ -416,13 +433,12 @@ impl CommandManager {
             .await
             .map_err(|_| TianyanError::Custom("executor: 命令调度器已关闭".to_string()))?;
 
-        let id = format!(
-            "{}{}",
-            COMMAND_TASK_PREFIX,
-            self.seq.fetch_add(1, AtomicOrdering::SeqCst)
-        );
+        let seq = self.seq.fetch_add(1, AtomicOrdering::SeqCst);
+        let id = new_command_id();
         let now = now_ms();
-        let log_file = self.prepare_command_log(&id, command, cwd).await;
+        let log_file = self
+            .prepare_command_log(session_id, &id, command, cwd)
+            .await;
 
         let mut child = Self::spawn_shell_child(command, cwd)?;
         let pid = child.id();
@@ -452,7 +468,7 @@ impl CommandManager {
             output_tail: String::new(),
             created_at: now,
             completed_at: None,
-            seq: self.seq.load(AtomicOrdering::SeqCst) - 1,
+            seq,
             anchor_seq,
             cancel_source: None,
             working_directory,
@@ -633,16 +649,25 @@ impl CommandManager {
     }
 
     /// 生成日志文件路径并预写命令回显头（未配置日志目录时返回 `None`）。
+    ///
+    /// 路径 = `{logs_dir}/{session_key}/{id}.log`：
+    /// - **按会话分桶**——`command_logs/` 是全体会话共享的持久目录，不分桶就
+    ///   分不清归属；`session_id` 经 [`session_dir_key`] 净化（客户端可传任意
+    ///   字符串，直接拼路径有穿越风险）；
+    /// - **文件名用跨进程唯一的 `id`**（见 [`new_command_id`]）——此前用
+    ///   进程内序号 `cmd_{seq}`，每次重启 / 重建 agent 序号归零，新会话把上一轮
+    ///   的同名日志直接 truncate 覆盖（`fs::write` 是覆盖写）。
     async fn prepare_command_log(
         &self,
+        session_id: &str,
         id: &str,
         command: &str,
         cwd: Option<&str>,
     ) -> Option<PathBuf> {
-        let path = self
-            .logs_dir
-            .as_ref()
-            .map(|dir| dir.join(format!("{id}.log")))?;
+        let path = self.logs_dir.as_ref().map(|dir| {
+            dir.join(session_dir_key(session_id))
+                .join(format!("{id}.log"))
+        })?;
         if let Some(parent) = path.parent() {
             let _ = tokio::fs::create_dir_all(parent).await;
         }
@@ -1721,10 +1746,14 @@ pub fn judged_command_name(segment: &str) -> String {
     extract_command_base(&inner)
 }
 
-/// 完整命令输出落盘（best effort）：`{log_dir}/exec-{uuid8}.log`。
+/// 完整命令输出落盘（best effort）：`{log_dir}/exec-{uuid12}.log`。
 ///
 /// 格式：`> $ (cwd) command` header + stdout 全文（stderr 非空时追加 `[stderr]` 分节）。
 /// 目录未配置或写失败时返回 None（仅告警，不影响命令结果与截断路径）。
+///
+/// 文件名带 uuid 前 **12** 位 hex（48 bit）而不是 8 位（32 bit）：目录是跨进程
+/// 持久的共享目录（实测 1.7 万个 `exec-*.log`），32 bit 在 1.7 万文件量级下生日
+/// 碰撞概率约 3.4%——撞了就静默覆盖另一条命令的日志。
 async fn write_full_output_log(
     log_dir: Option<&Path>,
     command: &str,
@@ -1738,7 +1767,7 @@ async fn write_full_output_log(
         return None;
     }
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let path = dir.join(format!("exec-{}.log", &id[..8]));
+    let path = dir.join(format!("exec-{}.log", &id[..12]));
     let mut content = format!(
         "> $ {}{}\n",
         cwd.map(|d| format!("({d}) ")).unwrap_or_default(),
@@ -2367,6 +2396,90 @@ mod tests {
             .await
             .unwrap();
         assert!(log.contains("Hello"), "日志文件应含完整输出");
+    }
+
+    /// 判别性回归（2026-12-15）：日志文件名不得由「进程内计数器」派生。
+    ///
+    /// 现场：`command_logs/` 是全体会话共享、跨进程持久的目录，而日志名是
+    /// `cmd_{seq}.log`——`CommandManager::new`（进程启动 / 配置热重载重建 agent）
+    /// 把 seq 打回 0，新会话从 `cmd_0.log` 重新写，把上一轮的同名日志 truncate 掉
+    /// （`D:\tianyan\command_logs` 实测 6 轮进程互相覆盖，约 6 成已丢）。
+    ///
+    /// 判别：重建一个等价于「重启」的新 manager 再跑命令，两次的 log_file 必须
+    /// 不同，且第一份日志内容原样还在。旧实现两次都是 `dir/cmd_0.log` → 必红。
+    #[tokio::test]
+    async fn test_command_log_survives_manager_rebuild() {
+        let _g = CHILD_REGISTRY_LOCK.lock().await; // 与 kill_all 类测试互斥（见常量注释）
+        let dir = tempfile::tempdir().unwrap();
+        let dir_path = dir.path().to_path_buf();
+
+        let m1 = CommandManager::new(Some(dir_path.clone()));
+        let t1 = m1
+            .spawn_background("sess-1", "echo FIRST_RUN", None, None, 0, None)
+            .await
+            .unwrap();
+        let t1 = wait_terminal(&m1, &t1.id).await;
+        let p1 = t1.log_file.clone().expect("应有日志文件");
+        assert!(
+            tokio::fs::read_to_string(&p1)
+                .await
+                .unwrap()
+                .contains("FIRST_RUN"),
+            "第一条日志应含 FIRST_RUN"
+        );
+        drop(m1);
+
+        // 等价于重启 / 配置热重载后重建：新 manager 的 seq 从 0 开始
+        let m2 = CommandManager::new(Some(dir_path.clone()));
+        let t2 = m2
+            .spawn_background("sess-2", "echo SECOND_RUN", None, None, 0, None)
+            .await
+            .unwrap();
+        let t2 = wait_terminal(&m2, &t2.id).await;
+        let p2 = t2.log_file.clone().expect("应有日志文件");
+
+        assert_ne!(p1, p2, "重建后的新命令不得复用上一轮的日志文件名");
+        let after = tokio::fs::read_to_string(&p1).await.unwrap();
+        assert!(
+            after.contains("FIRST_RUN") && !after.contains("SECOND_RUN"),
+            "上一轮的日志不得被覆盖：{after}"
+        );
+    }
+
+    /// 日志按会话分桶 + session id 净化：`{logs_dir}/{session_key}/{id}.log`。
+    ///
+    /// session id 可以由客户端传入任意字符串，直接拼路径有穿越风险（`..` / `/`）。
+    #[tokio::test]
+    async fn test_command_log_is_session_scoped_and_sanitized() {
+        let _g = CHILD_REGISTRY_LOCK.lock().await; // 与 kill_all 类测试互斥（见常量注释）
+        let dir = tempfile::tempdir().unwrap();
+        let manager = CommandManager::new(Some(dir.path().to_path_buf()));
+
+        let t_ok = manager
+            .spawn_background("sess-A", "echo ok", None, None, 0, None)
+            .await
+            .unwrap();
+        let p_ok = PathBuf::from(t_ok.log_file.clone().expect("应有日志文件"));
+        assert_eq!(
+            p_ok.parent().map(|p| p.to_path_buf()),
+            Some(dir.path().join("sess-A")),
+            "日志应落在会话自己的子目录里：{}",
+            p_ok.display()
+        );
+        wait_terminal(&manager, &t_ok.id).await;
+
+        // 恶意 session id：不得逃逸出 logs_dir
+        let t_evil = manager
+            .spawn_background("../../escape", "echo ok", None, None, 0, None)
+            .await
+            .unwrap();
+        let p_evil = PathBuf::from(t_evil.log_file.clone().expect("应有日志文件"));
+        assert!(
+            p_evil.starts_with(dir.path()),
+            "净化后仍必须在日志根目录之内：{}",
+            p_evil.display()
+        );
+        wait_terminal(&manager, &t_evil.id).await;
     }
 
     /// 造一条「慢命令」（取消 / 并发许可测试用）。
