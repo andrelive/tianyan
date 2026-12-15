@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **待办/目标窄条默认展开，条目一多遮住整页**（用户实测：38 条已完成待办把
+  页面遮住）。对齐 DSH `TodoPanel`：① 缺省折叠（字段 `todo_bar_expanded`，
+  `derive(Default)` → false；header 的 `待办 N 项（进行中 N）· 完成 N` 仍直接
+  可读，要看明细再点开）；② 展开且条目 > 6 时列表限高 180px + 内部滚动（外层
+  定高、内层 `overflow_y_scrollbar`，与 DSH `.list{max-height:180px;overflow-y:auto}`
+  同形）；自动化口 `/state` 的 `todo_bar_collapsed` 与 `/act` 的 `collapsed`
+  参数口径不变（内部换算）。
+
 ## [1.3.5] - 2026-12-15
 
 ### Fixed

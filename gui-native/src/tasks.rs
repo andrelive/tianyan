@@ -1406,7 +1406,8 @@ impl ClientApp {
         if self.data().todos.is_empty() && self.data().goals.is_empty() {
             return div().into_any_element();
         }
-        let collapsed = self.data().todo_bar_collapsed;
+        // 缺省折叠（对齐 DSH TodoPanel：展开态会压掉消息区，条目一多能遮住整页）
+        let collapsed = !self.data().todo_bar_expanded;
         let in_progress = self
             .data()
             .todos
@@ -1467,7 +1468,7 @@ impl ClientApp {
                         .text_color(rgb(colors::TEXT_TERTIARY())),
                 )
                 .on_click(cx.listener(|this, _, _window, cx| {
-                    this.data_mut().todo_bar_collapsed = !this.data().todo_bar_collapsed;
+                    this.data_mut().todo_bar_expanded = !this.data().todo_bar_expanded;
                     cx.notify();
                 })),
         );
@@ -1547,7 +1548,26 @@ impl ClientApp {
                 }
                 list = list.child(row);
             }
-            card = card.child(list);
+            // 条目多（实测 38 条全展开，把消息区压掉大半屏）→ 限高 + 内部滚动，
+            // 与 DSH TodoPanel 的 `.list { max-height: 180px; overflow-y: auto }`
+            // 同形状。条目少（≤ 阈值）不套滚动容器：固定高度会在短清单下留白。
+            //
+            // ⚠️ 外层给确定高度、内层滚动：`max_h` 与被 `overflow_y_scrollbar()`
+            // 包裹的元素不能是同一个（见 `msg.rs` 压缩点摘要的同一条结论——
+            // Scrollable 把尺寸样式复制到外层 root，元素自己留 `max_h` 就滚不动）。
+            const TODO_LIST_MAX_H: f32 = 180.0;
+            const TODO_LIST_SCROLL_THRESHOLD: usize = 6;
+            let item_count = self.data().goals.len() + self.data().todos.len();
+            card = card.child(if item_count > TODO_LIST_SCROLL_THRESHOLD {
+                div().h(px(TODO_LIST_MAX_H)).min_h_0().child(
+                    div()
+                        .id("todo-bar-scroll")
+                        .overflow_y_scrollbar()
+                        .child(list),
+                )
+            } else {
+                list
+            });
         }
         // 卡片本体限宽居中；左右各 16 的**通栏内缩由外层给**（`chat.rs::render_banners`），
         // 与输入卡片同一口径。这里再补一层 `px_4` 会让卡片比输入框窄 32px（用户实测）。

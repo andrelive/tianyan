@@ -577,7 +577,8 @@ impl ClientApp {
                 "title": &g.title, "status": &g.status, "progress": g.progress,
                 "todo_total": g.todo_total, "todo_done": g.todo_done,
             })).collect::<Vec<_>>(),
-            "todo_bar_collapsed": self.data().todo_bar_collapsed,
+            // 对外仍是「是否折叠」语义（自动化脚本在用）：存储是 `expanded`
+            "todo_bar_collapsed": !self.data().todo_bar_expanded,
             "approvals": self.data().pending_approvals.iter().map(|a| serde_json::json!({
                 "request_id": &a.request_id,
                 "description": &a.description,
@@ -1286,10 +1287,11 @@ impl ClientApp {
             // ---- 待办 / 审批 / 追问 ----
             // 同上：`collapsed` 显式指定，不带才取反
             "todo_bar" | "toggle_todo_bar" => {
-                self.data_mut().todo_bar_collapsed = cmd
+                let collapsed = cmd
                     .get("collapsed")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(!self.data().todo_bar_collapsed);
+                    .unwrap_or(self.data().todo_bar_expanded);
+                self.data_mut().todo_bar_expanded = !collapsed;
                 cx.notify();
             }
             // 上下文详情面板：`open` 显式指定，不带才取反（同上面两处的口径）

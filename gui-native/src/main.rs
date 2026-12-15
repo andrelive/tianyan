@@ -721,8 +721,13 @@ pub(crate) struct SessionData {
     pub(crate) todos: Vec<(String, String)>,
     /// 会话目标
     pub(crate) goals: Vec<GoalRow>,
-    /// 待办/目标窄条是否折叠
-    pub(crate) todo_bar_collapsed: bool,
+    /// 待办/目标窄条是否**展开**。
+    ///
+    /// 缺省折叠（`derive(Default)` → false）：展开态会占掉消息区高度，条目一多
+    /// （实测一次会话攒到 38 条）能把页面遮住。对齐 DSH TodoPanel —— 默认收起，
+    /// 进度计数在 header 上直接可读，要看明细再点开；展开后列表另有高度上限 +
+    /// 内部滚动（见 `tasks.rs::render_todo_bar`）。
+    pub(crate) todo_bar_expanded: bool,
     /// 本会话的后台任务（按 `parent_session_id` 过滤）
     pub(crate) tasks: Vec<TaskRow>,
     /// 任务面板是否折叠（折叠成 36px 竖条）
