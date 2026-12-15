@@ -274,8 +274,18 @@ self.tokens.input.max(self.tokens.cache.read)
   手里是 `Vec<Message>` 快照，轮内压缩对它不生效。请求进 `CompressionRequests`
   （按会话分条、后写覆盖先写），`AgentLoop` 在工具执行后看到请求即结束本轮。
 - 轮末 `handle_compression_request`：`force=true` 压缩（仍受 6 条下限保护）→ 刷新
-  `context_status` 快照（下一轮读到的是压缩后的数字）→ **有 active goal 才续跑** →
-  保险丝 60 次 / 1 小时。
+  `context_status` 快照（下一轮读到的是压缩后的数字）→ **有 active goal 才续跑**。
+- **保险丝在两条自动链的共同入口**（通知唤醒 `AgentWakeForwarder::wake` 与压缩续跑
+  `wake_for_continuation` 各一次 `Agent::allow_auto_turn`）：同一会话连续 10 次
+  **无进展**自动轮 → 熔断 + `warn`，并**保持熔断**直到用户发来新消息
+  （`reset_self_wake_chain`）。「有进展」= 本轮交付了新通知（`notice_cursor` 前移，
+  `note_auto_turn_progress` 清零计数）：正常长任务的自动接力（每条后台命令完成通知
+  拉起一轮、每轮都在干活）不熔断；只有水位不动（被唤醒却没交付任何通知，判据分叉的
+  空转形态）才累加。2026-12-15 修订：按「连续次数」一刀切会把正常长任务接力误杀
+  （10 轮都在改代码，第 11 条通知不再汇总）。
+  不接在单条链上：2026-12-14 的无限唤醒正是「保险丝只接了压缩续跑这一条」——
+  通知唤醒链没有闸门，空转 30+ 轮；旧阈值 60 次意味着按 6–8 秒一轮要 6 分钟才收手，
+  且旧实现在熔断时清表、下一轮又从头计数（等于「每 N 轮停一次」，仍无限）。
 - **续跑只在会话锁之外生效**：轮内只登记意图（`Agent::pending_continuation`），由持锁方在
   `drop(turn_guard)` 之后 `flush_pending_continuation`。就地唤醒会被 `turn_try_lock`
   判成「已有 loop 在跑」而丢弃（ADR-053 实测症状：压缩点已落库、续跑轮不出现）。

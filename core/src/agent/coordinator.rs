@@ -85,7 +85,7 @@ use async_trait::async_trait;
 
 use crate::agent::agent_core::Agent;
 use crate::agent::stream_forward::spawn_null_forwarder;
-use crate::agent::types::{AgentResponse, AgentState, StreamEventSender};
+use crate::agent::types::{AgentResponse, AgentState, StreamEventSender, TurnKind};
 use crate::common::error::Result;
 use crate::common::types::Message;
 
@@ -362,10 +362,19 @@ impl AgentCoordinator for Agent {
             )
             .await?;
 
+        // 收尾（唯一出口）：非流式没有 `turn_state` 可发，只清槽。
+        // 非流式路径没有取消源（`cancel` 传 None），`cancelled` 恒为 false。
+        self.finish_turn(session_id, None, TurnKind::User, false)
+            .await;
         // 锁释放后才 flush「压缩后续跑」：锁内唤醒会被 `turn_try_lock` 判为
         // 「已有 loop 在跑」而丢弃（ADR-053 实测 bug）。
         drop(turn_guard);
-        self.flush_pending_continuation(session_id).await;
+        self.flush_continuation_unless_cancelled(session_id, false)
+            .await;
+        // 放锁后再判一次「有没有未交付通知」：落在轮内最后一个检查点之后的通知
+        // 只能靠这里补一发，否则没有任何人再唤醒（2026-12-14 实测缺口的落点）。
+        // 非流式路径没有取消源 → `cancelled` 恒为 false。
+        self.wake_for_pending_notice(session_id, false).await;
         Ok(response)
     }
 
@@ -399,14 +408,17 @@ impl AgentCoordinator for Agent {
         );
         // ADR-035 §9：轮状态 running（auto=false 用户轮）——前端据此联动
         // 输入框与停止按钮（U10）。配对 idle 在函数退出时发出。
-        sender.send_turn_state(true, false).await;
+        sender.send_turn_state(true, false, TurnKind::User).await;
 
         // 状态加载失败：经流式通道下发错误事件（调用方映射为 error 事件 +
         // HTTP 错误，与锁外加载返回 Err 的语义一致）。
         let state = match self.load_and_build_state(session_id).await {
             Ok(s) => s,
             Err(e) => {
-                sender.send_turn_state(false, false).await;
+                // 早期失败出口也必须走唯一收尾：否则加载失败会留下残留取消槽，
+                // `has_active_turn` 恒真 → 快照帧永久 running、停止端点恒 cancelling。
+                self.finish_turn(session_id, Some(&sender), TurnKind::User, false)
+                    .await;
                 sender.send_error(&format!("处理失败：{}", e)).await;
                 return Ok(());
             }
@@ -451,26 +463,37 @@ impl AgentCoordinator for Agent {
                 },
             )
             .await;
-        // 清理会话取消槽：仅正常结束时清理。用户停止（cancel 置位）时保留——
-        // 已转入后台的委托子代理仍要看到取消标志并退出（否则"停止"对
-        // 后台任务无效）；下次请求会注入新的取消槽覆盖本槽。
+        // 收尾（唯一出口，见 `Agent::finish_turn` 的文档）：清会话取消槽 +
+        // 发 `turn_state(idle)`（与开头 running 配对，ADR-035 §9）。
+        //
+        // 清槽**无条件**（正常结束 / 取消 / 失败一视同仁）：槽是「停止端点的置位
+        // 入口」，不是「取消标志的存放处」。已派生的委托子代理在 spawn 时就克隆走
+        // 了这份 `Arc`（`shared_cancel` → `cancel_mirror`），清槽不会让它们失去取消
+        // 信号；反过来，残留槽会让 `has_active_turn` 永久报「有活跃轮」——快照帧
+        // 恒 running、停止端点恒 cancelling，前端按钮再也按不回来（2026-12-14 实测）。
+        //
+        // `cancelled` 在这里就要算出来：它同时决定「本轮注入的通知算不算已交付」
+        // （见 `finish_turn` 的 ①）与「续跑意图丢不丢」。
         let cancelled = cancel
             .as_ref()
             .map(|c| c.load(std::sync::atomic::Ordering::SeqCst))
             .unwrap_or(false);
-        if !cancelled {
-            self.agent_loop
-                .tool_registry()
-                .set_delegation_cancel(session_id, None)
-                .await;
-        }
-        // ADR-035 §9：轮状态 idle（与开头 running 配对）
-        sender.send_turn_state(false, false).await;
+        self.finish_turn(session_id, Some(&sender), TurnKind::User, cancelled)
+            .await;
 
+        // 用户停止时**丢弃**续跑意图：`pending_continuation` 是「压缩后接着干」的
+        // 登记，与补唤醒（`loop::wake_if_pending_notices`）属于同一条自动接力链。
+        // 用户点停止的意思是不再继续，不是「换个入口继续」——留着它，收尾放锁后
+        // 会立刻起一条看不出区别的新轮（2026-12-14 实测：连点两次停止，每次都有
+        // 新轮接手，界面上一直是「思考中 + 工具步骤」）。
         // idle 之后再放锁、再 flush：前端先看到这一轮收尾，再看到下一轮开始
         // （顺序与唤醒轮一致）；锁内唤醒会被 `turn_try_lock` 丢弃。
         drop(turn_guard);
-        self.flush_pending_continuation(session_id).await;
+        self.flush_continuation_unless_cancelled(session_id, cancelled)
+            .await;
+        // 同上：轮外补偿唤醒（用户轮 / 唤醒轮共用同一处判断）。
+        // 被「停止」的轮不得补唤醒（否则收尾立刻起一条新轮，用户看到「停不下来」）。
+        self.wake_for_pending_notice(session_id, cancelled).await;
         Ok(())
     }
 
@@ -504,7 +527,8 @@ impl AgentCoordinator for Agent {
         // 无事件转发通道（webhook 唤醒路径）：统一 null 转发器——消费端
         // 存活（持续排空，不阻塞发送端），事件静默丢弃，唤醒轮本身正常执行。
         let (sender, _handle) = spawn_null_forwarder(session_id);
-        self.process_wake(session_id, sender).await;
+        self.process_wake(session_id, sender, TurnKind::Notice)
+            .await;
     }
 
     async fn initialize(&self) -> Result<()> {

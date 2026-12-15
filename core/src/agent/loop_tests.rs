@@ -2245,7 +2245,7 @@ async fn test_inject_skips_non_notice_and_picks_up_new_notice() {
 /// 挡掉（「后台任务完成却没有汇总」的真凶）。所以断言前必须等一小段；重试是幂等的，
 /// 次数只断下界不做精确匹配。
 #[tokio::test]
-async fn test_wake_only_when_unconsumed() {
+async fn test_wake_only_when_pending_notice() {
     let (agent_loop, _store, working_sets) = make_loop_with_store().await;
     let ws = working_sets.ensure("s1").await.unwrap();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -2255,14 +2255,14 @@ async fn test_wake_only_when_unconsumed() {
         .set_waker(Arc::new(CountingWaker(calls.clone())))
         .await;
 
-    // 已消费到库尾 → 不唤醒（9 轮风暴的直接来源之一）
-    ws.mark_consumed(ws.last_seq());
+    // 通知水位推到库尾（= 没有待交付通知）→ 不唤醒（9 轮风暴的直接来源之一）
+    ws.commit_notice_cursor(ws.last_seq()).await.unwrap();
     agent_loop.wake_if_pending_notices("s1").await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
         0,
-        "无未消费消息时一次都不该唤醒"
+        "无待交付通知时一次都不该唤醒（判据已从「有未读消息」改为「有未交付通知」）"
     );
 
     // 新通知落库（未消费）→ 延后补一轮唤醒
@@ -2288,22 +2288,138 @@ async fn test_wake_only_when_unconsumed() {
         "有未消费通知时必须补唤醒（延后生效；同步请求会被轮内持锁挡掉）"
     );
 
-    // 注入后（消费水位推进）→ 不再重复唤醒。
+    // 注入 **不等于** 交付（at-least-once）：注入后只记账，仍会被判为待办。
     // 先等上一段的重试链**完整**跑完：三次 `sleep` 是顺序累加的
     // （150 + 500 + 1500 = 2150ms），不是取最大值——等少了会让最后一次重试
-    // 落在快照之后，把「已消费不该再唤醒」的断言撞红（第一版就是这么错的）。
+    // 落在快照之后，把断言撞红（第一版就是这么错的）。
     tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
-    let before = calls.load(Ordering::SeqCst);
+    let after_wake = calls.load(Ordering::SeqCst);
     let mut messages: Vec<Message> = Vec::new();
     assert!(agent_loop.inject_pending_if_any(&mut messages, "s1").await);
+    agent_loop.wake_if_pending_notices("s1").await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    assert!(
+        calls.load(Ordering::SeqCst) > after_wake,
+        "注入 ≠ 交付：未确认前仍算待办（取消后要能重投，这正是 at-least-once）"
+    );
+
+    // 确认交付（模拟 `finish_turn` 的正常收尾）→ 之后不得再唤醒。
+    let upto = ws.pending_notice_upto().expect("注入后应有待确认记账");
+    ws.commit_notice_cursor(upto).await.unwrap();
+    ws.clear_pending_notice();
+    tokio::time::sleep(std::time::Duration::from_millis(2300)).await;
+    let before = calls.load(Ordering::SeqCst);
     agent_loop.wake_if_pending_notices("s1").await;
     tokio::time::sleep(std::time::Duration::from_millis(300)).await;
     assert_eq!(
         calls.load(Ordering::SeqCst),
         before,
-        "已消费后不得重复唤醒（取代 T1-23 的水位失效判定）"
+        "确认交付之后不得再唤醒（判据只看未交付通知）"
     );
 }
+
+/// 注入**只记账、不推进持久水位**：取消后必须还能被重投（at-least-once）。
+///
+/// 判别力：把 `inject_pending_if_any` 里的 `note_notice_injected` 换回
+/// `commit_notice_cursor`，这条立刻变红——那正是「注入之后、请求返回之前被取消
+/// → 通知永久丢失」的形态（2026-12-14 复盘 §7.7）。
+#[tokio::test]
+async fn test_inject_records_pending_but_keeps_cursor() {
+    let (agent_loop, _store, working_sets) = make_loop_with_store().await;
+    let ws = working_sets.ensure("s1").await.unwrap();
+    let seq = ws
+        .append(
+            &StructuredMessage::system("s1", "[后台任务完成] 汇总（bt_1）"),
+            true,
+        )
+        .await
+        .unwrap();
+    let before = ws.notice_cursor();
+
+    let mut messages: Vec<Message> = Vec::new();
+    assert!(
+        agent_loop.inject_pending_if_any(&mut messages, "s1").await,
+        "通知应被注入上下文"
+    );
+    assert_eq!(
+        ws.notice_cursor(),
+        before,
+        "注入不得前推持久水位（否则取消就会吞掉这条通知）"
+    );
+    assert_eq!(ws.pending_notice_upto(), Some(seq), "应记下待确认上界");
+    assert!(
+        ws.has_pending_notice().await,
+        "未确认交付 → 仍算待办（取消后能重投）"
+    );
+
+    // 正常收尾确认：水位前推、记账清空
+    let upto = ws.pending_notice_upto().unwrap();
+    ws.commit_notice_cursor(upto).await.unwrap();
+    ws.clear_pending_notice();
+    assert!(!ws.has_pending_notice().await, "确认后不再算待办");
+}
+
+/// 取消（用户点「停止」）之后**不得**补唤醒。
+///
+/// 2026-12-14 用户实测「连点两次停止都中止不了，界面像在思考」：被取消的轮往往
+/// 停在「还没走到轮边界注入」的位置，旧判据（`has_unconsumed`，库尾 > 读水位）必然
+/// 为真 → `wake_if_pending_notices` 延后 150ms 请求唤醒 → **新的唤醒轮接手继续干活**。
+/// 现在有两道保险：① 取消后直接跳过补唤醒；② 判据换成 `has_pending_notice`
+/// （只认未交付的通知，自己写下的消息不算）。
+/// 对用户来说这不是「停下来」，而是同一会话里又冒出「思考过程 + grep/read_file」，
+/// 只能再点一次；再取消、再补唤醒。
+///
+/// 判别力：把 `run_turns_with_notice_check` 里的 `is_cancelled` 提前返回删掉，
+/// 这条立刻变红（calls ≥ 1）。
+#[tokio::test]
+async fn test_cancelled_turn_does_not_wake() {
+    let (agent_loop, _store, working_sets) = make_loop_with_store().await;
+    let ws = working_sets.ensure("s1").await.unwrap();
+    // 取消的轮收尾时就是这个状态：有未消费通知
+    ws.append(
+        &StructuredMessage::system("s1".to_string(), "[后台任务完成] 审查（bt_1）".to_string()),
+        true,
+    )
+    .await
+    .unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    agent_loop
+        .tool_registry
+        .background_tasks
+        .set_waker(Arc::new(CountingWaker(calls.clone())))
+        .await;
+
+    // 预置取消标志：轮顶即返回 Cancelled（模拟「用户已点停止」）
+    let cancel = Arc::new(AtomicBool::new(true));
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<AgentStreamChunk>>(8);
+    tokio::spawn(async move { while rx.recv().await.is_some() {} });
+    let mut messages: Vec<Message> = Vec::new();
+    let result = agent_loop
+        .run_stream(
+            &mut messages,
+            StreamEventSender::new(tx),
+            "s1",
+            None,
+            "test-model",
+            Some(&cancel),
+            None,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(result, Ok(AgentLoopResult::Cancelled { .. })),
+        "预置取消应直接返回 Cancelled"
+    );
+
+    // 覆盖延后重试链的第一次（150ms）+ 余量
+    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        0,
+        "取消后不得补唤醒：否则新唤醒轮接手，用户看到的是同会话继续「思考 + 工具步骤」"
+    );
+}
+
 // ── 子代理轮边界压缩（ADR-053「未做 2」补齐）─────────────────────────────
 //
 // 为什么值得单测：子代理走 `run_stream` 直连，不经过 `Agent::run_agent_turn`

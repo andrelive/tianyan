@@ -123,6 +123,20 @@ pub enum AgentLoopResult {
     },
 }
 
+impl AgentLoopResult {
+    /// 循环步数（一次 LLM 请求 + 其工具执行 = 一步）。
+    ///
+    /// 自动轮的「有进展」判据之一：`turns > 1` 说明本轮**执行过工具调用**
+    /// （只有一步就收尾 = 模型只回了一句话，没有任何工具执行）。
+    pub fn turns(&self) -> usize {
+        match self {
+            Self::Answer { turns, .. }
+            | Self::Cancelled { turns, .. }
+            | Self::MaxTurnsReached { turns, .. } => *turns,
+        }
+    }
+}
+
 // AgentLoopError replaced with TianyanError::Custom("agent_loop: ...")
 
 /// 单轮迭代的回合级上下文。
@@ -340,13 +354,25 @@ impl AgentLoop {
         }
         let delta = ws.delta_since(ws.last_consumed_seq()).await;
         let mut appended = 0usize;
+        // 本次注入的通知里最靠后的 seq：这里只**记账**「已交付候选」，真正的确认在
+        // `Agent::finish_turn`（轮成功收尾才前推水位；取消 / 失败丢弃 → at-least-once）。
+        let mut delivered_upto: Option<i64> = None;
         for (seq, msg) in &delta {
             if crate::agent::background::is_event_notice(msg) {
                 messages.push(Message::system(crate::agent::background::message_text(msg)));
                 appended += 1;
+                delivered_upto = Some(delivered_upto.map_or(*seq, |v: i64| v.max(*seq)));
             }
             // 非通知消息同样标记已消费（无需注入，但已处理到）
             ws.mark_consumed(*seq);
+        }
+        if let Some(upto) = delivered_upto {
+            // 只**记账**，不动持久水位：确认交付发生在轮的收尾
+            // （`Agent::finish_turn`）；取消 / 失败则丢弃记账 → 通知下次重新投递。
+            //
+            // 注入即前推水位，会让「注入之后、请求返回之前」被取消的那条通知被永久
+            // 当成已交付——这正是 at-most-once 的丢消息通道（2026-12-14 复盘 §7.7）。
+            ws.note_notice_injected(upto);
         }
         if appended > 0 {
             tracing::info!(
@@ -358,19 +384,26 @@ impl AgentLoop {
         appended > 0
     }
 
-    /// 轮收尾补唤醒（ADR-035 §4）：若仍有未消费新消息（如 loop 因轮数上限退出时
+    /// 轮收尾补唤醒（ADR-035 §4）：若仍有**未交付的通知**（如 loop 因轮数上限退出时
     /// 落库的通知）→ 请求一次唤醒。是否真的起一轮由幂等入口判定
-    /// （`AgentWakeForwarder` 的 `try_lock`）。
+    /// （`AgentWakeForwarder` 的 `try_lock` + `has_pending_notice`）。
+    ///
+    /// 判据是 `has_pending_notice()`（只看 `session_meta.notice_cursor` 之后的
+    /// **通知类**消息），**不是** `has_unconsumed()`（库尾 > 读水位）。后者把本轮
+    /// 自己写的 assistant / tool 也算「有未读」——于是每次正常收尾都判「有事要办」，
+    /// 150ms 后请求唤醒，唤醒轮结束再判再唤醒：2026-12-14 实测 41 次唤醒轮 vs
+    /// 20 次用户轮，其中大部分是这条误判。
+    ///
     pub(crate) async fn wake_if_pending_notices(&self, session_id: &str) {
-        let has_unconsumed = match self.tool_registry.working_sets.as_ref() {
+        let has_pending = match self.tool_registry.working_sets.as_ref() {
             Some(reg) => match reg.get(session_id).await {
-                Some(ws) => ws.has_unconsumed(),
+                Some(ws) => ws.has_pending_notice().await,
                 None => false,
             },
             // 未装配工作集（测试桩）：保持旧行为（请求唤醒，不自行判定）
             None => true,
         };
-        if !has_unconsumed {
+        if !has_pending {
             return;
         }
         // ⚠️ 本方法在**轮内**被调用（`run_agent_turn` / `process_wake_locked` 全程持有
@@ -386,8 +419,8 @@ impl AgentLoop {
         //
         // 所以必须延后到放锁之后再请求。三次递增重试覆盖「收尾还有落库/事件/压缩续跑
         // 等收尾工作」的耗时；幂等由 `AgentWakeForwarder` 双重保证——`turn_try_lock`
-        // 拒绝重复 loop，`has_unconsumed` 拒绝已消费的空转轮。若期间用户发了一轮并
-        // 消化了通知，后续重试会因「无未消费」自行退出。
+        // 拒绝重复 loop，`has_pending_notice` 拒绝已交付的空转轮。若期间用户发了一轮
+        // 并消化了通知，后续重试会因「无待交付通知」自行退出。
         let tasks = self.tool_registry.background_tasks.clone();
         let sid = session_id.to_string();
         tokio::spawn(async move {
@@ -434,6 +467,20 @@ impl AgentLoop {
                 step,
             )
             .await;
+        // 用户显式停止（或服务关停置位）之后**不得**补唤醒。
+        //
+        // 取消的轮往往在「还没走到轮边界注入」的位置就退出了，收尾时
+        // `ws.has_unconsumed()` 必然为真 → `wake_if_pending_notices` 延后 150ms
+        // 请求唤醒 → 唤醒轮接手继续干活。对用户来说这不是「停止成功」，而是一条
+        // 看不出区别的新轮（同一会话、同一套渲染）：他刚点掉「思考过程 + grep」，
+        // 一秒后又是同样的步骤，只能再点一次；再取消、再补唤醒……
+        // （2026-12-14 实测：`AgentLoop 被取消` 在 6 秒内出现三次，界面像在思考。）
+        //
+        // 未消费的通知不会丢：它们留在库里，用户下次发言时由轮边界的
+        // `inject_pending_if_any` 自然消费。
+        if Self::is_cancelled(cancel) {
+            return result;
+        }
         self.wake_if_pending_notices(session_id).await;
         result
     }

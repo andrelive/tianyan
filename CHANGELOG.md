@@ -7,6 +7,140 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **「后台命令完成后不自动汇总」——自动轮保险丝把正常的长任务接力误杀了**
+  （用户实测 2026-12-15：`cmd_18` 的「后台命令完成」条已出现，之后再无汇总轮）。
+  取证（session-18f0fa63c424bbbc）：08:46:20–08:55:16 连续 10 次自动轮，每轮都由
+  上一条后台命令完成 / 失败通知拉起、且**每轮都在干活**（apply_edit 改 SFC、
+  `npx vue-tsc` / `npm run check`、git add），08:57:52 日志
+  `自动轮保险丝熔断 … rounds=10 elapsed_secs=691 limit=10`；同一时刻 `cmd_18` 的
+  完成通知（seq 1533）落库，`notice_cursor = 1528`、`has_pending_notice = true`，
+  但 `AgentWakeForwarder::wake` 的 `allow_auto_turn` 返回 false → 不再起轮；
+  熔断保持到用户新消息 ⇒ **该会话之后所有通知都不再自动汇总**。
+  根因：保险丝的判据是「连续自动轮次数」，区分不了「每轮都交付并干活的正常接力」
+  与「什么都没交付的空转」（2026-12-14 的无限唤醒是后者：`notice_cursor` 不动）。
+  阈值 10 的假设「正常长任务自动接力极少超过 10 次」也被证伪——一条后台命令完成
+  通知拉起一轮，一个批量改造任务的 10 条命令就是 10 轮。
+  修法：计数改为「连续**无进展**自动轮」——轮末 `finish_turn` 之后若
+  `notice_cursor` 比轮开始前大（交付了新通知）→ `note_auto_turn_progress` 清零；
+  只有水位没动才累加，10 次仍熔断、仍保持到用户新消息（防空转的兜底不变）。
+  判别测试 `test_auto_turn_progress_resets_fuse_counter`（删掉清零立刻变红）+
+  结构断言 `auto_turn_progress_is_wired`（成功出口必须接记账）。
+
+- **「停止」后仍可能补唤醒一轮**（同族：放锁后的补偿入口没有取消闸门）。
+  2026-12-14 的「取消后不补唤醒」只接在 `run_turns_with_notice_check`（轮内延迟重试）
+  与 `flush_continuation_unless_cancelled` 上，而放锁后的补偿入口
+  `Agent::wake_for_pending_notice` 不看取消：取消的轮不确认通知（at-least-once，
+  水位不动）→ 此刻 `has_pending_notice()` 仍为真 → 放锁后请求唤醒 → 立刻起一条
+  看不出区别的新轮（用户刚点掉「思考过程 + 工具步骤」，下一秒又是一模一样的轮）。
+  修法：`wake_for_pending_notice(session_id, cancelled)` 加参数，被取消直接返回
+  false（通知留在库里，用户下次发言随历史带入），5 个放锁出口都传本轮的
+  `cancelled`（非流式无取消源传 `false`）；判别断言并进
+  `test_wake_after_turn_end_for_pending_notice`，结构断言
+  `wake_after_turn_end_is_wired` 锁「流式出口必须传 cancelled」。
+
+- **自动轮保险丝只接了一半，且熔断会自我重置**（结构性加固，承接这次无限唤醒）：
+  ① **覆盖**：`Agent::allow_auto_turn` 现在由**两条自动链各自的起轮入口**调用
+  （`AgentWakeForwarder::wake` 与 `wake_for_continuation`）。此前全仓只有一处调用
+  —— `handle_compression_request`（压缩续跑链），通知唤醒链**没有闸门**，本次
+  30+ 轮空转正是从这条没闸门的链漏出去的。
+  ② **持续性**：熔断后**保持熔断**直到用户发来新消息（`reset_self_wake_chain`）。
+  旧实现在熔断时把计数 `remove` 掉，下一次调用又从头计数 —— 等于「每 N 轮停一次」，
+  自动链依旧无限。
+  ③ **阈值 60 → 10**：按 6–8 秒一轮，60 次允许空转 6 分钟；10 次约一分钟就能收手，
+  正常长任务的自动接力极少超过 10 次（超过说明该由用户看一眼）。
+  ④ **结构断言** `auto_turn_entries_are_fused`：两条入口各必须有一次
+  `allow_auto_turn`，且轮内「登记续跑意图」处不得再计数（否则一次续跑扣两次额度）。
+  ⑤ **触发源记账**：自动轮开始/结束各一条 `info`，带 `kind` 与
+  `notice_cursor_before → after` —— 下次出现连环，一行日志就能看出谁在驱动。
+
+- **工具卡高度过高、正文串进相邻项**（用户实测：装 1.3.4 后消息列表不如以前稳）。
+  `VirtualList` 先按 size hint 布局，实际更高时 gpui **不裁剪子元素**，内容就画进
+  相邻项的区域；而 hint 的兜底原本取全表高度均值，长工具卡被估矮。两处一起改：
+  ① 兜底改为**按 role 分桶取同类最大值**（工具卡 40–200px、正文 40–300px 量级不同，
+  一个全局均值让两类互相污染；高估只多留白，低估会错位，两者代价不对称）；
+  ② 每个列表项外层加 `overflow_hidden()` —— 即使估计偏小，溢出也只能被裁掉，
+  不再串到别的卡片上。
+
+- **「后台任务没完成，主会话却一直被自动唤醒」**（用户实测：一个会话 3 分钟里起了
+  30+ 轮，每轮 6–8 秒，每轮都只说「本轮无后台任务完成」）。根因是**交付确认只挂在
+  注入路径上**：历史组装本身已把「库尾之前的通知」放进本轮上下文（`assemble_with`
+  不过滤 system 通知），但 `assemble_context` 结尾只 `mark_consumed(last_seq)`，
+  没有记账「这批通知已交付」——而注入路径（`inject_pending_if_any`）只看「组装
+  **之后**新落库」的增量。于是装配前落库的通知永远走不到 `note_notice_injected`，
+  `notice_cursor` 停在最后一次注入的位置；而它正是唤醒判据
+  （`has_pending_notice`）⇒ 每轮收尾都判「还有待交付通知」⇒ 补唤醒 ⇒ 唤醒轮组装、
+  退出、再判 ⇒ 无限空转。取证（`diag_notice` 直查库）：本会话
+  `notice_cursor = 923` / 库尾 1083，seq 944 的 `[后台命令完成]` 早已在上下文里；
+  另一会话 `notice_cursor = 569` / 库尾 732，seq 602 的完成通知同样早已汇总过。
+  修法：`assemble_context` 把「历史已包含到库尾」记为**交付候选**
+  （`note_notice_injected(last_seq)`），仍由 `finish_turn` 在轮成功收尾时确认、
+  取消时丢弃 —— at-least-once 不变。判别测试
+  `test_assembled_notice_is_confirmed_at_turn_end`（删掉那句话立刻变红）+ 对照
+  `test_cancelled_turn_does_not_confirm_assembled_notice`。另加**空转告警**：唤醒轮
+  既无组装记账也无注入记账、却仍判有待交付通知时 `warn`，下次判据分叉在日志里直接
+  可见（不再表现为静默的无限唤醒）。
+
+- **新建会话首条消息丢掉模型与思考档位**（用户实测：新建会话选 `max`，会话建立后
+  仍是 default，选择器还显示「…」）。根因是**换槽时序**：`send_text` 必须先把
+  `current_session` 换成新生成的会话 id（事件按 `session_id` 路由，id 要先定），
+  而 `ClientApp::data()` / `data_mut()` 都按 `current_session` 取槽 —— 换槽之后读到
+  的是新槽的默认值（`session_model = None`、`thinking = None`、`thinking_loaded =
+  false`）。于是首条消息的 `ChatRequest` 里根本没有 `model` / `provider` /
+  `thinking`，服务端建会话时按全局默认固化（回来就是 default），选择器又因
+  `thinking_loaded = false` 卡在「…」；用户刚选的档位留在草稿槽里被丢弃。
+  修法：`prepare_send_slot` 把「取选择 → 换槽 → 写选择」锁成一次动作，并**丢弃**
+  草稿槽（避免下一次「+ 新建」带出上一条新会话的旧选择）；`start_new_session`
+  清槽时保留模型与思考档位（清的是消息 / 用量这类会话事实，不是用户这次对话的
+  选择）。单测 `new_session_slot_carries_selection` 等三条锁住槽位迁移。
+- **「停止」点了停不下来：取消之后自动接力又起一轮**（用户实测：连点两次都中止不了，
+  界面上一直是「思考过程 + grep / read_file」）。真凶不是「后台任务在跑」——用户当时
+  没有任何后台任务，触发源是**未消费通知**：
+  ① **主因 · 取消后仍补唤醒**：`run_turns_with_notice_check` 在轮收尾时无条件调用
+  `wake_if_pending_notices`。而被取消的轮往往停在「还没走到轮边界注入」的位置，
+  收尾时 `ws.has_unconsumed()` 必然为真 → 延后 150ms 请求唤醒 → **新的唤醒轮接手
+  继续干活**（同会话、同渲染，用户完全分辨不出这是另一条轮，只能再点一次）→
+  再取消、再补唤醒。日志实锤：`AgentLoop 被取消` 在 6 秒内出现三次（turns=3 / 2 / 2），
+  每次取消后 1~5 秒内都有新的 `chat_completion_stream`，且该会话消息在「流式处理
+  完成」之后仍在增长。修法：取消（含服务关停）时**不补唤醒**，未消费通知留在库里，
+  用户下次发言时由轮边界注入自然消费；同理，`pending_continuation`（压缩后续跑）
+  在取消时**丢弃**而不是 flush —— 两者是同一条自动接力链。
+  ② **残留取消槽让「有没有轮在跑」永久为真**：轮收尾时「用户停止」分支刻意保留会话
+  取消槽（本意是让转后台的委托子代理仍能看到取消），但同一个槽是 `has_active_turn` /
+  `cancel_active_turn` 的判据 —— 轮早已退出，服务端却一直报告「有活跃轮」：快照帧
+  `turn.state` 恒为 running（`apply_snapshot` 每次校正都把前端按回「停止」），停止端点
+  也一直返回 `cancelling`（命中一个已无 loop 的旧标志）。已派生的委托子代理在 spawn
+  时就克隆了这份 `Arc`（`shared_cancel` → `cancel_mirror`），清槽不影响它们收到取消，
+  因此改为**无条件清理**。
+  ③ **前端只认 HTTP 200、且没有兜底收敛**：`stop_current_turn` 不看响应体 `status`，
+  服务端答 `no_active_stream` 时本地 `busy()` 仍是脏的；而 `turn_state(idle)` 走有界
+  事件总线（尽力而为，日志实测大量「消费落后于到达」），丢一条就让按钮永久卡住。
+  现在按 `status` 分派、`no_active_stream` 时就地校正，并在取消后按 1s / 2s / 3s
+  强制重订阅快照帧（`turn.state` 是权威值）直到不再「忙」。
+  另外 `turn_state` 事件本就带 `auto` 字段：自动轮（后台任务汇总 / 压缩续跑）接在
+  用户轮后面时，状态行如实写「后台自动续跑中（可再次停止）」，不再让用户误以为
+  「停止没生效」。
+
+- **轮收尾收敛为单一出口**（P1）：新增 `Agent::finish_turn`（清会话取消槽 + 发
+  `turn_state(idle)` + 确认/丢弃本轮注入的通知），用户轮、唤醒轮、非流式与早期失败
+  出口全部只许调它；结构断言 `turn_finish_has_single_exit` 锁住「清槽与
+  `turn_state(idle)` 各只出现一次，且不得被条件包住」。改这一处时暴露出**第三个漏判**：
+  `process_message_stream` 的早期失败出口（`load_and_build_state` 失败）只发 idle
+  不清槽，等于给会话挂上一个永久「有活跃轮」——此后停止端点一直返回 `cancelling`、
+  快照帧恒 `running`。
+- **唤醒判据从「有未读消息」改为「有未交付通知」**（P2）：`has_unconsumed()`
+  （库尾 > 读水位）把本轮自己写的 assistant / tool 也算「有未读」，于是每次正常收尾
+  都判「有事要办」→ 补唤醒 → 唤醒轮结束再判再唤醒（2026-12-14 实测 41 次唤醒轮
+  vs 20 次用户轮，多余的大半来自这条误判）。新增 `WorkingSet::has_pending_notice()`：
+  只认 `is_event_notice`（system + `[后台任务`/`[后台命令`/`[后台服务` 前缀）且 seq
+  在 `notice_cursor` 之后的消息。轮末补唤醒与 `AgentWakeForwarder` 的第二道门都改用它。
+- **通知不再「注入即消费」**（P2，at-least-once）：注入只记账
+  （`WorkingSet::note_notice_injected`），**轮成功收尾**才前推并落库
+  （`commit_notice_cursor`）；取消 / 失败只清记账、水位不动 → 下次重新投递。水位
+  持久化在新增列 `session_meta.notice_cursor`（迁移 v9；旧会话按库尾起算，不重放历史
+  通知）。修的是「注入之后、请求返回之前被取消 → 通知被永久当成已交付」的丢消息通道；
+  判别测试 `test_inject_records_pending_but_keeps_cursor`（换回「注入即前推」立刻变红）。
+
 ## [1.3.4] - 2026-12-10
 
 ### Fixed

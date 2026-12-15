@@ -772,7 +772,13 @@ impl ClientApp {
         // 「新会话」的数据槽要清：视图态（键 `None`）有 park/restore 语义，允许恢复
         // 上一次「输入到一半的新会话」；但**数据**属于会话事实，不能跟着复用 ——
         // 否则新建第二个会话时，上一条新会话的用量 / 上下文占用会被当成它的事实读出来。
+        //
+        // **会话级选择（模型 / 思考档位）例外**：它是用户当前这次对话的选择，不是
+        // 上一条会话的事实。跟着清掉的后果是「先选 max、再点 + 新建 → 选择消失」，
+        // 与「新建会话后选的档位被丢弃」是同一个根因（见 `SessionSelection` 文档）。
+        let selection = self.data().selection();
         self.session_state.remove("");
+        self.data_mut().apply_selection(&selection, false);
         // 「新会话」也有一份自己的视图状态（键 = None）：之前 park 过就恢复，
         // 首次则清默认。这样「新建会话 → 输入 → 切走 → 再点新建」不会带着上一次
         // 新建会话的面板/折叠状态。
@@ -1697,7 +1703,6 @@ mod projection_tests {
     // `(count, 0)` 变成归一化后的具体项（偏移必然 > 0），旧判据
     // `scrolled_up_at_park || anchor_offset > 0` 于是把「在底部」读成「在上滚」。
     use crate::sessions::restore_is_exact;
-    use gpui_kit::px;
 
     /// 贴底（引擎跟随）park：偏移 > 0 是引擎的正常表示，**不得**据此精确恢复。
     ///

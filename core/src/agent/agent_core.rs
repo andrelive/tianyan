@@ -18,7 +18,7 @@ use crate::agent::session_state::SessionState;
 use crate::agent::stream_forward::{spawn_stream_forwarder, StreamEventDeliver, StreamEventMapper};
 use crate::agent::tool_registry::DynamicToolExecutor;
 use crate::agent::types::{
-    AgentResponse, AgentState, StreamChunkType, StreamEventSender, TurnArtifacts,
+    AgentResponse, AgentState, StreamChunkType, StreamEventSender, TurnArtifacts, TurnKind,
 };
 use crate::agent::working_set::{SessionWorkingSet, WorkingSetRegistry};
 use crate::common::error::Result;
@@ -39,6 +39,36 @@ const MIN_MESSAGES_BEFORE_COMPRESSION: usize = 6;
 const WAKE_RETRY_LIMIT: usize = 3;
 /// 唤醒轮重试间隔。
 const WAKE_RETRY_DELAY: Duration = Duration::from_secs(1);
+
+/// **自动轮保险丝**：同一会话连续**无进展**自动轮（被唤醒却没交付新通知）的上限。
+///
+/// 自动链的正确性依赖判据本身写对，而判据与确认分叉过一次（2026-12-14 无限唤醒：
+/// 30+ 轮空转无人拦住）。计数是唯一骗不过的兜底——空转轮也会正常说一句话，
+/// 「有没有产出」这类判据骗得过，「起了几次」骗不过。
+///
+/// 计数只针对**无进展**轮（`notice_cursor` 未前移）：有进展的自动接力（每条后台
+/// 通知拉起一轮、每轮都在干活）是正常长任务的形态，**不得**熔断。2026-12-15 实证：
+/// SFC→TS 批量改造连续 10 轮都在改代码 / 跑检查，被「连续 10 次」熔断后 cmd_18 的
+/// 完成通知（seq 1533）再也没拉起汇总轮——用户看到「后台命令完成却没有汇总」。
+///
+/// 10 而不是 60：按 6–8 秒一轮，60 次等于允许空转 6 分钟；10 次约一分钟就能收手。
+const MAX_AUTO_ROUNDS: u32 = 10;
+/// 时间兜底：一条**无进展**自动链最长存活时间（计数被异常路径绕过时仍能收手）。
+const MAX_AUTO_SPAN: Duration = Duration::from_secs(3600);
+
+/// 一条自动轮保险丝链：`(连续无进展自动轮次数, 链起始时刻, 是否已告警)`。
+pub(crate) type AutoWakeChain = (u32, Instant, bool);
+
+/// 按会话索引的自动轮保险丝表。
+///
+/// 单独起别名是为了过 `clippy::type_complexity`（workspace 把它设为 `warn`，
+/// 而 `clippy --all-targets -- -D warnings` 会升级为错误）。
+pub(crate) type AutoWakeChains = Arc<TokioMutex<std::collections::HashMap<String, AutoWakeChain>>>;
+
+/// 「已经要求模型汇报过」的失败任务集合：`(session_id, 任务 id)`。
+///
+/// 任务 id 带 `bg:` / `cmd:` 前缀区分两个任务表（两张表的 id 空间独立）。
+pub(crate) type ReportedFailures = Arc<TokioMutex<std::collections::HashSet<(String, String)>>>;
 
 /// 唤醒轮"失败必须汇报"的判定窗口（T1-2）。
 ///
@@ -148,12 +178,22 @@ pub struct Agent {
     /// [`TaskWaker::wake_for_continuation`]（绕过「无未消费新消息就不唤醒」的过滤
     /// ——压缩点由系统写入并立刻标记已消费，否则永远叫不醒）。
     pub(crate) continuation_waker: Arc<TokioMutex<Option<Arc<dyn TaskWaker>>>>,
-    /// 自唤醒链状态（保险丝）：`session_id → (连续自唤醒次数, 链起点)`。
+    /// 自动轮保险丝状态：`session_id → (连续自动轮次数, 链起点, 是否已告警)`。
     ///
-    /// 为什么需要：自旋判据是**模型自己维护的 goal 状态**，它忘了标完成就会一直
-    /// 转——每轮压缩都要重发完整 prompt（真实花钱）。保险丝 60 次 / 1 小时，
-    /// 正常任务碰不到。
-    pub(crate) self_wake_chains: Arc<TokioMutex<std::collections::HashMap<String, (u32, Instant)>>>,
+    /// 为什么需要：自动链的正确性依赖判据写对，而判据与确认分叉过一次
+    /// （2026-12-14 无限唤醒：30+ 轮空转无人拦住）。计数是唯一骗不过的兜底。
+    /// 详见 [`Agent::allow_auto_turn`]。
+    pub(crate) self_wake_chains: AutoWakeChains,
+    /// 已经**要求模型汇报过**的失败任务（`(session_id, 任务 id)`）。
+    ///
+    /// 为什么需要：`prepare_wake_context` 在「本会话有 1 小时内的失败」时插入
+    /// 「必须汇报失败」的指令，而它默认「一次唤醒 = 一条新失败」。窗口内**每条**
+    /// 自动轮都会重新要求汇报——与 2026-12-14 的无限唤醒叠加后，同一条失败被要求
+    /// 汇报了几十次（用户看到的就是“每轮都在做失败汇报”）。
+    ///
+    /// 语义：按任务记账，**同一条失败只要求汇报一次**；用户发来新消息即清空
+    /// （他看过界面了，之后新的自动轮可以重新提示）。
+    pub(crate) reported_failures: ReportedFailures,
     /// 「压缩已完成、待在**轮边界**续跑」的会话集合。
     ///
     /// 为什么不在压缩处理点直接唤醒：那一刻**当前轮仍持有会话锁**
@@ -213,6 +253,7 @@ impl Agent {
             todo_store: None,
             continuation_waker: Arc::new(TokioMutex::new(None)),
             self_wake_chains: Arc::new(TokioMutex::new(std::collections::HashMap::new())),
+            reported_failures: Arc::new(TokioMutex::new(std::collections::HashSet::new())),
             pending_continuation: Arc::new(TokioMutex::new(std::collections::HashSet::new())),
             turn_artifacts: Arc::new(TokioMutex::new(std::collections::HashMap::new())),
         }
@@ -366,12 +407,22 @@ impl Agent {
     /// 必须在调用**前**创建事件通道并**立即开始消费**（转发器先启动消费
     /// 任务再调用本方法）——唤醒轮期间事件实时流出；若先 await 本方法再
     /// 消费，输出会积压到轮结束（超过通道缓冲还会死锁：发送端等消费、
-    pub(crate) async fn process_wake(&self, session_id: &str, sender: StreamEventSender) {
+    pub(crate) async fn process_wake(
+        &self,
+        session_id: &str,
+        sender: StreamEventSender,
+        kind: TurnKind,
+    ) {
         let turn = self.turn_guard(session_id).await;
-        self.process_wake_locked(session_id, sender).await;
-        // 锁释放后才 flush 续跑（唤醒轮内也可能请求压缩；见 `pending_continuation`）
+        let cancelled = self.process_wake_locked(session_id, sender, kind).await;
+        // 锁释放后才 flush 续跑（唤醒轮内也可能请求压缩；见 `pending_continuation`）。
+        // 被「停止」打断的唤醒轮**不得**再 flush：续跑与补唤醒是同一条自动接力链，
+        // 用户点了停止之后又起一条新轮，看起来就是「停不下来」。
         drop(turn);
-        self.flush_pending_continuation(session_id).await;
+        self.flush_continuation_unless_cancelled(session_id, cancelled)
+            .await;
+        // 放锁后再判一次通知（唤醒轮里同样可能「通知在最后一个检查点之后落库」）。
+        self.wake_for_pending_notice(session_id, cancelled).await;
     }
 
     /// 唤醒轮主体（ADR-035 §4：**调用方须已持有会话锁**）。
@@ -379,10 +430,30 @@ impl Agent {
     /// 幂等入口 [`AgentWakeForwarder::wake`] 用 `try_lock` 取得锁后直接调用本方法
     /// （避免重复取锁死锁）；持锁跨越整个唤醒轮 → "已有 loop 在跑"的判定与
     /// loop 收尾处于同一临界区，无丢通知窗口。
-    pub(crate) async fn process_wake_locked(&self, session_id: &str, sender: StreamEventSender) {
+    /// 返回 `true` = 本轮被取消（「停止」置位）。
+    pub(crate) async fn process_wake_locked(
+        &self,
+        session_id: &str,
+        sender: StreamEventSender,
+        kind: TurnKind,
+    ) -> bool {
         // ADR-035 §9：轮状态 running（auto=true 唤醒轮——前端显示"停止"，
         // 可中止；U10）。配对 idle 在两个出口（成功返回 / 放弃）发出。
-        sender.send_turn_state(true, true).await;
+        sender.send_turn_state(true, true, kind).await;
+        // 触发源记账（P1）：谁在驱动这一轮、水位从哪到哪。连环唤醒时一行就能看出
+        // 是不是同一个判据在反复放行 —— 不必再从「唤醒轮完成」的时间线反推
+        // （2026-12-14 排查就是这么熬过来的）。
+        let cursor_before = self
+            .working_sets
+            .get(session_id)
+            .await
+            .map(|ws| ws.notice_cursor());
+        tracing::info!(
+            session = %session_id,
+            kind = kind.as_str(),
+            notice_cursor_before = cursor_before.unwrap_or(-1),
+            "自动轮开始"
+        );
         // ADR-035 §9 / U10：唤醒轮注册**会话取消标志**——「停止」端点经
         // `request_cancel` 置位后，轮在 chunk 循环/轮顶/工具边界停止
         // （此前唤醒轮传 `cancel: None`，前端"停止"对它完全无效——U10 症状一）。
@@ -472,44 +543,72 @@ impl Agent {
                     continue;
                 }
             }
-            // 统一结果处理（Stream 模式：send_complete + 落库 + 指标）
-            let (_, loop_tokens) = self
-                .apply_loop_result(
+            // 「本轮做过实际工作」的证据之一：循环走过不止一步（`turns > 1` = 执行过
+            // 工具调用）。另一个证据是交付了新通知（水位前移）——见收尾处的保险丝记账。
+            let used_tools = loop_result.as_ref().map(|r| r.turns() > 1).unwrap_or(false);
+            // 结果落地（落库 / 流式收尾 → 指标 → 轮末压缩）——与用户轮共用同一段。
+            //
+            // C1：唤醒轮同样要跑轮末压缩检查——高负载区间若主要由唤醒轮推进
+            // （等子代理报告 / 后台通知），无检查会让上下文持续增长而压缩被无限
+            // 推迟（实测 60.8%→81.7% 区间零压缩）。压缩阶段现在同样响应
+            // `wake_cancel`：此前唤醒轮这一路没有包 `cancellable`，点停止要等摘要
+            // 生成完才退出，与「停止生效到步边界」的口径不一致。
+            let _ = self
+                .settle_loop_result(
                     &state,
+                    session_id,
                     loop_result,
                     start,
                     &TurnMode::Stream {
                         sender: sender.clone(),
                     },
+                    &self.default_model,
+                    Some(wake_cancel.as_ref()),
+                    true,
                 )
                 .await;
-            self.update_agent_metrics(session_id, loop_tokens.as_ref(), loop_tokens.is_some())
+            // 空转检测：唤醒入口只放行「有待交付通知」的轮（`has_pending_notice`），
+            // 所以这一轮理应带着通知醒来。若整轮既没有组装记账、也没有注入记账，
+            // 却仍判有待交付通知 → 唤醒判据与交付确认又分叉了（2026-12-14 的无限
+            // 唤醒空转正是这个形态，当时只在外部表现为「一直在被唤醒」）。
+            // 只告警不改行为：没有可注入内容时，唯一正确的动作是退出，
+            // 由 `finish_turn` 决定水位。
+            if let Some(ws) = self.working_sets.get(session_id).await {
+                if ws.pending_notice_upto().is_none() && ws.has_pending_notice().await {
+                    tracing::warn!(
+                        session = %session_id,
+                        "唤醒轮空转：有待交付通知却没有进入上下文 / 注入——检查唤醒判据与交付确认是否分叉"
+                    );
+                }
+            }
+            // 收尾（唯一出口，见 `finish_turn` 的文档）
+            let cancelled = wake_cancel.load(std::sync::atomic::Ordering::SeqCst);
+            self.finish_turn(session_id, Some(&sender), kind, cancelled)
                 .await;
-            // C1：唤醒轮同样执行轮末压缩检查——高负载区间若主要由唤醒轮
-            // 推进（等子代理报告/后台通知），无检查会使上下文持续增长而
-            // 压缩被无限推迟（实测：60.8%→81.7% 区间零压缩）。判定成本
-            // 廉价（消息数/实测 token 读取），仅超阈值才真正压缩。
-            //
-            // 模型主动请求（`compress_context`）优先：唤醒轮里它同样可能请求压缩，
-            // 处理完若目标仍未完成就再续一轮（自唤醒链的常见形态）。
-            if self.has_compression_request(session_id) {
-                // 续跑意图在内部**登记**，锁外由调用方 flush（本方法在持锁内运行）
-                self.handle_compression_request(&state, session_id, &self.default_model)
-                    .await;
-            } else {
-                self.maybe_compress_and_persist(&state, session_id, false, None)
-                    .await;
+            let cursor_after = self
+                .working_sets
+                .get(session_id)
+                .await
+                .map(|ws| ws.notice_cursor());
+            // 保险丝记账：本轮**交付了新通知**（水位前移）⇒ 有进展的自动接力，
+            // 计数清零（见 `note_auto_turn_progress`）；本轮**执行过工具**（做过实际
+            // 工作）同样算进展。两样都没有才继续累加 —— 那才是空转（被唤醒却什么
+            // 都没做、什么通知也没交付）。
+            if !cancelled
+                && (used_tools
+                    || matches!((cursor_before, cursor_after), (Some(b), Some(a)) if a > b))
+            {
+                self.note_auto_turn_progress(session_id).await;
             }
-            // 收尾：仅未取消时清理槽（与用户轮一致——已取消时保留标志，
-            // 让转后台的委托子代理仍能看到并退出）
-            if !wake_cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                self.agent_loop
-                    .tool_registry()
-                    .set_delegation_cancel(session_id, None)
-                    .await;
-            }
-            sender.send_turn_state(false, true).await;
-            return;
+            tracing::info!(
+                session = %session_id,
+                kind = kind.as_str(),
+                notice_cursor_before = cursor_before.unwrap_or(-1),
+                notice_cursor_after = cursor_after.unwrap_or(-1),
+                cancelled,
+                "自动轮结束"
+            );
+            return cancelled;
         }
         tracing::warn!(
             error = ?last_err,
@@ -521,13 +620,11 @@ impl Agent {
         sender
             .send_error(&format!("唤醒轮失败：{}", last_err.unwrap_or_default()))
             .await;
-        if !wake_cancel.load(std::sync::atomic::Ordering::SeqCst) {
-            self.agent_loop
-                .tool_registry()
-                .set_delegation_cancel(session_id, None)
-                .await;
-        }
-        sender.send_turn_state(false, true).await;
+        // 同上：放弃路径同样走唯一收尾出口
+        let cancelled = wake_cancel.load(std::sync::atomic::Ordering::SeqCst);
+        self.finish_turn(session_id, Some(&sender), kind, cancelled)
+            .await;
+        cancelled
     }
 
     /// 组装唤醒轮上下文（ADR-013）。
@@ -553,31 +650,46 @@ impl Agent {
         // （ADR-066；症状见 `strip_last_assistant_reasoning` 文档）。
         strip_last_assistant_reasoning(&mut messages);
 
-        // 感知任务状态：任一**本会话、近期**后台任务/命令失败 → 失败场景
+        // 感知任务状态：**本会话、近期、且尚未要求汇报过**的失败 → 失败场景。
+        //
+        // 「尚未要求汇报过」是 2026-12-14 复盘补的一刀：判据只看「近期有失败」时，
+        // 1 小时窗口内**每条**自动轮都会被要求汇报同一条失败 —— 与无限唤醒叠加后
+        // 就是几十次重复（用户看到的就是「每轮都在做失败汇报」）。现在按任务 id
+        // 记账，同一条失败只要求汇报一次；用户发来新消息即清空记账。
         let now_ms = chrono::Utc::now().timestamp_millis();
-        let has_failure = {
+        let fresh_failures: Vec<String> = {
+            let mut ids = Vec::new();
             let bg = self.background_tasks.snapshot().await;
-            let bg_failed = bg.iter().any(|t| {
-                is_fresh_failure(
+            for t in bg.iter() {
+                if is_fresh_failure(
                     session_id,
                     &t.parent_session_id,
                     t.status == crate::agent::background::TaskStatus::Failed,
                     t.completed_at,
                     now_ms,
-                )
-            });
+                ) {
+                    ids.push(format!("bg:{}", t.id));
+                }
+            }
             let cmd = self.command_tasks.list().await;
-            let cmd_failed = cmd.iter().any(|t| {
-                is_fresh_failure(
+            for t in cmd.iter() {
+                if is_fresh_failure(
                     session_id,
                     &t.parent_session_id,
                     t.status == crate::executor::CommandTaskStatus::Failed,
                     t.completed_at,
                     now_ms,
-                )
-            });
-            bg_failed || cmd_failed
+                ) {
+                    ids.push(format!("cmd:{}", t.id));
+                }
+            }
+            ids
         };
+        let new_failures = self.unreported_failures(session_id, fresh_failures).await;
+        let has_failure = !new_failures.is_empty();
+        if has_failure {
+            self.mark_failures_reported(session_id, &new_failures).await;
+        }
 
         if has_failure {
             messages.push(Message::system(
@@ -1030,7 +1142,20 @@ impl Agent {
         // ADR-035 §4：组装即「消费到库尾」——这是轮边界续跑判定与唤醒幂等
         // 的唯一依据（读取进度为推导值，非独立水位）。
         if let Some(ws) = self.working_sets.get(&sid).await {
-            ws.mark_consumed(ws.last_seq());
+            let upto = ws.last_seq();
+            ws.mark_consumed(upto);
+            // **组装即交付候选**（2026-12-14 修订）：历史已把 `upto` 之前的通知放进了
+            // 本轮上下文——那就是交付本身，`finish_turn` 在轮成功收尾时据此前推
+            // `notice_cursor`（取消 / 失败丢弃 → 下次重新投递，at-least-once 不变）。
+            //
+            // 为什么不能只 `mark_consumed`：注入路径（`inject_pending_if_any`）只看
+            // 「组装**之后**新落库」的增量，装配前已落库的通知永远走不到
+            // `note_notice_injected` → `notice_cursor` 停在最后一次注入的位置。
+            // 而它正是唤醒判据（`has_pending_notice`）⇒ 每轮收尾都判「还有待交付
+            // 通知」⇒ 补唤醒 ⇒ 唤醒轮组装、退出、再判 ⇒ **无限唤醒空转**。
+            // 实测：`notice_cursor = 569` / 库尾 732，seq 602 的完成通知早已进入
+            // 上下文（模型也汇总过），水位再没动过，唤醒轮 6–8 秒一轮转了 30+ 轮。
+            ws.note_notice_injected(upto);
         }
 
         messages
@@ -1158,13 +1283,8 @@ impl Agent {
         }
         // 压缩后立即刷新快照：模型下一轮读到的余量必须是压缩后的数字
         self.refresh_context_report(state, session_id, model).await;
-        if !self.allow_self_wake(session_id).await {
-            tracing::warn!(
-                session = %session_id,
-                "自唤醒保险丝触发（60 次 / 1 小时），停止续跑"
-            );
-            return;
-        }
+        // 保险丝**不在这里**判：计数挪到了起轮入口（`wake_for_continuation`）。
+        // 这里只是「登记意图」，在轮内计数会让一次续跑扣掉两次额度。
         self.queue_continuation(session_id).await;
     }
 
@@ -1188,19 +1308,241 @@ impl Agent {
         }
     }
 
-    /// 保险丝：同一条自唤醒链连续 60 次或累计 1 小时 → 拒绝续跑。
-    async fn allow_self_wake(&self, session_id: &str) -> bool {
-        const MAX_ROUNDS: u32 = 60;
-        const MAX_SPAN: Duration = Duration::from_secs(3600);
+    /// 轮收尾的续跑落地点：**被取消（用户停止）时丢弃意图**，否则正常 flush。
+    ///
+    /// 「压缩后续跑」与「补唤醒」（`agent_loop::wake_if_pending_notices`）是同一条
+    /// 自动接力链的两端：用户点停止之后若还 flush，收尾放锁后会立刻起一条
+    /// **看不出区别的新轮**（同会话、同一套渲染），用户只能再点一次。
+    /// 2026-12-14 实测：连点两次停止，每次都有新轮接手，界面一直在「思考 + 工具步骤」。
+    ///
+    /// 四个调用点（`coordinator::process_message_stream`、`process_wake`、
+    /// `AgentWakeForwarder::wake` 与 `wake_for_continuation` 的 spawn 尾）统一走
+    /// 这一处，避免「修了一处、漏了一处」。
+    pub(crate) async fn flush_continuation_unless_cancelled(
+        &self,
+        session_id: &str,
+        cancelled: bool,
+    ) {
+        if cancelled {
+            self.pending_continuation.lock().await.remove(session_id);
+        } else {
+            self.flush_pending_continuation(session_id).await;
+        }
+    }
+
+    /// 一轮收尾的**唯一出口**：清会话取消槽 + 发 `turn_state(idle)`。
+    ///
+    /// 放锁之后的续跑落地点是 [`Self::flush_continuation_unless_cancelled`]，
+    /// 两者合起来覆盖「四件收尾」（清槽 / 发 idle / flush 续跑 / 补唤醒）。
+    ///
+    /// # 为什么要收成一处
+    ///
+    /// 这四件事的触发条件彼此耦合（取消 ⇒ 不 flush、清槽、发 idle），却是四处
+    /// 独立书写。每新增一个「会跑一轮」的入口，就要求改动者在脑内重建整张矩阵。
+    /// 历史上 `AgentWakeForwarder::wake` 与 `wake_for_continuation` 的 spawn 尾部
+    /// 各漏了一处「取消则不续跑」，直接后果是「点了停止还在跑」（2026-12-14）。
+    ///
+    /// # 参数
+    ///
+    /// - `sender`：流式入口传 `Some`（要发 `turn_state(idle)`）；非流式传 `None`；
+    /// - `kind`：本轮来源（`TurnKind`）——`auto` 由它推出，前端据此区分
+    ///   「你的轮 / 后台通知汇总 / 压缩续跑」；
+    /// - `cancelled`：本轮是否被取消——决定「本轮注入过的通知算不算已交付」
+    ///   （**at-least-once 的唯一落地点**，见下方 ①）。
+    ///
+    /// 清槽**无条件**执行（正常结束 / 取消 / 失败一视同仁）：槽是「停止端点的
+    /// 置位入口」，不是「取消标志的存放处」；残留槽会让 `has_active_turn` 恒真，
+    /// 快照帧永久报 running，前端按钮再也回不到「发送」。
+    pub(crate) async fn finish_turn(
+        &self,
+        session_id: &str,
+        sender: Option<&StreamEventSender>,
+        kind: TurnKind,
+        cancelled: bool,
+    ) {
+        // ① 通知水位的确认 / 丢弃（at-least-once 的落地点）。
+        //
+        // 注入时只记账（`note_notice_injected`），这里才决定命运：
+        // - 正常收尾 → 前推 `notice_cursor`（确认交付，落库）；
+        // - 取消 / 失败 → 只清记账、**水位不动** → 通知下次重新投递。
+        //
+        // 反过来（注入即前推）就会在「注入之后、请求返回之前」被取消时永久丢通知。
+        if let Some(ws) = self.working_sets.get(session_id).await {
+            if cancelled {
+                ws.clear_pending_notice();
+            } else if let Some(upto) = ws.pending_notice_upto() {
+                if let Err(e) = ws.commit_notice_cursor(upto).await {
+                    tracing::warn!(
+                        session = %session_id,
+                        error = %e,
+                        "确认通知交付失败（下次会重投，宁可重汇总一次）"
+                    );
+                }
+                ws.clear_pending_notice();
+            }
+        }
+        // ② 清槽 + 发 turn_state(idle)
+        self.agent_loop
+            .tool_registry()
+            .set_delegation_cancel(session_id, None)
+            .await;
+        if let Some(s) = sender {
+            s.send_turn_state(false, kind.is_auto(), kind).await;
+        }
+    }
+
+    /// 一轮的**结果落地**：结果落库 / 流式收尾 → 指标 → 轮末压缩检查。
+    ///
+    /// 用户轮（`run_agent_turn`）与唤醒轮（`process_wake_locked`）共用。此前这段在
+    /// 两处各写一遍，而且**压缩阶段是否响应取消不一致**：用户轮用
+    /// `cancellable(cancel, …)` 包住，唤醒轮没有——于是唤醒轮在压缩期间点停止，
+    /// 要等摘要生成完才退出，与「停止生效到步边界（含压缩这类收尾）」的口径不一致。
+    /// 抽成一处后两轮同语义，且以后加新的落地点（产出物、指标扩展）只改这里。
+    ///
+    /// 返回 `apply_loop_result` 组装的响应（唤醒轮可忽略）。
+    #[allow(clippy::too_many_arguments)]
+    async fn settle_loop_result(
+        &self,
+        state: &Arc<RwLock<SessionState>>,
+        session_id: &str,
+        loop_result: Result<AgentLoopResult>,
+        start: Instant,
+        mode: &TurnMode,
+        model: &str,
+        cancel: Option<&AtomicBool>,
+        do_compress: bool,
+    ) -> AgentResponse {
+        let (response, loop_tokens) = self
+            .apply_loop_result(state, loop_result, start, mode)
+            .await;
+        self.update_agent_metrics(session_id, loop_tokens.as_ref(), loop_tokens.is_some())
+            .await;
+        // 轮末压缩：**模型主动请求优先**于自动阈值压缩（两条都跑只会让第二次徒劳）。
+        if self.has_compression_request(session_id) {
+            // 续跑意图在内部**登记**：本方法在轮内（会话锁被当前轮持有），此处唤醒
+            // 必然被 `turn_try_lock` 判为「已有 loop 在跑」而丢弃；由调用方在放锁后
+            // 经 `flush_continuation_unless_cancelled` 落地。
+            self.handle_compression_request(state, session_id, model)
+                .await;
+        } else if do_compress {
+            // 压缩阶段可取消：取消先到 → 跳过压缩（摘要下轮重算，幂等）；轮结果
+            // （回答）已交付 / 已落库，不受影响。
+            let _ = cancellable(
+                cancel,
+                self.maybe_compress_and_persist(state, session_id, false, None),
+            )
+            .await;
+        }
+        response
+    }
+
+    /// **自动轮保险丝**：放行本次自动轮（通知唤醒 / 压缩续跑共用）。
+    ///
+    /// 计数的是「同一会话的**连续无进展自动轮**」：每次起一条自动轮 +1；轮末若
+    /// **交付了新通知**（`notice_cursor` 前移，见 [`Self::note_auto_turn_progress`]）
+    /// → 计数清零；用户发来新消息清零（[`Self::reset_self_wake_chain`]，在
+    /// `run_agent_turn` 入口调用）。
+    ///
+    /// 熔断后**保持熔断**（不清表、不重置）：旧实现在熔断时 `remove` 掉计数，下一次
+    /// 调用又从头开始 —— 等于「每 N 轮停一次」，自动链仍然无限
+    /// （`test_auto_turn_fuse_blocks_and_stays_blocked` 锁住这一条）。
+    ///
+    /// 为什么是「无进展」而不是「没有输出」：空转轮也会正常说一句话（「本轮无后台
+    /// 任务完成」），「有没有输出」骗得过；**有没有交付通知**（水位前移）骗不过。
+    /// 也不能按「连续自动轮次数」一刀切：正常长任务的自动接力本来就是一轮接一轮
+    /// （每条后台命令完成通知拉起一轮）——2026-12-15 实证 10 轮都在干活却被熔断，
+    /// 之后的通知再也没人汇总。
+    pub(crate) async fn allow_auto_turn(&self, session_id: &str) -> bool {
         let mut guard = self.self_wake_chains.lock().await;
         let entry = guard
             .entry(session_id.to_string())
-            .or_insert((0, Instant::now()));
-        if entry.0 >= MAX_ROUNDS || entry.1.elapsed() >= MAX_SPAN {
-            guard.remove(session_id);
+            .or_insert((0, Instant::now(), false));
+        if entry.0 >= MAX_AUTO_ROUNDS || entry.1.elapsed() >= MAX_AUTO_SPAN {
+            if !entry.2 {
+                entry.2 = true;
+                tracing::warn!(
+                    session = %session_id,
+                    rounds = entry.0,
+                    elapsed_secs = entry.1.elapsed().as_secs(),
+                    limit = MAX_AUTO_ROUNDS,
+                    "自动轮保险丝熔断：连续自动轮已达上限，停止自动续跑——\
+                     通知仍留在库里，用户下一条消息会把它带进来"
+                );
+            }
             return false;
         }
         entry.0 += 1;
+        true
+    }
+
+    /// 轮末记账：本次自动轮**交付了新通知**（`notice_cursor` 前移）→ 保险丝计数清零。
+    ///
+    /// 「有进展」的判据是水位前移，不是「有没有输出」：自动轮里模型回了话却没有
+    /// 交付通知（判据分叉的空转形态），水位不会动 —— 那种轮才会继续累加计数。
+    ///
+    /// 调用点：`process_wake_locked` 的成功出口（`finish_turn` 之后，非取消且
+    /// `notice_cursor` 比轮开始前大）。
+    pub(crate) async fn note_auto_turn_progress(&self, session_id: &str) {
+        self.self_wake_chains.lock().await.remove(session_id);
+    }
+
+    /// 过滤掉「已经要求汇报过」的失败任务（见 [`Self::reported_failures`]）。
+    async fn unreported_failures(&self, session_id: &str, ids: Vec<String>) -> Vec<String> {
+        let guard = self.reported_failures.lock().await;
+        ids.into_iter()
+            .filter(|id| !guard.contains(&(session_id.to_string(), id.clone())))
+            .collect()
+    }
+
+    /// 记账：这些失败已经要求汇报过（下一次自动轮不再重复要求同一条）。
+    async fn mark_failures_reported(&self, session_id: &str, ids: &[String]) {
+        let mut guard = self.reported_failures.lock().await;
+        for id in ids {
+            guard.insert((session_id.to_string(), id.clone()));
+        }
+    }
+
+    /// 用户发来新消息 → 清空该会话的「已汇报失败」记账（他看过界面了）。
+    async fn clear_reported_failures(&self, session_id: &str) {
+        let mut guard = self.reported_failures.lock().await;
+        guard.retain(|(sid, _)| sid != session_id);
+    }
+
+    /// 轮**放锁之后**的通知补偿唤醒；返回是否真的请求了唤醒。
+    ///
+    /// 为什么必须有这一道：通知可能在「本轮最后一个注入点之后、放锁之前」落库 ——
+    /// 此时轮内 `inject_pending_if_any` 已经跑过，而 `wake_if_pending_notices` 的
+    /// 三次延迟重试（150/500/1500ms）全部撞在**当前轮持有的会话锁**上被丢弃，
+    /// 于是没有任何人再唤醒。2026-12-14 实测取证：完成通知 seq 1149 在模型收尾
+    /// （seq 1148）之后落库，`notice_cursor` 停在 1080，该会话此后再无任何唤醒轮 ——
+    /// 用户看到的就是「后台命令完成却没有继续」。
+    ///
+    /// 语义：放锁后**再判一次**，有未交付通知就请求一次唤醒；幂等仍由
+    /// `AgentWakeForwarder` 的 `turn_try_lock` + `has_pending_notice` 保证，
+    /// 空转由 [`Self::allow_auto_turn`] 的保险丝兜底。
+    ///
+    /// `cancelled`：本轮是否被用户「停止」——被停止后**不得**补唤醒。取消的轮
+    /// 不确认通知（at-least-once，水位不动），所以此刻 `has_pending_notice()` 仍
+    /// 为真；不挡这一道，收尾放锁会立刻起一条看不出区别的新轮（用户刚点掉
+    /// 「思考过程 + 工具步骤」，一秒后又是一模一样的轮）。通知留在库里，用户下次
+    /// 发言时随历史带入。与 `loop::wake_if_pending_notices` 的 `is_cancelled` 闸门
+    /// 是同一道语义（2026-12-14 定的「取消后不补唤醒」，这里曾漏了）。
+    pub(crate) async fn wake_for_pending_notice(&self, session_id: &str, cancelled: bool) -> bool {
+        if cancelled {
+            return false;
+        }
+        let has_pending = match self.working_sets.get(session_id).await {
+            Some(ws) => ws.has_pending_notice().await,
+            None => false,
+        };
+        if !has_pending {
+            return false;
+        }
+        tracing::info!(
+            session = %session_id,
+            "轮外补偿唤醒：仍有未交付的通知（轮内检查点已过 / 补唤醒被锁挡掉）"
+        );
+        self.background_tasks.request_wake(session_id).await;
         true
     }
 
@@ -1430,6 +1772,9 @@ impl Agent {
         // 用户新消息 = 新任务：重置该会话的自唤醒链（保险丝按「链」计数，
         // 不复用上一条消息留下的计数，否则长会话里几次压缩就撞上限）
         self.reset_self_wake_chain(session_id).await;
+        // 同上：用户已经看过界面了，之后的自动轮可以重新提示失败（否则一条失败
+        // 在一个会话里只会被汇报一次，用户错过就再也不提）。
+        self.clear_reported_failures(session_id).await;
 
         // 1. Persist current user message
         // 流式路径：入库后立即发送确认事件（ADR-031：乐观渲染的 id 回显——
@@ -1559,34 +1904,19 @@ impl Agent {
             }
         };
 
-        // 4. Handle loop result (mode-aware output assembly)
-        let (response, loop_tokens) = self
-            .apply_loop_result(state, loop_result, start, &options.mode)
-            .await;
-
-        // 5. Update agent metrics
-        self.update_agent_metrics(session_id, loop_tokens.as_ref(), loop_tokens.is_some())
-            .await;
-
-        // 6. 轮末压缩：**模型主动请求优先**于自动阈值压缩
-        //
-        // 顺序：先看有没有 `compress_context` 请求（force 压缩 + 可能续跑），没有
-        // 再走原来的阈值检查。两条都跑只会让第二次徒劳（消息已不足 6 条）。
-        if self.has_compression_request(session_id) {
-            // 续跑意图在内部**登记**：本方法在轮内（会话锁被当前轮持有），
-            // 此处唤醒必然被 `turn_try_lock` 判为「已有 loop 在跑」而丢弃。
-            // 由 `process_message*` 在 `drop(turn_guard)` 之后 flush。
-            self.handle_compression_request(state, session_id, model)
-                .await;
-        } else if options.do_compress {
-            // 压缩阶段可取消（结构性取消）：取消先到 → 跳过压缩（摘要下轮重算，
-            // 幂等）；轮结果（回答）已交付/已落库，不受影响。
-            let _ = cancellable(
+        // 4-6. 结果落地（落库 / 流式收尾 → 指标 → 轮末压缩）——与唤醒轮共用同一段
+        let response = self
+            .settle_loop_result(
+                state,
+                session_id,
+                loop_result,
+                start,
+                &options.mode,
+                model,
                 cancel,
-                self.maybe_compress_and_persist(state, session_id, false, None),
+                options.do_compress,
             )
             .await;
-        }
 
         // 7. 轮末产出物：本轮工作区净变更（新增 / 修改 / 删除）。
         //
@@ -1933,16 +2263,26 @@ impl TaskWaker for AgentWakeForwarder {
             );
             return;
         };
-        // 无未消费新消息 → 不启动（避免空转一轮）。重建已把消费水位推到库尾
-        // （ADR-035 §4），故重启/首次唤醒不会误判为「有新消息」。
+        // 没有**待交付的通知** → 不启动（避免空转一轮）。
+        //
+        // 判据是 `has_pending_notice()`（`session_meta.notice_cursor` 之后是否还有
+        // 通知类消息），不是 `has_unconsumed()`：后者把本轮自己写的 assistant / tool
+        // 也算「有未读」，于是每次轮末都放行一次唤醒 → 空转轮（41 : 20 的来源）。
+        // 通知水位是持久列，重启后仍有效，故重建 / 首次唤醒不会误判。
         if let Some(ws) = agent.working_set(session_id).await {
-            if !ws.has_unconsumed() {
+            if !ws.has_pending_notice().await {
                 tracing::debug!(
                     session = %session_id,
-                    "唤醒跳过：无未消费新消息"
+                    "唤醒跳过：无待交付通知"
                 );
                 return;
             }
+        }
+        // **保险丝**（两条自动链共用）：连续自动轮达上限 → 不再起轮。
+        // 通知不会因此丢失：它留在库里，用户下一条消息会随历史把它带进来。
+        if !agent.allow_auto_turn(session_id).await {
+            tracing::debug!(session = %session_id, "唤醒跳过：自动轮保险丝已熔断");
+            return;
         }
         let mapper = self.mapper.clone();
         let deliver = self.deliver.clone();
@@ -1957,11 +2297,17 @@ impl TaskWaker for AgentWakeForwarder {
                 spawn_stream_forwarder(session_id.clone(), mapper, deliver);
             // 轮结束（sender 全部释放）→ 消费任务收尾：等待句柄确保
             // 尾部事件已送达（唤醒轮输出不丢最后一块）。
-            agent.process_wake_locked(&session_id, sender).await;
+            let cancelled = agent
+                .process_wake_locked(&session_id, sender, TurnKind::Notice)
+                .await;
             // 唤醒轮里模型同样可能请求压缩续跑：flush 必须在**放锁之后**
             // （锁内唤醒会被 `turn_try_lock` 丢弃；ADR-053 实测）。
             drop(turn_guard);
-            agent.flush_pending_continuation(&session_id).await;
+            agent
+                .flush_continuation_unless_cancelled(&session_id, cancelled)
+                .await;
+            // 轮外补偿：唤醒轮自身跑动期间落库的通知，靠这一发补上。
+            agent.wake_for_pending_notice(&session_id, cancelled).await;
             let _ = forward_handle.await;
         });
     }
@@ -1983,6 +2329,12 @@ impl TaskWaker for AgentWakeForwarder {
             );
             return;
         };
+        // 同一条保险丝：续跑链此前完全没有闸门（`handle_compression_request` 里的旧
+        // 保险丝已挪到这里），有 active goal 时模型每轮请求压缩就能无限续跑。
+        if !agent.allow_auto_turn(session_id).await {
+            tracing::debug!(session = %session_id, "续跑唤醒跳过：自动轮保险丝已熔断");
+            return;
+        }
         let mapper = self.mapper.clone();
         let deliver = self.deliver.clone();
         let session_id = session_id.to_string();
@@ -1990,10 +2342,16 @@ impl TaskWaker for AgentWakeForwarder {
             let turn_guard = guard;
             let (sender, forward_handle) =
                 spawn_stream_forwarder(session_id.clone(), mapper, deliver);
-            agent.process_wake_locked(&session_id, sender).await;
+            let cancelled = agent
+                .process_wake_locked(&session_id, sender, TurnKind::Continuation)
+                .await;
             // 续跑轮自身也可能再次请求压缩 → 同样只在放锁后 flush
             drop(turn_guard);
-            agent.flush_pending_continuation(&session_id).await;
+            agent
+                .flush_continuation_unless_cancelled(&session_id, cancelled)
+                .await;
+            // 轮外补偿：续跑轮期间落库的通知同样需要补一发。
+            agent.wake_for_pending_notice(&session_id, cancelled).await;
             let _ = forward_handle.await;
         });
     }
@@ -2777,7 +3135,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(64);
         let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
         agent
-            .process_wake("session-1", StreamEventSender::new(tx))
+            .process_wake("session-1", StreamEventSender::new(tx), TurnKind::Notice)
             .await;
         let _ = drain.await;
 
@@ -3165,6 +3523,365 @@ mod tests {
         assert!(!has_marker, "轮末取消后不得落库压缩点");
     }
 
+    /// 收尾只允许走一处：`Agent::finish_turn`。
+    ///
+    /// 判据（源码形状）：`coordinator.rs` 不得再出现「直接清槽」或「直接发
+    /// `turn_state(idle)`」；`agent_core.rs` 里两者各只允许出现 1 次（在
+    /// `finish_turn` 内）。
+    ///
+    /// 这条锁住的是 2026-12-14 的教训：四件收尾散在五个入口，每处都要自己记得，
+    /// 漏一处就是一类线上缺陷——当时漏的两处是 `AgentWakeForwarder` 与
+    /// `wake_for_continuation` 的 spawn 尾部无条件 flush（「点了停止还在跑」）。
+    ///
+    /// 判定字面量用 `concat!` 拆开：本文件会被下面的 `include_str!` 读进来看，
+    /// 写全了测试源码自己就命中自己。
+    #[test]
+    fn turn_finish_has_single_exit() {
+        let coord = include_str!("coordinator.rs");
+        let core = include_str!("agent_core.rs");
+        let clear = concat!("set_delegation_cancel(session_id,", " None)");
+        let idle = concat!("send_turn_state(false,", " kind.is_auto(), kind)");
+        assert!(
+            !coord.contains(clear),
+            "coordinator.rs 不得直接清槽：必须走 Agent::finish_turn（唯一收尾出口）"
+        );
+        assert!(
+            !coord.contains("send_turn_state(false"),
+            "coordinator.rs 不得直接发 turn_state(idle)：必须走 finish_turn"
+        );
+        assert_eq!(
+            core.matches(clear).count(),
+            1,
+            "清槽只允许出现在 finish_turn 内（agent_core.rs）"
+        );
+        assert_eq!(
+            core.matches(idle).count(),
+            1,
+            "turn_state(idle) 只允许出现在 finish_turn 内（agent_core.rs）"
+        );
+        // 清槽不得被条件化：历史缺陷（2026-12-14）是「用户停止」分支保留槽，
+        // 结果 `has_active_turn` 恒真、快照帧恒 running、停止端点恒 cancelling。
+        for (name, src) in [("coordinator.rs", coord), ("agent_core.rs", core)] {
+            for bad in [
+                concat!("if !", "cancelled {"),
+                concat!("if !wake_cancel", ".load("),
+            ] {
+                assert!(
+                    !src.contains(bad),
+                    "{name} 出现 `{bad}`：清槽被条件化 → 取消后残留槽会让 \
+                     has_active_turn 恒真，快照帧恒 running，前端「停止」永不复位"
+                );
+            }
+        }
+    }
+
+    /// 自动轮保险丝的**持续性**：熔断之后必须一直拒绝，直到用户发来新消息。
+    ///
+    /// 判别力：旧实现熔断时 `self_wake_chains.remove(session)`，下一次调用又从 0
+    /// 计数 —— 等于「每 N 轮停一次」，自动链仍然无限（2026-12-14 那次空转 30+ 轮，
+    /// 阈值 60 本来就还没到；就算到了，remove 也会让它下一轮重新放行）。
+    #[tokio::test]
+    async fn test_auto_turn_fuse_blocks_and_stays_blocked() {
+        let agent = make_agent(MockChatService::new());
+        for i in 0..MAX_AUTO_ROUNDS {
+            assert!(
+                agent.allow_auto_turn("s1").await,
+                "阈值内的第 {i} 次自动轮应放行"
+            );
+        }
+        assert!(
+            !agent.allow_auto_turn("s1").await,
+            "连续自动轮达到上限后必须熔断"
+        );
+        assert!(
+            !agent.allow_auto_turn("s1").await,
+            "熔断后不得自我重置——否则只是「每 N 轮停一次」，自动链仍然无限"
+        );
+        // 用户新消息 = 新任务：重置计数（`run_agent_turn` 入口调用）。
+        agent.reset_self_wake_chain("s1").await;
+        assert!(
+            agent.allow_auto_turn("s1").await,
+            "用户发来新消息后应恢复自动轮计数"
+        );
+    }
+
+    /// **有进展**的自动轮不得计入熔断：正常长任务的自动接力（每条后台通知拉起
+    /// 一轮、每轮都交付并干活）可以远多于 10 轮。
+    ///
+    /// 判别力：2026-12-15 实证——SFC→TS 批量改造连续 10 轮都在改代码 / 跑检查，
+    /// 被「连续自动轮」计数熔断，cmd_18 的完成通知（seq 1533）再也没拉起汇总轮，
+    /// 用户看到「后台命令完成却没有汇总」。删掉 `note_auto_turn_progress` 的清零
+    /// （或改回只按次数），前半段立刻变红。
+    #[tokio::test]
+    async fn test_auto_turn_progress_resets_fuse_counter() {
+        let agent = make_agent(MockChatService::new());
+        for i in 0..(MAX_AUTO_ROUNDS * 3) {
+            assert!(
+                agent.allow_auto_turn("s1").await,
+                "第 {i} 次有进展的自动轮应放行（有进展 → 计数清零，不得熔断）"
+            );
+            agent.note_auto_turn_progress("s1").await;
+        }
+        // 对照：不调 note_auto_turn_progress（无进展）→ 计数照常累加，仍会熔断。
+        for i in 0..MAX_AUTO_ROUNDS {
+            assert!(agent.allow_auto_turn("s1").await, "无进展链第 {i} 次应放行");
+        }
+        assert!(
+            !agent.allow_auto_turn("s1").await,
+            "连续无进展达到上限 → 熔断（防空转的兜底仍在）"
+        );
+    }
+
+    /// 有进展的记账必须接在自动轮的成功出口上（`process_wake_locked` 收尾）。
+    ///
+    /// 判别力：删掉 `note_auto_turn_progress` 的调用，本条立刻变红——那意味着
+    /// 保险丝又回到「只按连续次数」→ 正常长任务被误杀。
+    #[test]
+    fn auto_turn_progress_is_wired() {
+        let core = include_str!("agent_core.rs");
+        // 字面量拆开写：本文件会被 `include_str!` 读进来看，写全了测试源码自己就命中自己。
+        let call = concat!("self", ".note_auto_turn_progress(session_id).await");
+        assert!(
+            core.contains(call),
+            "`process_wake_locked` 成功出口必须调 `note_auto_turn_progress`：\
+             不接 = 有进展的自动轮也计入熔断 → 正常长任务被误杀"
+        );
+    }
+
+    /// 端到端（2026-12-15）：**有进展**的自动轮（本轮交付了新通知 → 水位前移）
+    /// 必须把保险丝计数清零——正常长任务的自动接力不得被熔断。
+    ///
+    /// 判别力：把成功出口的 `note_auto_turn_progress` 调用删掉，本轮计数留在
+    /// `self_wake_chains` 里 → 本例变红。
+    #[tokio::test]
+    async fn test_auto_turn_with_delivered_notice_resets_fuse() {
+        let db = Database::open_in_memory().unwrap();
+        db.init_schemas().await.unwrap();
+        let store = crate::session::store::SessionStore::new(db).unwrap();
+        store
+            .create("s1", &crate::session::types::SessionHeader::default())
+            .await
+            .unwrap();
+        let mut mock = MockChatService::new();
+        mock.expect_chat_completion_stream().returning(|_| {
+            let (tx, rx) = tokio::sync::mpsc::channel(16);
+            tokio::spawn(async move {
+                tx.send(Ok(stream_chunk_finish("已汇总 cmd_1"))).await.ok();
+            });
+            Ok(rx)
+        });
+        let agent = make_agent_with_working_sets(
+            store.clone(),
+            mock,
+            MockChatService::new(),
+            CompressionConfig::default(),
+        );
+        let ws = agent.working_sets.ensure("s1").await.unwrap();
+        ws.append(
+            &StructuredMessage::system(
+                "s1".to_string(),
+                "[后台命令完成] mvn test（cmd_1） | 日志：x".to_string(),
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+        // 入口放行（计数 +1），再跑一轮唤醒轮：通知进入上下文 → 收尾确认交付
+        assert!(agent.allow_auto_turn("s1").await, "有待交付通知 → 放行");
+        let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+        let drain = tokio::spawn(async move { while rx.recv().await.is_some() {} });
+        agent
+            .process_wake("s1", StreamEventSender::new(tx), TurnKind::Notice)
+            .await;
+        drain.await.ok();
+        assert!(
+            !ws.has_pending_notice().await,
+            "通知已被本轮组装 → 收尾确认交付（水位前移）"
+        );
+        assert!(
+            agent.self_wake_chains.lock().await.get("s1").is_none(),
+            "有进展的自动轮必须清零保险丝计数（否则正常长任务 10 轮即熔断 → 不自动汇总）"
+        );
+    }
+
+    /// 失败汇报**只要求一次**：同一条失败不该让窗口内的每条自动轮都重复要求汇报。
+    ///
+    /// 判别力：删掉 `unreported_failures` 过滤（退回「近期有失败就注入」），第二条
+    /// 断言立刻变红 —— 那正是用户看到的「每轮都在做失败汇报」。
+    #[tokio::test]
+    async fn test_reported_failures_are_deduped_per_session() {
+        let agent = make_agent(MockChatService::new());
+        let ids = vec!["cmd_1".to_string()];
+        assert_eq!(
+            agent.unreported_failures("s1", ids.clone()).await.len(),
+            1,
+            "首次遇到的失败应要求汇报"
+        );
+        agent.mark_failures_reported("s1", &ids).await;
+        assert!(
+            agent
+                .unreported_failures("s1", ids.clone())
+                .await
+                .is_empty(),
+            "同一条失败不得被要求汇报第二次"
+        );
+        assert_eq!(
+            agent.unreported_failures("s2", ids.clone()).await.len(),
+            1,
+            "记账按会话隔离：另一个会话的自动轮仍应提示"
+        );
+        agent.clear_reported_failures("s1").await;
+        assert_eq!(
+            agent.unreported_failures("s1", ids).await.len(),
+            1,
+            "用户发来新消息后应恢复提示（他可能没看到上一次）"
+        );
+    }
+
+    /// 轮**放锁之后**必须再判一次待交付通知。
+    ///
+    /// 场景（2026-12-14 实测）：模型在 seq 1148 收尾，完成通知在 seq 1149 落库 ——
+    /// 轮内最后一个注入点已经跑过，`wake_if_pending_notices` 的三次延迟重试又全撞在
+    /// 会话锁上被丢弃，于是该会话此后再无唤醒轮（用户观感「后台命令完成却没继续」）。
+    #[tokio::test]
+    async fn test_wake_after_turn_end_for_pending_notice() {
+        let db = Database::open_in_memory().unwrap();
+        db.init_schemas().await.unwrap();
+        let store = crate::session::store::SessionStore::new(db).unwrap();
+        store
+            .create("s1", &crate::session::types::SessionHeader::default())
+            .await
+            .unwrap();
+        let agent = make_agent_with_working_sets(
+            store.clone(),
+            MockChatService::new(),
+            MockChatService::new(),
+            CompressionConfig::default(),
+        );
+        let ws = agent.working_sets.ensure("s1").await.unwrap();
+        // 模拟「通知在轮内最后一个检查点之后落库」
+        ws.append(
+            &StructuredMessage::system("s1".to_string(), "[后台命令完成] cmd_1".to_string()),
+            true,
+        )
+        .await
+        .unwrap();
+        assert!(
+            agent.wake_for_pending_notice("s1", false).await,
+            "放锁后仍有未交付通知 → 必须请求一次补偿唤醒"
+        );
+        assert!(
+            !agent.wake_for_pending_notice("s1", true).await,
+            "被用户停止的轮不得补唤醒（取消不确认通知 → 水位没动 → 会再起一条新轮，\
+             用户看到「点了停止还在跑」）"
+        );
+        ws.commit_notice_cursor(ws.last_seq()).await.unwrap();
+        assert!(
+            !agent.wake_for_pending_notice("s1", false).await,
+            "通知已确认交付 → 不得再补唤醒（否则就是空转）"
+        );
+    }
+
+    /// 轮外补偿唤醒必须接在**每一个放锁点**上：两个用户轮出口 + 三个自动轮出口。
+    ///
+    /// 判别力：删掉任一处接线，本条立刻变红 —— 那处对应的路径就会重新出现
+    /// 「通知在最后检查点之后落库 → 永远没人唤醒」。
+    #[test]
+    fn wake_after_turn_end_is_wired() {
+        let coord = include_str!("coordinator.rs");
+        let core = include_str!("agent_core.rs");
+        let call = concat!(".", "wake_for_pending_notice(session_id, ");
+        let call_ref = concat!(".", "wake_for_pending_notice(&session_id, ");
+        assert_eq!(
+            coord.matches(call).count(),
+            2,
+            "两个用户轮出口（流式 / 非流式）放锁后都要补判一次"
+        );
+        assert_eq!(
+            core.matches(call).count() + core.matches(call_ref).count(),
+            3,
+            "三个自动轮出口（process_wake / wake / wake_for_continuation）都要补判一次"
+        );
+        // 取消闸门接线：两个流式出口必须把 `cancelled` 传进去（非流式的第 1 处可传
+        // 常量 `false`）；传常量 `false` 到流式出口 = 停止后仍补唤醒。
+        assert!(
+            coord.contains(concat!(
+                ".",
+                "wake_for_pending_notice(session_id, cancelled).await"
+            )),
+            "流式用户轮出口必须传 cancelled（停止后不得补唤醒）"
+        );
+    }
+
+    /// 自动轮必须过保险丝：通知唤醒与压缩续跑是**两条链**，各自的起轮入口都要调
+    /// 一次 [`Agent::allow_auto_turn`]。
+    ///
+    /// 判别力：2026-12-14 的无限唤醒能跑 30+ 轮，正是因为保险丝只接在压缩续跑链上
+    /// （`handle_compression_request`），通知唤醒链完全没有闸门。删掉任一处调用，
+    /// 本条立刻变红。
+    #[test]
+    fn auto_turn_entries_are_fused() {
+        let core = include_str!("agent_core.rs");
+        // 字面量拆开写：本文件会被 `include_str!` 读进来看，写全了测试源码自己就命中自己。
+        let entry = concat!("agent", ".allow_auto_turn(session_id).await");
+        assert_eq!(
+            core.matches(entry).count(),
+            2,
+            "两条自动链的起轮入口（AgentWakeForwarder::wake / wake_for_continuation）\
+             必须各调一次保险丝"
+        );
+        // 轮内「登记续跑意图」处不得再计数：一次续跑会扣掉两次额度。
+        let inline = concat!("self", ".allow_auto_turn(session_id).await");
+        assert!(
+            !core.contains(inline),
+            "轮内不得计数保险丝（`queue_continuation` 只登记意图，计数在起轮入口）"
+        );
+        // 失败汇报「只要求一次」的两个半边都必须在：只过滤不记账 = 永远重复；
+        // 只记账不过滤 = 从不重复但也从不汇报。字面量同样拆开写避免自命中。
+        assert!(
+            core.contains(concat!(
+                ".",
+                "unreported_failures(session_id, fresh_failures)"
+            )),
+            "`prepare_wake_context` 必须按「尚未要求汇报过的失败」判定"
+        );
+        assert!(
+            core.contains(concat!(
+                ".",
+                "mark_failures_reported(session_id, &new_failures)"
+            )),
+            "要求汇报之后必须记账，否则同一条失败会被每条自动轮重复要求"
+        );
+    }
+
+    /// 取消（用户停止）后必须**丢弃**压缩续跑意图，而不是 flush。
+    ///
+    /// 与「取消后不补唤醒」是同一条自动接力链的两端：`pending_continuation` 留着，
+    /// 收尾放锁后会立刻起一条看不出区别的新轮（2026-12-14 实测：连点两次停止，
+    /// 每次都有新轮接手）。
+    #[tokio::test]
+    async fn test_cancelled_turn_discards_continuation() {
+        let agent = make_agent(MockChatService::new());
+        agent
+            .pending_continuation
+            .lock()
+            .await
+            .insert("session-1".to_string());
+
+        agent
+            .flush_continuation_unless_cancelled("session-1", true)
+            .await;
+
+        assert!(
+            !agent
+                .pending_continuation
+                .lock()
+                .await
+                .contains("session-1"),
+            "取消时必须丢弃续跑意图：flush 会起一条新轮接手，用户看到的是「停不下来」"
+        );
+    }
+
     #[tokio::test]
     async fn test_compress_triggered_when_real_input_above_threshold() {
         // 正向保护：修复 double count 后，真实占用超过触发线仍正常压缩。
@@ -3314,6 +4031,113 @@ mod tests {
         )
     }
 
+    /// 回归（2026-12-14，用户实测「后台任务没完成，主会话一直被唤醒」）：
+    ///
+    /// **组装即交付**：历史组装把「库尾之前的通知」放进了本轮上下文，这就是交付；
+    /// 轮成功收尾据此确认 `notice_cursor`。此前组装只 `mark_consumed(last_seq)`，
+    /// 而注入路径（`inject_pending_if_any`）只看「组装之后新落库」的增量——装配前
+    /// 落库的通知永远走不到 `note_notice_injected`，`notice_cursor` 便停在最后一次
+    /// 注入的位置。而它正是唤醒判据（`has_pending_notice`）⇒ 每轮收尾都判「还有
+    /// 待交付通知」⇒ 无限唤醒空转（实测 cursor=569 / 库尾 732，seq 602 的完成通知
+    /// 早已进入上下文，唤醒轮却以 6–8 秒一轮空转了 30+ 轮）。
+    ///
+    /// 判别力：删掉 `assemble_context` 末尾的 `note_notice_injected`，本测试立刻
+    /// 变红（水位不动 → `has_pending_notice` 仍为真）。
+    #[tokio::test]
+    async fn test_assembled_notice_is_confirmed_at_turn_end() {
+        let db = Database::open_in_memory().unwrap();
+        db.init_schemas().await.unwrap();
+        let store = crate::session::store::SessionStore::new(db).unwrap();
+        store
+            .create("s1", &crate::session::types::SessionHeader::default())
+            .await
+            .unwrap();
+        let agent = make_agent_with_working_sets(
+            store.clone(),
+            MockChatService::new(),
+            MockChatService::new(),
+            CompressionConfig::default(),
+        );
+        // 通知经工作集落库（与 `SessionTaskNotifier` 同一写入口）
+        let ws = agent.working_sets.ensure("s1").await.unwrap();
+        ws.append(
+            &StructuredMessage::system(
+                "s1".to_string(),
+                "[后台命令完成] mvn test（cmd_1） | 日志：x".to_string(),
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+        let notice_seq = ws.last_seq();
+        assert!(
+            ws.has_pending_notice().await,
+            "通知已落库、未交付 → 唤醒判据应为真"
+        );
+
+        // 一轮：组装（通知作为历史进入上下文）→ 正常收尾
+        let state = agent.load_and_build_state("s1").await.unwrap();
+        let messages = agent.assemble_context(&state, "").await;
+        assert!(
+            messages
+                .iter()
+                .any(|m| m.content.contains("[后台命令完成]")),
+            "通知必须作为历史进入本轮上下文（组装不过滤 system 通知）"
+        );
+        agent.finish_turn("s1", None, TurnKind::User, false).await;
+
+        assert_eq!(
+            ws.notice_cursor(),
+            notice_seq,
+            "成功收尾必须把水位推进到本次组装的上界"
+        );
+        assert!(
+            !ws.has_pending_notice().await,
+            "已交付的通知不得再触发唤醒（「一直被唤醒」的根因）"
+        );
+    }
+
+    /// 对照（at-least-once）：同一序列但收尾是**取消** → 通知不得被确认交付。
+    /// 否则「已进上下文、请求还没返回就被停止」那一轮会把通知永久标成已读。
+    #[tokio::test]
+    async fn test_cancelled_turn_does_not_confirm_assembled_notice() {
+        let db = Database::open_in_memory().unwrap();
+        db.init_schemas().await.unwrap();
+        let store = crate::session::store::SessionStore::new(db).unwrap();
+        store
+            .create("s2", &crate::session::types::SessionHeader::default())
+            .await
+            .unwrap();
+        let agent = make_agent_with_working_sets(
+            store.clone(),
+            MockChatService::new(),
+            MockChatService::new(),
+            CompressionConfig::default(),
+        );
+        let ws = agent.working_sets.ensure("s2").await.unwrap();
+        ws.append(
+            &StructuredMessage::system(
+                "s2".to_string(),
+                "[后台任务失败] 子代理报告（task_1）".to_string(),
+            ),
+            true,
+        )
+        .await
+        .unwrap();
+        let before = ws.notice_cursor();
+
+        let state = agent.load_and_build_state("s2").await.unwrap();
+        let _ = agent.assemble_context(&state, "").await;
+        // 取消收尾：本轮注入 / 组装过的通知被丢弃，水位不动（下次重新投递）
+        agent.finish_turn("s2", None, TurnKind::User, true).await;
+
+        assert_eq!(ws.notice_cursor(), before, "取消不得前推通知水位");
+        assert!(
+            ws.has_pending_notice().await,
+            "取消后通知仍是待交付（at-least-once）"
+        );
+    }
+
     /// ADR-035 §2 段化（P0 回归）：压缩**成功**后段必须收缩到压缩点。
     ///
     /// 修复前 `reshape_after_compression` 被误写在 `persist_structured` 的
@@ -3430,7 +4254,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         drop(rx);
         agent
-            .process_wake("session-1", StreamEventSender::new(tx))
+            .process_wake("session-1", StreamEventSender::new(tx), TurnKind::Notice)
             .await;
 
         let state = agent.state.read().await;
@@ -3449,7 +4273,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         drop(rx);
         agent
-            .process_wake("session-1", StreamEventSender::new(tx))
+            .process_wake("session-1", StreamEventSender::new(tx), TurnKind::Notice)
             .await;
 
         let state = agent.state.read().await;
@@ -3485,7 +4309,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         drop(rx);
         agent
-            .process_wake("session-1", StreamEventSender::new(tx))
+            .process_wake("session-1", StreamEventSender::new(tx), TurnKind::Notice)
             .await;
 
         let state = agent.state.read().await;
@@ -3632,7 +4456,7 @@ mod tests {
         let (tx, rx) = tokio::sync::mpsc::channel(16);
         drop(rx);
         agent
-            .process_wake("session-1", StreamEventSender::new(tx))
+            .process_wake("session-1", StreamEventSender::new(tx), TurnKind::Notice)
             .await;
 
         let state = agent.state.read().await;
@@ -3663,7 +4487,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         let handle = tokio::spawn(async move {
             agent
-                .process_wake("session-1", StreamEventSender::new(tx))
+                .process_wake("session-1", StreamEventSender::new(tx), TurnKind::Notice)
                 .await;
         });
 
@@ -3715,7 +4539,9 @@ mod tests {
             Arc::new(|_sid, chunk| Some(serde_json::json!({ "delta": chunk.delta })));
         let (sender, forward_handle) = spawn_stream_forwarder("session-1", mapper, collect.clone());
         let turn = tokio::spawn(async move {
-            agent.process_wake("session-1", sender).await;
+            agent
+                .process_wake("session-1", sender, TurnKind::Notice)
+                .await;
         });
 
         // 轮仍在进行：送达计数应在 1s 内增长（证明事件实时流出，未积压）

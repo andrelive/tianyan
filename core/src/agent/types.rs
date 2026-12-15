@@ -219,6 +219,42 @@ pub struct TurnStateEvent {
     pub state: String,
     /// 是否自动轮（唤醒轮/子代理轮；false = 用户轮）。
     pub auto: bool,
+    /// 本轮来源（[`TurnKind`]；旧事件缺省 `None`，前端按 `auto` 兜底）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+/// 一轮的来源（`TurnStateEvent::kind` 的取值）。
+///
+/// 与 `auto` 的关系：`auto` 只回答「是不是自动轮」；`kind` 回答「哪一种自动轮」。
+/// 两者都在，是因为 `auto` 是既有契约（前端已在用），而 `kind` 是 2026-12 之后
+/// 细分出来的语义——分开加才不会破坏旧前端（`kind` 缺省 = 按 `auto` 兜底）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnKind {
+    /// 用户发起的轮（含澄清回答）。
+    User,
+    /// 后台任务完成通知触发的汇总轮。
+    Notice,
+    /// 上下文压缩后续跑。
+    Continuation,
+    /// 定时任务触发的轮。
+    Scheduled,
+}
+
+impl TurnKind {
+    /// 线上取值（`turn_state.kind`）。
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TurnKind::User => "user",
+            TurnKind::Notice => "notice",
+            TurnKind::Continuation => "continuation",
+            TurnKind::Scheduled => "scheduled",
+        }
+    }
+
+    /// 是否自动轮（与 `TurnStateEvent::auto` 同口径）。
+    pub fn is_auto(self) -> bool {
+        !matches!(self, TurnKind::User)
+    }
 }
 
 /// 工具执行结果事件（Observation chunk 携带）。
@@ -461,12 +497,17 @@ impl StreamEventSender {
     }
 
     /// 发送轮状态事件（ADR-035 §9，U10：轮开始/结束；前端联动输入框与停止按钮）。
-    pub async fn send_turn_state(&self, running: bool, auto: bool) {
+    ///
+    /// `kind` 是本轮来源（见 [`TurnKind`]）：前端据此决定状态行文案——「生成中」/
+    /// 「后台任务已完成，正在汇总」/「压缩后继续」。只有 `auto` 一个布尔区分不出
+    /// 「通知触发的汇总」与「压缩续跑」，用户看到的就是一坨含糊的「又在跑」。
+    pub async fn send_turn_state(&self, running: bool, auto: bool, kind: TurnKind) {
         self.try_send(AgentStreamChunk {
             chunk_type: StreamChunkType::TurnState,
             turn_state: Some(TurnStateEvent {
                 state: if running { "running" } else { "idle" }.to_string(),
                 auto,
+                kind: Some(kind.as_str().to_string()),
             }),
             ..Default::default()
         })

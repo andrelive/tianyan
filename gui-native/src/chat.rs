@@ -942,21 +942,46 @@ impl ClientApp {
                     }
                 }
                 // 注入：新 splice 进来的项按尺寸表设初始高度；从未渲染过的项用已有
-                // 样本的均值兜底（官方口径："compute a good estimate"）。
+                // 样本兜底（官方口径："compute a good estimate"）。
+                //
+                // 兜底取**同类项的最大高度**，不取全局均值：`VirtualList` 先按 hint
+                // 布局，实际高度更大时**会画到相邻项的区域**（gpui 不裁剪子元素）——
+                // 用户看到的就是「工具卡片高度过高、正文串进卡片里」。高估的代价只是
+                // 一点留白，低估的代价是布局错乱，两者代价不对称。
+                //
+                // 按 role 分桶：工具卡（40–200px）与正文（40–300px）量级不同，
+                // 用一个全局均值会让两类互相污染。
                 {
                     let items_for_hint = items.clone();
                     let cache = self.data().msg_heights.clone();
+                    let (mut max_user, mut max_asst, mut max_other) = (0f32, 0f32, 0f32);
+                    {
+                        let c = cache.borrow();
+                        for m in items_for_hint.iter() {
+                            let Some(h) = c.get(&m.seq).copied() else {
+                                continue;
+                            };
+                            let slot = match m.role.as_str() {
+                                "user" => &mut max_user,
+                                "assistant" => &mut max_asst,
+                                _ => &mut max_other,
+                            };
+                            if h > *slot {
+                                *slot = h;
+                            }
+                        }
+                    }
                     self.msg_list_state.set_size_hint_provider(move |ix| {
                         let m = items_for_hint.get(ix)?;
-                        let c = cache.borrow();
-                        if let Some(h) = c.get(&m.seq) {
+                        if let Some(h) = cache.borrow().get(&m.seq) {
                             return Some(px(*h));
                         }
-                        if c.is_empty() {
-                            return None;
-                        }
-                        let sum: f32 = c.values().sum();
-                        Some(px(sum / c.len() as f32))
+                        let bucket = match m.role.as_str() {
+                            "user" => max_user,
+                            "assistant" => max_asst,
+                            _ => max_other,
+                        };
+                        (bucket > 0.).then(|| px(bucket))
                     });
                 }
                 let expand = self.data().expand.clone();
@@ -1000,7 +1025,7 @@ impl ClientApp {
                     );
                     // 轮末产出物：挂在本轮最后一条消息下方（不新增列表 item，
                     // `seq` 不变式与滚动锚点算法都不碰）
-                    match artifact_files_for(&items, ix, &artifacts_map) {
+                    let item = match artifact_files_for(&items, ix, &artifacts_map) {
                         Some(files) => div()
                             .w_full()
                             .flex()
@@ -1015,7 +1040,15 @@ impl ClientApp {
                             ))
                             .into_any_element(),
                         None => body,
-                    }
+                    };
+                    // 兜底裁剪：hint 偏小或字体度量有误差时，溢出**只能被裁掉**，
+                    // 不许画到相邻项的区域（gpui 默认不裁剪子元素，串位看着像
+                    // 「工具卡片变高、正文串进卡片」）。
+                    div()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(item)
+                        .into_any_element()
                 })
                 .size_full()
             });

@@ -351,6 +351,20 @@ const MIGRATIONS: &[(u32, &str)] = &[
     // 不加索引、不强制唯一：同主题允许多条并存，直到重整把它们合并；唯一性由
     // 重整循环收敛，不由 schema 拒绝（存量条目没有 topic，加唯一约束会起不来）。
     (8, "ALTER TABLE vfs_entries ADD COLUMN topic TEXT"),
+    // v9：会话的「通知已交付水位」（评审稿 §7.4；ADR 待补）。`NULL` = 尚未初始化，加载时按
+    // **库尾**起算（「从今天算账」，不把历史通知全部重放）。
+    //
+    // 为什么必须是**持久列**而不是进程内计数：`WorkingSet::last_consumed_seq` 是
+    // `AtomicI64`，`rebuild()` 会把它直接置成库尾——重启后「哪些通知已汇总」无从
+    // 得知，「从事实重建待办」就落不了地（2026-12-14 复盘 §7.4）。这条列是「已交付
+    // 到哪」的唯一权威，与 `last_consumed_seq`（读到哪，仅供上下文注入）分离。
+    //
+    // 为什么是列而不是 `header_json` 字段：与 `archived_at` 同一理由——查询/过滤
+    // 需要走 SQL 而不逐行解 JSON；且这是**单调前推**的小整数，列语义更直白。
+    (
+        9,
+        "ALTER TABLE session_meta ADD COLUMN notice_cursor INTEGER",
+    ),
 ];
 
 /// 应用 `MIGRATIONS` 里尚未执行的迁移，并记录版本。

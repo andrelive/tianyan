@@ -546,6 +546,9 @@ per-session 快照写回，投影即权威内容，零请求且保留上滚加�
    == 库全量（判别力：改为按到达顺序 append 必红）。
 10. **轮状态**：唤醒轮运行中前端可停止；用户轮运行中输入禁用（判别力：移除
     `turn_state` 推送必红）。
+11. **通知交付收敛**：通知落库 → 一轮组装 + 成功收尾 → `has_pending_notice` 为假
+    （判别力：删掉 `assemble_context` 末尾的 `note_notice_injected` 必红——判据与
+    交付确认分叉时，唤醒轮会以「每轮都判还有待交付通知」无限空转）。
 
 ---
 
@@ -677,6 +680,61 @@ UI 没有）。
 **测试**：core 门控单测（边界消息触发 / 普通消息不触发 / 后注入对已加载与
 新建工作集均生效）+ server 端到端（经工作集落库 System 通知 → 事件通道收到
 `chat_stream`）。
+
+## 实施修订：组装即交付候选（2026-12-14）
+
+**问题（用户实测）**：后台任务还在跑，主会话却一直被自动唤醒——同一会话 3 分钟里
+起了 30+ 轮，每轮 6–8 秒，每轮都只说「本轮无后台任务完成」。
+
+**根因**：本 ADR 最初删掉了整套「通知投递水位」，理由是「注入即消费 + 续跑判定
+自消化」。这个结论在**异步通知**这条路径上不成立：注入（`inject_pending_if_any`）
+只覆盖「组装**之后**新落库」的增量，而组装本身（`assemble_with` 不过滤 system
+通知）已经把库尾之前的通知放进了上下文——只有前者会记账，于是「这些通知已交付」
+在后者上永远没人记录。唤醒判据 `has_pending_notice()`（`seq > notice_cursor` 的
+通知类消息）与交付确认（`finish_turn` → `commit_notice_cursor`）就此分叉：水位停在
+最后一次注入的位置，库尾继续增长，每轮收尾都判「还有待交付通知」→ 补唤醒 →
+唤醒轮组装、退出、再判 → 无限空转。
+
+**取证**：`notice_cursor = 569` / 库尾 732；seq 602 的 `[后台命令完成]` 早已进入
+上下文（模型也据此汇总过），水位再没动过。
+
+**修订**：**组装即交付候选**。`assemble_context` 在 `mark_consumed(last_seq)` 的
+同时 `note_notice_injected(last_seq)`，仍由 `finish_turn` 决定命运（成功 → 前推并
+落库；取消 / 失败 → 丢弃重投，at-least-once 不变）。于是「是否待交付」只有一个
+判据、「确认交付」只有一个出口，两者在同一处推进，结构上不再有分叉空间。
+
+**代价**：每轮一次 `UPDATE session_meta SET notice_cursor`（水位跟随库尾）。相对每轮
+的消息落库与指标写入可忽略。
+
+**判别测试**：`test_assembled_notice_is_confirmed_at_turn_end`（删掉
+`assemble_context` 里那句话立刻变红）+ 对照
+`test_cancelled_turn_does_not_confirm_assembled_notice`（取消不得确认）。
+
+## 实施修订：保险丝只计「无进展」自动轮（2026-12-15）
+
+**问题（用户实测）**：`cmd_18` 的「后台命令完成」条已出现，之后再无汇总轮
+（session-18f0fa63c424bbbc，08:55）。
+
+**取证**：08:46:20–08:55:16 连续 10 次自动轮（`自动轮开始 kind="notice"`），每轮都
+由上一条后台命令通知拉起、且每轮都在干活（apply_edit 改 SFC / `npx vue-tsc` /
+`npm run check` / git add）；08:57:52 日志
+`自动轮保险丝熔断：连续自动轮已达上限 … rounds=10 elapsed_secs=691 limit=10`。
+同一时刻 `cmd_18` 的完成通知（seq 1533）落库，`notice_cursor = 1528`、
+`has_pending_notice = true`，但 `allow_auto_turn` 拒绝 → 不再起轮；熔断保持到
+用户新消息 ⇒ 该会话之后所有通知都不再自动汇总。
+
+**根因**：2026-12-14 引入的保险丝按「连续自动轮**次数**」计数，区分不了
+「每轮都交付并干活的正常接力」与「什么都没交付的空转」（后者 = `notice_cursor`
+不动，12-14 无限唤醒的形态）。阈值 10 的假设「正常长任务自动接力极少超过 10 次」
+也被证伪：一条后台命令完成通知拉起一轮，一个批量改造任务的 10 条命令就是 10 轮。
+
+**修订**：计数改为「连续**无进展**自动轮」——轮末（`finish_turn` 之后）若
+`notice_cursor` 比轮开始前大（交付了新通知）→ `note_auto_turn_progress` 清零；
+只有水位没动才累加。熔断阈值 10、熔断保持到用户新消息、两条自动链入口各一次
+`allow_auto_turn` 均不变（防空转的兜底仍在）。
+
+**判别测试**：`test_auto_turn_progress_resets_fuse_counter`（删掉清零立刻变红）+
+结构断言 `auto_turn_progress_is_wired`。
 
 ## 回滚
 

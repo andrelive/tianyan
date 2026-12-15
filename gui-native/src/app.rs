@@ -28,6 +28,43 @@ const EVENT_BATCH_BUDGET: std::time::Duration = std::time::Duration::from_millis
 /// （就是没有打字机的那个 bug）；太长（≥16ms）会让打字机整体变慢。
 const EVENT_FRAME_YIELD: std::time::Duration = std::time::Duration::from_millis(8);
 
+/// 发送前的槽位准备：确定这次发送属于哪个会话，并把**会话级选择**搬进目标槽。
+///
+/// 抽成自由函数（而不是内联在 `send_text` 里）是因为它是「换槽顺序」的唯一守卫：
+/// `ClientApp::data()` / `data_mut()` 都按 `current_session` 取槽，所以
+///
+/// ```text
+/// 取选择（旧槽） → 换 current_session → 写选择（新槽）
+/// ```
+///
+/// 这三步的**顺序**是硬约束，散在调用点上改一次就可能反过来。`prepare_send_slot_*`
+/// 三条测试直接喂槽表，锁住这个行为。
+///
+/// 返回这次发送的会话 id：已有会话 ⇒ 原样返回；空会话 ⇒ `new_id()` 生成，并把
+/// 草稿槽（键 `""`）里的选择搬过去、随后丢弃草稿槽（否则下一次「+ 新建」会把
+/// **上一条**新会话的选择当成本次的选择读出来）。
+pub(crate) fn prepare_send_slot(
+    current: Option<String>,
+    slots: &mut std::collections::HashMap<String, SessionData>,
+    new_id: impl FnOnce() -> String,
+) -> String {
+    match current {
+        Some(sid) => sid,
+        None => {
+            // 空会话的选择存在草稿槽里（键 `""`）
+            let selection = slots.get("").map(|d| d.selection()).unwrap_or_default();
+            let sid = new_id();
+            slots.remove("");
+            // 这份选择随本条消息下发、服务端据此固化 ⇒ 本地值即权威（confirmed）
+            slots
+                .entry(sid.clone())
+                .or_default()
+                .apply_selection(&selection, true);
+            sid
+        }
+    }
+}
+
 impl ClientApp {
     pub(crate) fn new(
         window: &mut Window,
@@ -1450,6 +1487,24 @@ impl ClientApp {
                     .and_then(|v| v.get("state"))
                     .and_then(|v| v.as_str())
                     .unwrap_or_default();
+                // `auto` = 自动轮（后台任务汇总 / 压缩续跑，`TurnStateEvent::auto`）。
+                // 用户轮结束后它可能紧接着起来，按钮同样显示「停止」—— 不区分的话
+                // 用户会以为自己点的「停止」没生效（实测：连点两次仍在跑，其实第一
+                // 次已经停了自己的轮，后两次停的是自动轮）。
+                let auto = ev
+                    .get("turn_state")
+                    .and_then(|v| v.get("auto"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                // `kind` = 本轮来源（user / notice / continuation / scheduled）。
+                // `auto` 只回答「是不是自动轮」，分不出「通知汇总」与「压缩续跑」——
+                // 而这两种在用户眼里是不同的事（前者是他等的结果，后者是系统自己的活）。
+                // 旧事件没有 `kind`，按空串处理并退回笼统文案。
+                let kind = ev
+                    .get("turn_state")
+                    .and_then(|v| v.get("kind"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
                 if self.applying_background {
                     // 别的会话的轮状态：`running_sessions` 已在 `handle_event` 里记过账，
                     // 这里不碰当前会话的 `streaming` / 状态行 / 统计行
@@ -1484,6 +1539,16 @@ impl ClientApp {
                         // 底部统计行不在这里刷：`request_perf` 事件每步就刷过（含会话
                         // 累计），这里再拉一次纯属重复 —— 刷新点越少越不容易出现
                         // 「某个入口忘了刷 / 两个入口互相覆盖」。
+                    } else if auto {
+                        // 自动轮在跑（用户轮已结束）：按钮同样是「停止」，但停的已经
+                        // 不是用户那一轮。状态行如实说明，避免读成「停止没生效」。
+                        let what = match kind {
+                            "notice" => "后台任务已完成，正在汇总",
+                            "continuation" => "上下文压缩后继续",
+                            "scheduled" => "定时任务运行中",
+                            _ => "后台自动续跑中",
+                        };
+                        self.set_status(format!("{what} · {sid}（可再次停止）"));
                     }
                 }
             }
@@ -2028,15 +2093,18 @@ impl ClientApp {
         let pending_images = std::mem::take(&mut self.composer_images);
         // 文件引用**不需要在这里展开**：它一直是正文里的 `` `@file:"<路径>"` ``
         // chip（自研输入框的行内原子块），发出去的就是编辑器里的那段文本。
-        // 新会话：id 必须在发起前确定（事件按 session_id 路由）
-        let session_id = match self.current_session.clone() {
-            Some(sid) => sid,
-            None => {
-                let sid = new_session_id();
-                self.current_session = Some(sid.clone());
-                sid
-            }
-        };
+        // 新会话：id 必须在发起前确定（事件按 session_id 路由）。
+        // 换槽与「搬会话级选择」是同一个动作，见 `prepare_send_slot`：
+        // `data()` 按 `current_session` 取槽，两者分开写就会在换槽后读到默认值
+        // （`session_model = None` / `thinking = None` / `thinking_loaded = false`）
+        // ⇒ 首条消息不带 `model` / `provider` / `thinking`（服务端不固化，回来就是
+        // default），选择器还会一直显示「…」。用户实测症状正是这两条同时出现。
+        let session_id = prepare_send_slot(
+            self.current_session.clone(),
+            &mut self.session_state,
+            new_session_id,
+        );
+        self.current_session = Some(session_id.clone());
         // 左栏的「运行中」绿点/问号：新会话首轮**没走过** `open_session`，
         // 不在这里补 Tab 的话顶部只剩一行标题，活跃提示无处显示。
         self.ensure_tab(&session_id);
@@ -2523,22 +2591,84 @@ impl ClientApp {
 
     /// 显式停止当前轮：`POST /chat/streams/{id}/cancel`（ADR-036 的结构性取消
     /// 在服务端置位，客户端断线**不**取消——本地助手跑完再取）。
+    ///
+    /// 三条落地细节，缺一条用户就会觉得「点了停止没反应」：
+    /// 1. **看响应体的 `status`**：`no_active_stream` = 服务端权威判定「这条会话
+    ///    没有活跃轮」→ 本地 `busy()` 是脏的，必须就地校正。早先只看 HTTP 200，
+    ///    于是这种情况下按钮一直停在「停止」，再点几次都一样（用户实测「点了
+    ///    两次都中止不了」）。
+    /// 2. **取消命中也要兜底**：`turn_state(idle)` 走有界事件总线（尽力而为，实测
+    ///    高峰时大量「消费落后于到达」并被丢弃），丢一条 idle 就让按钮永久卡住。
+    ///    快照帧里的 `turn.state` 是服务端权威值（ADR-045），强制重订阅即可收敛。
+    /// 3. 取消后可能紧接着起**自动轮**（后台任务汇总 / 压缩续跑），按钮又会变回
+    ///    「停止」——那是另一条轮，状态行如实说明（见 `turn_state` 分支），
+    ///    不再让它看起来像「停止没生效」。
     pub(crate) fn stop_current_turn(&mut self, cx: &mut Context<Self>) {
         let Some(sid) = self.current_session.clone() else {
             return;
         };
         let port = self.port;
         self.set_status("正在停止…".to_string());
+        let sid_for_snapshot = sid.clone();
+        let sid_for_reconcile = sid.clone();
         cx.spawn(async move |this, cx| {
             let url = format!("http://{SERVER_HOST}:{port}/api/v1/chat/streams/{sid}/cancel");
             let res = post_json(url, serde_json::json!({})).await;
             let _ = this.update(cx, |this, cx| {
                 match res {
-                    Ok(_) => this.set_status(format!("已请求停止 · {sid}")),
+                    Ok(body) => {
+                        let status = body
+                            .get("status")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default();
+                        if status == "no_active_stream" {
+                            // 服务端权威：没有活跃轮 → 本地两路状态是脏的，就地清掉
+                            if this.current_session.as_deref() == Some(sid_for_snapshot.as_str()) {
+                                this.streaming = false;
+                                this.turn_running = false;
+                            }
+                            this.running_sessions.remove(&sid);
+                            this.set_status(format!("没有进行中的轮（已校正本地状态）· {sid}"));
+                        } else {
+                            this.set_status(format!("停止中… · {sid}"));
+                        }
+                        // 无条件拉一帧权威快照：命中也可能是**自动轮**被停，
+                        // 用户轮早已结束；不校正就只能等一条可能被丢掉的事件。
+                        this.subscribe_session(sid_for_snapshot.clone(), true, cx);
+                    }
                     Err(e) => this.set_error(format!("停止失败：{e}")),
                 }
                 cx.notify();
             });
+        })
+        .detach();
+        self.spawn_turn_state_reconcile(sid_for_reconcile, cx);
+    }
+
+    /// 取消之后**兜底校正**轮状态：隔几秒强制重拉一帧快照，直到本地不再「忙」。
+    ///
+    /// 为什么必须有这条路径：`turn_state` 的唯一投递通道是有界事件总线
+    /// （尽力而为，满了就丢并计数）。实测一轮长任务期间日志里满是「消费落后于
+    /// 到达」，丢一条 `idle` 就让停止按钮永久停在「停止」——用户再点也只是重复
+    /// 取消一条已经不存在的轮。快照帧是唯一不依赖事件必达的收敛入口。
+    pub(crate) fn spawn_turn_state_reconcile(&mut self, sid: String, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            for delay in [1u64, 2, 3] {
+                sleep_secs(delay).await;
+                let busy = this
+                    .update(cx, |this, cx| {
+                        let busy =
+                            this.current_session.as_deref() == Some(sid.as_str()) && this.busy();
+                        if busy {
+                            this.subscribe_session(sid.clone(), true, cx);
+                        }
+                        busy
+                    })
+                    .unwrap_or(false);
+                if !busy {
+                    break;
+                }
+            }
         })
         .detach();
     }

@@ -765,6 +765,51 @@ pub(crate) struct SessionData {
     pub(crate) ws_diff_status: String,
 }
 
+/// 一个会话的**会话级选择**：模型 + 思考档位 + 是否已确认。
+///
+/// 与「会话事实」（消息 / 用量 / 轮状态 / 任务）**必须分开**：
+/// - 事实属于某个会话，换了会话就不能跟着走；
+/// - 选择属于**用户当前这次对话**，切槽 / 清槽时都要跟着走。
+///
+/// 为什么要有这个类型：`ClientApp::data()` 按 `current_session` 取槽，
+/// 「新建会话 → 发首条消息」会在读完 body 之前把 `current_session` 换成新 id
+/// （事件按 `session_id` 路由，id 必须先定），于是后续所有 `self.data()` 读到的
+/// 都是**新槽的默认值** —— `session_model = None`、`thinking = None`、
+/// `thinking_loaded = false`。首条消息因此不带 `model` / `provider` / `thinking`
+/// （服务端建会话时不固化），选择器随即退回 default 与「…」。用户实测症状：
+/// 「新建会话选了 max，会话建立后还是 default + 省略的三个点」。
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub(crate) struct SessionSelection {
+    /// 会话级模型 `(provider, model)`
+    pub(crate) model: Option<(String, String)>,
+    /// 思考强度（`None` = 不附加思考参数，UI 显示 default）
+    pub(crate) thinking: Option<String>,
+    /// 思考强度是否已确认（`false` = 显示「…」，不替用户断言 default）
+    pub(crate) loaded: bool,
+}
+
+impl SessionData {
+    /// 取出这份数据的会话级选择（切槽 / 清槽前调用）。
+    pub(crate) fn selection(&self) -> SessionSelection {
+        SessionSelection {
+            model: self.session_model.clone(),
+            thinking: self.thinking.clone(),
+            loaded: self.thinking_loaded,
+        }
+    }
+
+    /// 把一份会话级选择写进这份数据。
+    ///
+    /// `confirmed` = 这份选择**已经随某条请求下发**、服务端据此固化 ⇒ 本地值
+    /// 就是权威值，`thinking_loaded` 一律置真（否则新会话会一直显示「…」）。
+    /// 只是把服务端读到过的旧值搬回来时传 `false`，保持原标记。
+    pub(crate) fn apply_selection(&mut self, sel: &SessionSelection, confirmed: bool) {
+        self.session_model = sel.model.clone();
+        self.thinking = sel.thinking.clone();
+        self.thinking_loaded = sel.loaded || confirmed;
+    }
+}
+
 /// 一个会话的**视图状态快照**（切走时 park、切回时 restore）。
 ///
 /// ## 为什么需要它
@@ -1240,4 +1285,87 @@ fn main() {
 
     let _ = shutdown_tx.send(true);
     println!("[退出] 已发送关停信号");
+}
+
+#[cfg(test)]
+mod send_slot_tests {
+    //! 「发送前换槽」的回归（用户实测：新建会话选 max → 会话建立后 default +「…」）。
+    //!
+    //! 判据是**纯数据**：`ClientApp::data()` 按 `current_session` 取槽，所以
+    //! 「取选择 → 换槽 → 写选择」必须是一次动作（`prepare_send_slot`）。把它拆开
+    //! 写就一定会读到新槽的默认值 —— 首条消息于是不带 `model` / `provider` /
+    //! `thinking`（服务端不固化，回来就是 default），选择器还会卡在「…」。
+    //!
+    //! ⚠️ 不要写 `use super::*`：bin crate 根是 `main.rs`，glob 会拉进整棵模块树，
+    //! `#[test]` 宏展开直接撞 `recursion_limit`（app.rs 的测试模块里有同样的告诫）。
+    use crate::app::prepare_send_slot;
+    use crate::SessionData;
+    use std::collections::HashMap;
+
+    fn slots_with_draft() -> HashMap<String, SessionData> {
+        let mut slots: HashMap<String, SessionData> = HashMap::new();
+        let mut draft = SessionData::default();
+        draft.session_model = Some(("ollama".to_string(), "deepseek:1017".to_string()));
+        draft.thinking = Some("max".to_string());
+        draft.thinking_loaded = true;
+        // 会话事实（**不能**跟着搬）
+        draft.message_total = 42;
+        draft.current_title = "旧标题".to_string();
+        slots.insert(String::new(), draft);
+        slots
+    }
+
+    /// 空会话首条消息：模型与思考档位必须搬进真实会话槽，且草稿槽用完即弃。
+    #[test]
+    fn new_session_slot_carries_selection() {
+        let mut slots = slots_with_draft();
+        let sid = prepare_send_slot(None, &mut slots, || "session-new".to_string());
+        assert_eq!(sid, "session-new");
+        let d = &slots["session-new"];
+        assert_eq!(
+            d.thinking.as_deref(),
+            Some("max"),
+            "思考档位必须随首条消息走（否则请求不带 thinking，服务端固化 default）"
+        );
+        assert_eq!(
+            d.session_model,
+            Some(("ollama".to_string(), "deepseek:1017".to_string())),
+            "会话级模型同样不能丢（否则请求不带 model/provider）"
+        );
+        assert!(
+            d.thinking_loaded,
+            "已随请求下发 ⇒ 本地值即权威，不能再显示「…」"
+        );
+        assert_eq!(d.message_total, 0, "消息条数是会话事实，不能搬");
+        assert!(d.current_title.is_empty(), "标题同理");
+        assert!(
+            !slots.contains_key(""),
+            "草稿槽必须丢弃：留着会让下一次「+ 新建」带出上一条新会话的旧选择"
+        );
+    }
+
+    /// 用户没选过档位：首条消息下发的是「默认」，界面应显示 default 而不是「…」。
+    #[test]
+    fn unselected_draft_turns_into_confirmed_default() {
+        let mut slots: HashMap<String, SessionData> = HashMap::new();
+        let sid = prepare_send_slot(None, &mut slots, || "session-new".to_string());
+        let d = &slots[&sid];
+        assert_eq!(d.thinking, None);
+        assert!(
+            d.thinking_loaded,
+            "「未知 → 已知」的入口之一是「首条消息已下发」：不置真就会永远显示「…」"
+        );
+    }
+
+    /// 已有会话：原样返回 id，不新建槽、不碰草稿槽。
+    #[test]
+    fn existing_session_is_returned_as_is() {
+        let mut slots = slots_with_draft();
+        let sid = prepare_send_slot(Some("s1".to_string()), &mut slots, || {
+            panic!("已有会话不应生成新 id")
+        });
+        assert_eq!(sid, "s1");
+        assert!(!slots.contains_key("s1"), "函数只负责槽位准备，不建槽");
+        assert!(slots.contains_key(""), "切会话与草稿槽无关");
+    }
 }

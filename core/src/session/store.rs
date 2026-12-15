@@ -508,6 +508,51 @@ impl SessionStore {
         Ok(value.flatten())
     }
 
+    /// 通知**已交付**水位（`None` = 尚未初始化）。
+    ///
+    /// 与 [`Self::visible_from_seq`] 无关，也与工作集的「读到哪」无关：它只回答
+    /// 一个问题——「`seq <= notice_cursor` 的后台通知，已经汇总过了吗」。
+    /// `NULL` 表示该会话早于本列引入：调用方按**库尾**初始化（从今天起算账），
+    /// 而不是把历史通知全部重放。
+    ///
+    /// # Errors
+    /// * SQLite 查询失败时返回 TianyanError（会话不存在也返回 `None`）。
+    pub async fn notice_cursor(&self, session_id: &str) -> Result<Option<i64>, TianyanError> {
+        let conn = self.db.lock().await;
+        let value: Option<Option<i64>> = conn
+            .query_row(
+                "SELECT notice_cursor FROM session_meta WHERE session_id = ?1",
+                rusqlite::params![session_id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+            .optional()
+            .map_err(|e| sqlite_error("通知水位查询失败", e))?;
+        Ok(value.flatten())
+    }
+
+    /// 前推通知水位（**单调**：`upto` 不大于现值时不写）。
+    ///
+    /// 调用点唯一：`WorkingSet::commit_notice_cursor`，即在**一轮成功收尾**时推进。
+    /// 取消 / 失败**不得**调用——否则「注入之后、请求返回之前」的那条通知会被永久
+    /// 当成已交付，正是 at-most-once 的丢消息通道（2026-12-14 复盘 §7.7）。
+    ///
+    /// # Errors
+    /// * SQLite 更新失败时透传。
+    pub(crate) async fn set_notice_cursor(
+        &self,
+        session_id: &str,
+        upto: i64,
+    ) -> Result<(), TianyanError> {
+        let conn = self.db.lock().await;
+        conn.execute(
+            "UPDATE session_meta SET notice_cursor = MAX(COALESCE(notice_cursor, -1), ?2) \
+             WHERE session_id = ?1",
+            rusqlite::params![session_id, upto],
+        )
+        .map_err(|e| sqlite_error("通知水位更新失败", e))?;
+        Ok(())
+    }
+
     /// 回退：把可见水位前移到 `from_seq`——`seq >= from_seq` 的行从此**不可见**，
     /// 但**没有移回的入口**（重做子系统已移除，回退不可逆）。
     ///

@@ -82,6 +82,22 @@ pub struct SessionWorkingSet {
     /// 最后一次被 loop 消费到的上界（ADR-035 §4：读取进度的推导值，
     /// 供「轮边界续跑判定」与「唤醒幂等」使用；非独立水位机制）。
     last_consumed_seq: AtomicI64,
+    /// **通知已交付水位**：`seq <= notice_cursor` 的后台通知不再触发唤醒。
+    ///
+    /// 与 `last_consumed_seq` **分离**：那条是「读到哪」（供上下文注入与续跑判定），
+    /// 这条是「已交付 / 已汇总过」（供唤醒判据）。两条分开才有 at-least-once ——
+    /// 合成一条就必然在「注入之后、请求返回之前」丢通知（2026-12-14 复盘 §7.7）。
+    ///
+    /// `-1` = 尚未初始化；加载时按**库尾**起算（从今天算账，见 `rebuild`）。
+    /// 持久化在 `session_meta.notice_cursor`（迁移 v9），重建时读回。
+    notice_cursor: AtomicI64,
+    /// **本轮已注入、尚未确认交付**的通知上界（`-1` = 无）。P2-3 的 in-flight 记账。
+    ///
+    /// 与 `notice_cursor` 的分工：这里只记账、不动持久水位；轮的收尾
+    /// （`Agent::finish_turn`）才决定「确认交付」还是「丢弃重投」。
+    /// 这就是 at-least-once 的实现点——注入之后请求若没返回，水位没动，
+    /// 通知下次仍会被投递。
+    pending_notice_upto: AtomicI64,
     /// 最后活动时间（空闲卸载判定）。
     last_activity: TokioMutex<Instant>,
     /// 边界消息推送回调槽（与注册表共享同一实例，见 [`BoundaryPushSlot`]）。
@@ -103,6 +119,8 @@ impl SessionWorkingSet {
             last_seq: AtomicI64::new(-1),
             start_seq: AtomicI64::new(0),
             last_consumed_seq: AtomicI64::new(-1),
+            notice_cursor: AtomicI64::new(-1),
+            pending_notice_upto: AtomicI64::new(-1),
             last_activity: TokioMutex::new(Instant::now()),
             boundary_push,
         }
@@ -149,6 +167,87 @@ impl SessionWorkingSet {
     /// 是否有「未被消费的新消息」（续跑判定 / 唤醒幂等的唯一依据）。
     pub fn has_unconsumed(&self) -> bool {
         self.last_seq() > self.last_consumed_seq()
+    }
+
+    /// 已交付的通知水位（`-1` = 尚未初始化）。
+    pub fn notice_cursor(&self) -> i64 {
+        self.notice_cursor.load(Ordering::SeqCst)
+    }
+
+    /// 是否存在「**通知类**消息尚未交付」——唤醒判据的唯一依据。
+    ///
+    /// 与 [`Self::has_unconsumed`] 的分工：那条回答「有没有我没读到的消息」（含本轮
+    /// 自己刚写的 assistant / tool），只适合做上下文注入；**不能**用它判断要不要
+    /// 起一轮。2026-12-14 实测：正常轮末也判成「有未读」，于是每轮结束都接力起一轮
+    /// （41 次唤醒轮 vs 20 次用户轮）。
+    ///
+    /// 判据只看通知类消息（`is_event_notice`：system + `[后台任务`/`[后台命令`/
+    /// `[后台服务` 前缀），其余一律不算待办。
+    ///
+    /// 推进它的记账点有**两处**，缺一不可：① `assemble_context`（历史已把库尾之前的
+    /// 通知放进上下文 → 记为交付候选）；② `inject_pending_if_any`（组装之后新落库
+    /// → 注入并记账）。两处都只记账，由 `Agent::finish_turn` 在轮成功收尾时确认。
+    /// 只有 ② 而漏掉 ①，装配前落库的通知就永远确认不了 → 判据恒真 → 无限唤醒
+    /// （2026-12-14 实测，见 ADR-035「组装即交付候选」）。
+    pub async fn has_pending_notice(&self) -> bool {
+        let cursor = self.notice_cursor();
+        self.delta_since(cursor)
+            .await
+            .iter()
+            .any(|(_, m)| crate::agent::background::is_event_notice(m))
+    }
+
+    /// 轮**成功收尾**时前推通知水位并落库（单调，不回退）。
+    ///
+    /// 取消 / 失败**不得**调用：那正是「注入即消费」丢通知的入口——注入之后请求
+    /// 若没返回，模型从未读到通知，而水位已越过，它再也不会被投递（at-most-once）。
+    ///
+    /// 调用点：`Agent::finish_turn`（唯一收尾出口），参数取
+    /// [`Self::pending_notice_upto`]。
+    ///
+    /// # Errors
+    /// * 落库失败时透传（内存值已前推：宁可下次多汇总一次，也不丢）。
+    pub async fn commit_notice_cursor(&self, upto: i64) -> Result<()> {
+        if upto <= self.notice_cursor() {
+            return Ok(());
+        }
+        self.notice_cursor.store(upto, Ordering::SeqCst);
+        self.store.set_notice_cursor(&self.session_id, upto).await
+    }
+
+    /// 记录「本轮已注入、尚未确认交付」的通知上界（只记账，不动持久水位）。
+    ///
+    /// 与 [`Self::commit_notice_cursor`] 的分工就是 at-least-once 的关键：注入时
+    /// 只记账，收尾时才决定确认还是丢弃。若注入即前推水位，那么「注入之后、请求
+    /// 返回之前」被取消的那条通知会被永久当成已交付（at-most-once 的丢消息通道）。
+    pub fn note_notice_injected(&self, seq: i64) {
+        let mut current = self.pending_notice_upto.load(Ordering::SeqCst);
+        while seq > current {
+            match self.pending_notice_upto.compare_exchange(
+                current,
+                seq,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => break,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    /// 本轮待确认的通知上界（`None` = 本轮没有注入过通知）。
+    pub fn pending_notice_upto(&self) -> Option<i64> {
+        let v = self.pending_notice_upto.load(Ordering::SeqCst);
+        if v < 0 {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    /// 清空本轮记账（确认交付后 / 取消丢弃后都调，幂等）。
+    pub fn clear_pending_notice(&self) {
+        self.pending_notice_upto.store(-1, Ordering::SeqCst);
     }
 
     /// 刷新活动时间（任何读写路径调用）。
@@ -238,6 +337,36 @@ impl SessionWorkingSet {
         self.start_seq.store(start_seq, Ordering::SeqCst);
         self.last_seq.store(db_last, Ordering::SeqCst);
         self.last_consumed_seq.store(db_last, Ordering::SeqCst);
+        // 通知水位：库里有就读回；没有（引入本列之前的旧会话）就按**库尾**起算并
+        // 写回——「从今天算账」，不把历史通知全部当成待交付重放（否则升级后第一次
+        // 打开旧会话就会冒出一串历史汇总）。读写失败只告警：内存值仍可用，
+        // 下次 rebuild 会再试。
+        let notice_cursor = match self.store.notice_cursor(&self.session_id).await {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                if let Err(e) = self
+                    .store
+                    .set_notice_cursor(&self.session_id, db_last)
+                    .await
+                {
+                    tracing::warn!(
+                        session = %self.session_id,
+                        error = %e,
+                        "初始化通知水位失败（本次按库尾起算）"
+                    );
+                }
+                db_last
+            }
+            Err(e) => {
+                tracing::warn!(
+                    session = %self.session_id,
+                    error = %e,
+                    "读取通知水位失败（本次按库尾起算）"
+                );
+                db_last
+            }
+        };
+        self.notice_cursor.store(notice_cursor, Ordering::SeqCst);
         Ok(())
     }
 
@@ -761,6 +890,58 @@ mod tests {
             seen,
             vec!["system", "marker", "system"],
             "边界消息各推送一次（含后注入生效）: {seen:?}"
+        );
+    }
+
+    /// 通知水位：判据只认通知、成功收尾才前推、且**持久**。
+    ///
+    /// 三条一起锁住 2026-12-14 的两个缺陷：
+    /// ① 旧判据 `has_unconsumed`（库尾 > 读水位）把本轮自己写的 assistant / tool
+    ///    也算「有未读」→ 正常轮末也接力起一轮（41 : 20）；
+    /// ② 消费水位是进程内计数、重建即归库尾 → 「哪些通知已汇总」重启就丢。
+    #[tokio::test]
+    async fn test_notice_cursor_persists_and_drives_pending() {
+        let store = test_store().await;
+        create_session(&store, "s1").await;
+        let reg = WorkingSetRegistry::new(Some(store.clone()));
+        let ws = reg.ensure("s1").await.unwrap();
+        assert_eq!(ws.notice_cursor(), -1, "空会话：库尾与水位同为 -1");
+        assert!(!ws.has_pending_notice().await, "没有通知就没有待办");
+
+        // 通知落库 → 有待办
+        let seq = ws
+            .append(
+                &StructuredMessage::system("s1", "[后台任务完成] 汇总（bt_1）"),
+                true,
+            )
+            .await
+            .unwrap();
+        assert!(ws.has_pending_notice().await, "通知到达后应判为有待办");
+
+        // 普通消息**不算**待办（旧判据的误判点）
+        ws.append(&user_msg("s1", "普通用户消息"), true)
+            .await
+            .unwrap();
+        assert!(ws.has_pending_notice().await, "通知仍未交付 → 仍为待办");
+
+        // 成功收尾：前推水位
+        ws.commit_notice_cursor(seq).await.unwrap();
+        assert!(
+            !ws.has_pending_notice().await,
+            "普通消息不该触发唤醒：只有通知类消息才算待办"
+        );
+
+        // 持久化：换一个注册表重新加载（模拟重启），水位仍生效
+        let reg2 = WorkingSetRegistry::new(Some(store));
+        let ws2 = reg2.ensure("s1").await.unwrap();
+        assert_eq!(
+            ws2.notice_cursor(),
+            seq,
+            "通知水位必须持久（重建后读回），不能是进程内计数"
+        );
+        assert!(
+            !ws2.has_pending_notice().await,
+            "已交付的通知不得在重建后被当成待办"
         );
     }
 
