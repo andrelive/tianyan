@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.5] - 2026-12-15
+
 ### Fixed
 - **后台命令日志互相覆盖：文件名用了进程内计数器**（`command_logs/` 是全体会话
   共享、跨进程持久的目录，而日志名是 `{id}.log`，`id` = `cmd_{seq}` 里的 `seq` 是
