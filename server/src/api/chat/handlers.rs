@@ -63,6 +63,26 @@ pub async fn chat_stream_handler(
     let role_sync = state.role_sync();
     let config_arc = state.config();
     let config_guard = config_arc.read().await;
+    // 会话级模型选择**预校验**（前端「显示什么就发什么」）：请求带了任一字段就必须
+    // 合法（provider/model 成对且 provider 已启用、模型属于该 provider、thinking 在
+    // 模型声明的档位内；`off`/空归一成 None）——不合法直接 400，不必等后台轮起来才报错。
+    // 合法与否的同一份判定也在 core `resolve_turn_selection`（落会话头前再校验一次，
+    // 覆盖非 HTTP 入口与「校验到落库之间配置被改」的窗口），这里只是让 HTTP 先给 400。
+    if request.provider.is_some() || request.model.is_some() || request.thinking.is_some() {
+        let (Some(provider), Some(model)) = (request.provider.as_deref(), request.model.as_deref())
+        else {
+            return Err(ApiError::BadRequest(
+                "会话级模型选择不完整：provider 与 model 必须成对给出".to_string(),
+            ));
+        };
+        tianyan::session::types::validate_model_selection(
+            &config_guard,
+            provider,
+            model,
+            request.thinking.as_deref(),
+        )
+        .map_err(ApiError::from)?;
+    }
     let context_window = crate::state::resolve_chat_model_spec(&config_guard).context_length as u64;
     drop(config_guard);
     // 取消标志：服务关停时置位；客户端断开不置位（跑完再取——本地助手后台

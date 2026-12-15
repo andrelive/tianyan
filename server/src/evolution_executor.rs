@@ -21,6 +21,9 @@ pub struct AgentEvolutionExecutor {
     /// 清理必须经工作集（ADR-039：写路径唯一入口），旁路直删会残留缓存）。
     working_sets: Arc<tianyan::agent::working_set::WorkingSetRegistry>,
     model: String,
+    /// 与 `model` 同源（`preferences.chat`）解析出的 provider；`None` = 未配置
+    /// 默认对话模型 → 本轮不带模型选择（走会话头 / 缺省）。
+    provider: Option<String>,
     review_role: String,
 }
 
@@ -33,12 +36,14 @@ impl AgentEvolutionExecutor {
         agent: Arc<RwLock<Arc<dyn AgentCoordinator>>>,
         working_sets: Arc<tianyan::agent::working_set::WorkingSetRegistry>,
         model: String,
+        provider: Option<String>,
         review_role: String,
     ) -> Self {
         Self {
             agent,
             working_sets,
             model,
+            provider,
             review_role,
         }
     }
@@ -60,8 +65,19 @@ impl EvolutionReviewExecutor for AgentEvolutionExecutor {
 
         let msg = Message::user(text);
         let agent = self.agent.read().await.clone();
+        // 模型选择「成对给出」：model 与 provider 都来自 `preferences.chat`（同源），
+        // 有就一起给（core 会校验并写进该演化会话的会话头），没有就都不给（走缺省）。
+        let model = if self.model.trim().is_empty() {
+            None
+        } else {
+            Some(self.model.as_str())
+        };
+        let (model, provider) = match (model, self.provider.as_deref()) {
+            (Some(m), Some(p)) => (Some(m), Some(p)),
+            _ => (None, None),
+        };
         let resp = agent
-            .process_message(&session_id, &msg, Some(&self.model), None, None)
+            .process_message(&session_id, &msg, model, None, provider)
             .await;
 
         // 清理专用会话（避免进入会话列表与记忆提取）——成功/失败都清理：

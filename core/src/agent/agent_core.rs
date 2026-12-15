@@ -301,58 +301,91 @@ impl Agent {
             .and_then(|h| h.model_selection)
     }
 
-    /// 把「本轮实际生效」的模型/思考强度**固化进会话头**（每一轮都执行）。
+    /// 解析本轮生效的模型选择：**请求带来的选择先校验、写进会话头；然后一律以会话头为准**。
     ///
-    /// 为什么每一轮而不是只在建会话时：用户可以在任何一轮改档位（输入区的思考强度
-    /// 下拉），只在首轮固化会让中途的修改在重启后丢失。
+    /// 口径（2026-12-15 用户定）：「前端显示什么就发什么；后端收到先校验，合法就更新
+    /// 会话头，不合法报错；然后用会话头去发起请求——会话头是唯一事实」。
     ///
-    /// 为什么必须固化：`thinking_effort` 在内核里只是**本轮请求参数**
-    /// （`loop.rs` 直接 `request.with_thinking_effort`），从不写会话头；而
-    /// `GET /sessions/{id}/model` 读的正是会话头 —— 不写就永远返回空，界面回落
-    /// 「default」（用户实测：新建会话选的 max，重启后变 default）。
+    /// 1. 请求带了任一字段（`provider` / `model` / `thinking`）视为「选择更新」：
+    ///    - `provider` 与 `model` 必须**成对**给出（缺一 → invalid_input）；
+    ///    - 按当前配置校验（provider 存在且启用 / model 属于该 provider / thinking
+    ///      在该模型声明的档位内；`off`、空串归一成 `None`）→ 不合法 → invalid_input；
+    ///    - 合法 → 写进会话头 `model_selection`（`upsert_model_selection`）。
+    /// 2. 读会话头（唯一事实）：有 → **再校验一遍**（该模型 / provider 可能已被用户在
+    ///    设置里删掉或禁用）→ 不合法 → invalid_input；合法 → 用它发起本轮请求。
+    /// 3. 会话头没有选择（老会话 / 从未给过选择的内部轮次）→ 回落缺省
+    ///    （`self.default_model`；`provider` 留 `None`，由 AgentLoop 默认路由兜底）。
     ///
-    /// 只在**请求显式带了选择**时写：三个字段都没带说明这一轮用户没表达偏好，
-    /// 把「默认模型 / 默认档位」写进会话头会让界面把默认值显示成「用户选择」，
-    /// 语义漂移。`thinking` 不补模型默认值，`None` 就写 `None`。
-    ///
-    /// 失败只记 warn：固化为「顺带持久化」，本轮仍按该选择运行，不能因此阻断对话。
-    pub(crate) async fn persist_turn_model_selection(
+    /// 配置槽位未注入（纯库 / 单测环境）时跳过配置校验，只做归一——保持 core 可独立测试。
+    pub(crate) async fn resolve_turn_selection(
         &self,
         session_id: &str,
-        explicit_provider: Option<&str>,
-        explicit_model: Option<&str>,
-        explicit_thinking: Option<&str>,
-        resolved: &crate::session::types::ResolvedModelSelection,
-    ) {
-        if explicit_provider.is_none() && explicit_model.is_none() && explicit_thinking.is_none() {
-            return;
+        request_provider: Option<&str>,
+        request_model: Option<&str>,
+        request_thinking: Option<String>,
+    ) -> Result<crate::session::types::ResolvedModelSelection> {
+        use crate::common::error::TianyanError;
+        use crate::session::types::{normalize_thinking, validate_model_selection};
+        let config = crate::config::try_get_config();
+
+        // 1) 请求带选择 → 校验 → 写会话头
+        if request_provider.is_some() || request_model.is_some() || request_thinking.is_some() {
+            let (Some(provider), Some(model)) = (request_provider, request_model) else {
+                return Err(TianyanError::invalid_input(
+                    "会话级模型选择不完整：provider 与 model 必须成对给出",
+                ));
+            };
+            let selection = match config.as_ref() {
+                Some(cfg) => validate_model_selection(
+                    cfg.as_ref(),
+                    provider,
+                    model,
+                    request_thinking.as_deref(),
+                )?,
+                None => crate::session::types::SessionModelSelection {
+                    provider: provider.trim().to_string(),
+                    model: model.trim().to_string(),
+                    thinking: normalize_thinking(request_thinking.as_deref()),
+                },
+            };
+            let ws =
+                self.working_sets.ensure(session_id).await.map_err(|e| {
+                    TianyanError::Custom(format!("agent: 写入会话模型选择失败：{e}"))
+                })?;
+            ws.upsert_model_selection(selection)
+                .await
+                .map_err(|e| TianyanError::Custom(format!("agent: 写入会话模型选择失败：{e}")))?;
         }
-        let Some(provider) = resolved.provider.clone() else {
-            return;
-        };
-        let selection = crate::session::types::SessionModelSelection {
-            provider,
-            model: resolved.model.clone(),
-            thinking: resolved.thinking.clone(),
-        };
-        match self.working_sets.ensure(session_id).await {
-            Ok(ws) => {
-                if let Err(e) = ws.upsert_model_selection(selection).await {
-                    tracing::warn!(
-                        error = %e,
-                        session = %session_id,
-                        "固化会话级模型选择失败（本轮仍按该选择运行）"
-                    );
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    error = %e,
-                    session = %session_id,
-                    "固化会话级模型选择：工作集不可用，跳过"
-                );
-            }
+
+        // 2) 读会话头（唯一事实）→ 再校验 → 用它
+        if let Some(sel) = self.session_model_selection(session_id).await {
+            let sel = match config.as_ref() {
+                Some(cfg) => validate_model_selection(
+                    cfg.as_ref(),
+                    &sel.provider,
+                    &sel.model,
+                    sel.thinking.as_deref(),
+                )
+                .map_err(|e| {
+                    TianyanError::invalid_input(format!(
+                        "会话头里的模型选择已失效（请在界面上重新选择模型）：{e}"
+                    ))
+                })?,
+                None => sel,
+            };
+            return Ok(crate::session::types::ResolvedModelSelection {
+                provider: Some(sel.provider),
+                model: sel.model,
+                thinking: sel.thinking,
+            });
         }
+
+        // 3) 会话头没有选择 → 缺省（provider 留 None，由 AgentLoop 默认路由兜底）
+        Ok(crate::session::types::ResolvedModelSelection {
+            provider: None,
+            model: self.default_model.clone(),
+            thinking: None,
+        })
     }
 
     /// 请求中止该会话**当前活动轮**（ADR-035 §9 / U10）。
@@ -462,15 +495,21 @@ impl Agent {
             .tool_registry()
             .set_delegation_cancel(session_id, Some(wake_cancel.clone()))
             .await;
-        // 会话级模型选择（唤醒轮与用户轮同源）：会话选择 > 全局默认。
-        let wake_selection = self.session_model_selection(session_id).await;
-        let wake_resolved = crate::session::types::resolve_model_selection(
-            None,
-            None,
-            None,
-            wake_selection.as_ref(),
-            &self.default_model,
-        );
+        // 会话级模型选择（唤醒轮与用户轮同源）：读会话头（唯一事实）并校验——
+        // 头里的模型/provider 可能已被用户在设置里删改 → 报错（与用户轮同一口径）。
+        let wake_resolved = match self
+            .resolve_turn_selection(session_id, None, None, None)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!(session = %session_id, error = %e, "唤醒轮的会话模型选择无效");
+                self.finish_turn(session_id, Some(&sender), kind, false)
+                    .await;
+                sender.send_error(&format!("模型选择无效：{e}")).await;
+                return false;
+            }
+        };
         let mut last_err: Option<String> = None;
         for attempt in 0..WAKE_RETRY_LIMIT {
             if attempt > 0 {

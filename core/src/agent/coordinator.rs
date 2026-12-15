@@ -113,11 +113,17 @@ pub trait AgentCoordinator: Send + Sync {
     }
 
     /// 处理用户消息。
+    ///
+    /// **模型选择**（`provider` / `model` / `thinking_effort`）：三者任一给出即视为
+    /// 「更新会话选择」——先按当前配置校验（`provider` 与 `model` 须成对、provider
+    /// 启用且含该模型、thinking 在该模型声明的档位内；不合法 → invalid_input），合法
+    /// 即写进会话头；随后**一律以会话头为准**（唯一事实；头失效同样报错）。三者都
+    /// 缺省 → 不更新、直接用会话头（没有则回落默认模型）。
+    ///
     /// - `message` — 完整消息（含可选的多模态图片片段，`content` 为纯文本）。
-    /// - `model` — 可选指定模型（None 时回落会话选择 / 默认配置）。
-    /// - `thinking_effort` — 本会话思考强度（None 时回落会话选择 / 模型默认）。
-    /// - `provider` — 可选指定提供商（跨 provider 同名模型的精确路由；
-    ///   None 时回落会话选择 / 全局默认）。
+    /// - `model` — 本轮选择的模型（与 `provider` 成对）。
+    /// - `thinking_effort` — 本轮思考强度（`None` / `""` / `"off"` 归一为不附加思考参数）。
+    /// - `provider` — 本轮选择的提供商（跨 provider 同名模型消歧）。
     async fn process_message(
         &self,
         session_id: &str,
@@ -128,17 +134,20 @@ pub trait AgentCoordinator: Send + Sync {
     ) -> Result<AgentResponse>;
 
     /// 处理用户消息（流式响应）。
+    ///
+    /// 模型选择语义同 [`Self::process_message`]（请求带来的校验并写会话头，然后
+    /// 一律以会话头为准）。
+    ///
     /// - `message` — 完整消息（含可选的多模态图片片段）。
-    /// - `model` — 可选指定模型（None 时回落会话选择 / 默认配置）。
+    /// - `model` — 本轮选择的模型（与 `provider` 成对）。
     /// - `cancel` — 取消标志（客户端断开/服务关停时置位）；`None` 表示不可取消。
-    /// - `thinking_effort` — 本会话思考强度（None 时回落会话选择 / 模型默认）。
+    /// - `thinking_effort` — 本轮思考强度。
     /// - `user_message_id` — 前端生成的用户消息临时 id（ADR-031 乐观渲染
     ///   定位键；落库后经 UserMessageId 确认事件回显真实 id，此后弃用）。
     /// - `sender` — 流式事件出口（ADR-032：由调用方经
     ///   [`crate::agent::spawn_stream_forwarder`] 创建并**先于本调用**开始
     ///   消费——通道所有权归调用方，与唤醒轮 / 子代理路径完全同构）。
-    /// - `provider` — 可选指定提供商（跨 provider 同名模型的精确路由；
-    ///   None 时回落会话选择 / 全局默认）。
+    /// - `provider` — 本轮选择的提供商（跨 provider 同名模型消歧）。
     ///
     /// 本方法**等待整轮结束**（不内部 spawn）；需要非阻塞语义的调用方
     /// 自行 spawn（server 侧在请求协程内 spawn 后立即返回 HTTP 响应）。
@@ -313,32 +322,13 @@ impl AgentCoordinator for Agent {
         // ADR-013 串行化：单会话同一时刻只有一个活动轮（用户轮 / 唤醒轮互斥）
         let turn_guard = self.turn_guard(session_id).await;
 
-        // 模型选择解析：请求参数 > 会话级选择 > Agent 默认配置（session.rs 单点合并）
-        let header_selection = self.session_model_selection(session_id).await;
-        // 显式选择要在 resolve **之前**留一份：`resolve_model_selection` 会 move 走
-        // `thinking_effort`，而"是否要固化"的判据是「请求有没有显式带偏好」。
-        let explicit_thinking = thinking_effort.clone();
-        let resolved = crate::session::types::resolve_model_selection(
-            provider,
-            model,
-            thinking_effort,
-            header_selection.as_ref(),
-            &self.default_model,
-        );
-
         // 1. Load session and build state
         let state = self.load_and_build_state(session_id).await?;
-        // 会话级选择随**每一轮**固化：首轮连会话行一起建（用户可能在新建会话里就
-        // 选了思考强度），之后每轮覆盖（用户可能中途改档位）。不写的话重启后
-        // `GET /sessions/{id}/model` 返回空，界面回落 default。
-        self.persist_turn_model_selection(
-            session_id,
-            provider,
-            model,
-            explicit_thinking.as_deref(),
-            &resolved,
-        )
-        .await;
+        // 模型选择：请求带来的选择先校验并写会话头（不合法 → invalid_input），
+        // 然后一律以会话头为准（会话头是唯一事实；这里同时再校验一次头是否仍然合法）。
+        let resolved = self
+            .resolve_turn_selection(session_id, provider, model, thinking_effort)
+            .await?;
 
         // 2-6. 共享编排骨架：快照 → 持久化 → 上下文 → AgentLoop → 结果 → 指标 → 压缩
         // 非流式路径无可取消源（HTTP 请求生命周期内），传 None
@@ -395,17 +385,6 @@ impl AgentCoordinator for Agent {
         // 且状态与库分叉。非流式路径（process_message）已是锁内加载，此处对齐。
         let turn_guard = self.turn_guard(session_id).await;
 
-        // 模型选择解析：请求参数 > 会话级选择 > Agent 默认配置（session.rs 单点合并）
-        let header_selection = self.session_model_selection(session_id).await;
-        // 显式选择先留一份（resolve 会 move 走 thinking_effort）
-        let explicit_thinking = thinking_effort.clone();
-        let resolved = crate::session::types::resolve_model_selection(
-            provider,
-            model,
-            thinking_effort,
-            header_selection.as_ref(),
-            &self.default_model,
-        );
         // ADR-035 §9：轮状态 running（auto=false 用户轮）——前端据此联动
         // 输入框与停止按钮（U10）。配对 idle 在函数退出时发出。
         sender.send_turn_state(true, false, TurnKind::User).await;
@@ -423,15 +402,22 @@ impl AgentCoordinator for Agent {
                 return Ok(());
             }
         };
-        // 每一轮固化会话级选择（与 `process_message` 同一条理由，见该方法文档）
-        self.persist_turn_model_selection(
-            session_id,
-            provider,
-            model,
-            explicit_thinking.as_deref(),
-            &resolved,
-        )
-        .await;
+        // 模型选择：请求带来的选择先校验并写会话头（不合法 → 报错），然后一律以
+        // 会话头为准（唯一事实；同时再校验一次头是否仍然合法）。
+        let resolved = match self
+            .resolve_turn_selection(session_id, provider, model, thinking_effort)
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                // 选择不合法是「前端/调用方可以修正的错误」：走与加载失败相同的早期
+                // 出口（finish_turn 清槽 + idle；error 事件让前端看见「发送失败」）。
+                self.finish_turn(session_id, Some(&sender), TurnKind::User, false)
+                    .await;
+                sender.send_error(&format!("模型选择无效：{e}")).await;
+                return Ok(());
+            }
+        };
 
         let start = Instant::now();
         // 注入取消标志：工具执行（含同步委托）期间也能响应停止

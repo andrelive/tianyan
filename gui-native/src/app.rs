@@ -2184,16 +2184,33 @@ impl ClientApp {
             "temperature": 0.7,
             "max_tokens": 2048
         });
-        // 会话级模型：随首条消息一起下发——服务端建会话时就固化，不必等会话 id 生成后再补 PUT
-        if let Some((provider, model)) = &self.data().session_model {
-            body["model"] = serde_json::Value::String(model.clone());
-            body["provider"] = serde_json::Value::String(provider.clone());
-        }
-        // 思考强度：**每一轮都带上**。服务端据此把「本轮实际生效的选择」固化进
-        // 会话头（用户可能中途改档位）；只在新建会话时带，会让首轮之后的变化
-        // 只作用于请求、不落库 —— 重启回来就回落 default（用户实测）。
-        if let Some(effort) = self.data().thinking.clone() {
-            body["thinking"] = serde_json::Value::String(effort);
+        // 会话级模型选择（model / provider / thinking）**每一轮都带上**：
+        // 「前端显示什么就发送什么」——显示的那份就是本轮选择，服务端校验后写进
+        // 会话头（会话头是唯一事实，`GET /sessions/{id}/model` 反显同一份）。
+        //
+        // 取 `current_model_pair()`（界面显示的 `model · provider`：会话选择优先，
+        // 缺省回退设置里的默认对话模型）。不能用 `data().session_model` —— 新建会话
+        // 没手动选过模型时它是 `None`，而界面显示的是默认模型（带 provider）。
+        //
+        // 唯一的例外窗口：打开已有会话、`load_session_model` 还没回来时
+        // （`thinking_loaded == false`）本地值还是空的/默认的，**不能**拿它覆盖
+        // 服务端会话头 —— 这一刻不发选择字段，让服务端按会话头（唯一事实）来。
+        // 新会话（`current_session == None`）没有这个等待窗口：显示的就是默认值，
+        // 发送的就是默认值。
+        let selection_ready = self.current_session.is_none() || self.data().thinking_loaded;
+        if selection_ready {
+            if let Some((provider, model)) = self.current_model_pair() {
+                body["model"] = serde_json::Value::String(model);
+                body["provider"] = serde_json::Value::String(provider);
+                // 思考强度显示 default 时也明确发 "off"（= 不附加思考参数）：
+                // 省略字段 = 未指定，服务端会回落到会话头旧值（不是「用户选了默认」）。
+                let effort = self
+                    .data()
+                    .thinking
+                    .clone()
+                    .unwrap_or_else(|| "off".to_string());
+                body["thinking"] = serde_json::Value::String(effort);
+            }
         }
         // 「＋新目录」设置的工作目录：只作用于这一条消息——服务端建会话时固化，
         // 之后的消息再带就没意义了（所以 `take()` 掉）。

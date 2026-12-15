@@ -8,6 +8,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **会话级模型选择：会话头是唯一事实 + 前端所见即所得**（用户实测：「新建会话，
+  在会话开始的时候选了 max，重装回来还是 default」）。定下的口径：前端显示什么就
+  发什么（`model` / `provider` / 思考强度**每轮都带**）；后端收到先校验（provider
+  启用且含该模型、thinking 在该模型声明的档位内，`off`/空归一成 None）——合法就写
+  进会话头，不合法报错（chat 流式入口先给 400，core 落库前再校验一次）；然后**一律
+  用会话头**发起请求（头里的模型/provider 被用户删改 → 同样报错）。新会话打开时
+  显示「设置里的默认模型 + default」，不再继承上一个会话的选择。
+  改动：`session::types::validate_model_selection` / `normalize_thinking`（唯一校验
+  口径，`PUT /sessions/{id}/model` 与 chat 共用）；`Agent::resolve_turn_selection`
+  取代「请求 > 会话头 > 默认」的 `resolve_model_selection` + `persist_turn_model_selection`
+  （唤醒轮同样走它，头失效即报错）；前端 `send_text` 每轮带 `current_model_pair()`
+  （界面显示的那份）+ `thinking`（default 显式发 `off`）；`start_new_session` 不再
+  继承上一会话的选择；`chat_stream_handler` 预校验；演化综述调用方补 provider。
+  判别测试：`validate_model_selection` 三条（合法归一 / 未知或禁用 provider 与未知
+  模型 / 未声明档位）。
 - **待办/目标窄条默认展开，条目一多遮住整页**（用户实测：38 条已完成待办把
   页面遮住）。对齐 DSH `TodoPanel`：① 缺省折叠（字段 `todo_bar_expanded`，
   `derive(Default)` → false；header 的 `待办 N 项（进行中 N）· 完成 N` 仍直接

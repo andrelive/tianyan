@@ -109,99 +109,171 @@ pub struct SessionModelSelection {
     pub thinking: Option<String>,
 }
 
-/// 解析后的本轮模型选择（请求参数 / 会话选择 / 调用方默认三者合并的结果）。
+/// 本轮实际生效的模型选择（= 会话头 `model_selection`，或会话头缺失时的默认
+/// 回落）。字段语义与 [`SessionModelSelection`] 一致，只是 `provider` 允许为空
+/// （会话头缺失回落默认时，由 AgentLoop 的默认路由兜底）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedModelSelection {
-    /// 实际路由的提供商（None = 未指定，由 AgentLoop 用全局默认提供商兜底）。
+    /// 路由用的提供商（`None` = 未指定，由 AgentLoop 默认路由兜底）。
     pub provider: Option<String>,
-    /// 实际使用的模型名（默认兜底后必有值）。
+    /// 模型名。
     pub model: String,
-    /// 思考强度档位（None = off/未设置）。
+    /// 思考强度档位（`None` = 不附加思考参数）。
     pub thinking: Option<String>,
 }
 
-/// 合并解析本轮模型选择（**优先级：请求参数 > 会话选择 > 调用方默认**）。
+/// 归一思考强度值：`None` / 空串 / `"off"` → `None`（不附加思考参数），其余去首尾空白保留。
 ///
-/// 逐字段合并：请求给了的字段用请求的，未给的回落到会话选择，仍缺再回落默认。
-/// `provider` 保持 `None` 表示"未指定"——由下层（AgentLoop）用全局默认提供商兜底。
-pub fn resolve_model_selection(
-    request_provider: Option<&str>,
-    request_model: Option<&str>,
-    request_thinking: Option<String>,
-    session_selection: Option<&SessionModelSelection>,
-    default_model: &str,
-) -> ResolvedModelSelection {
-    let provider = request_provider
+/// **唯一口径**：chat 请求落会话头、`PUT /sessions/{id}/model` 都走这里。
+pub fn normalize_thinking(thinking: Option<&str>) -> Option<String> {
+    thinking
+        .map(str::trim)
+        .filter(|t| !t.is_empty() && *t != "off")
         .map(str::to_string)
-        .or_else(|| session_selection.map(|s| s.provider.clone()));
-    let model = request_model
-        .map(str::to_string)
-        .or_else(|| session_selection.map(|s| s.model.clone()))
-        .unwrap_or_else(|| default_model.to_string());
-    let thinking = request_thinking.or_else(|| session_selection.and_then(|s| s.thinking.clone()));
-    ResolvedModelSelection {
-        provider,
-        model,
-        thinking,
+}
+
+/// 校验并归一一份「会话级模型选择」——**唯一校验口径**
+/// （chat 请求落会话头、`PUT /sessions/{id}/model` 共用）。
+///
+/// 规则（前端的模型下拉列表就是从同一份配置渲染的，正常不会撞到这些错）：
+/// - `provider` 必须存在且已启用；
+/// - `model` 必须属于该 provider（跨 provider 同名模型按 provider 消歧）；
+/// - `thinking` 归一后若非 `None`，必须在该模型声明的 `reasoning_efforts` 档位里。
+///
+/// 不合法 → `invalid_input`（server 侧映射 400）。返回的 `SessionModelSelection`
+/// 就是可以直接写会话头 / 用于路由的那一份。
+pub fn validate_model_selection(
+    config: &crate::config::TianyanConfig,
+    provider: &str,
+    model: &str,
+    thinking: Option<&str>,
+) -> crate::common::error::Result<SessionModelSelection> {
+    use crate::common::error::TianyanError;
+    let provider_name = provider.trim();
+    let model_name = model.trim();
+    if provider_name.is_empty() || model_name.is_empty() {
+        return Err(TianyanError::invalid_input(
+            "会话级模型选择：provider 与 model 不能为空",
+        ));
     }
+    let provider_cfg = config
+        .models
+        .providers
+        .iter()
+        .find(|p| p.name == provider_name && p.enabled)
+        .ok_or_else(|| {
+            TianyanError::invalid_input(format!("提供商不存在或未启用：{provider_name}"))
+        })?;
+    let entry = provider_cfg
+        .models
+        .iter()
+        .find(|m| m.name == model_name)
+        .ok_or_else(|| {
+            TianyanError::invalid_input(format!(
+                "提供商 '{provider_name}' 中未找到模型 '{model_name}'"
+            ))
+        })?;
+    let thinking = normalize_thinking(thinking);
+    if let Some(t) = &thinking {
+        let declared = entry.reasoning_efforts.as_deref().unwrap_or(&[]);
+        if !declared.iter().any(|e| e == t) {
+            return Err(TianyanError::invalid_input(format!(
+                "模型 '{model_name}' 不支持思考档位 '{t}'（声明：{declared:?}）"
+            )));
+        }
+    }
+    Ok(SessionModelSelection {
+        provider: provider_name.to_string(),
+        model: model_name.to_string(),
+        thinking,
+    })
 }
 
 #[cfg(test)]
 mod model_selection_tests {
     use super::*;
 
-    fn sel(provider: &str, model: &str, thinking: Option<&str>) -> SessionModelSelection {
-        SessionModelSelection {
-            provider: provider.to_string(),
-            model: model.to_string(),
-            thinking: thinking.map(str::to_string),
+    fn cfg() -> crate::config::TianyanConfig {
+        let mut config = crate::config::TianyanConfig::default();
+        let provider: crate::config::ProviderConfig = serde_json::from_value(serde_json::json!({
+            "name": "ollama",
+            "endpoint": "http://localhost:11434",
+            "enabled": true,
+            "models": [
+                { "name": "glm", "reasoning_efforts": ["low", "high", "max"] },
+                { "name": "plain" }
+            ]
+        }))
+        .expect("构造测试 provider");
+        config.models.providers.push(provider);
+        let disabled: crate::config::ProviderConfig = serde_json::from_value(serde_json::json!({
+            "name": "offline",
+            "endpoint": "http://localhost:1",
+            "enabled": false,
+            "models": [{ "name": "glm" }]
+        }))
+        .expect("构造禁用 provider");
+        config.models.providers.push(disabled);
+        config
+    }
+
+    #[test]
+    fn valid_selection_is_normalized() {
+        let c = cfg();
+        let s = validate_model_selection(&c, "ollama", "glm", Some("max")).unwrap();
+        assert_eq!(s.provider, "ollama");
+        assert_eq!(s.model, "glm");
+        assert_eq!(s.thinking.as_deref(), Some("max"));
+
+        // off / 空串 / 空白 一律归一成 None（「不附加思考参数」）
+        for v in [Some("off"), Some(""), Some("  "), None] {
+            let s = validate_model_selection(&c, "ollama", "glm", v).unwrap();
+            assert_eq!(s.thinking, None, "thinking 归一：{v:?}");
         }
     }
 
     #[test]
-    fn request_params_win_over_session_and_default() {
-        let session = sel("ollama", "glm-session", Some("low"));
-        let r = resolve_model_selection(
-            Some("opencode"),
-            Some("deepseek-req"),
-            Some("high".to_string()),
-            Some(&session),
-            "default-model",
+    fn rejects_unknown_or_disabled_provider_and_unknown_model() {
+        let c = cfg();
+        assert!(
+            validate_model_selection(&c, "nope", "glm", None)
+                .unwrap_err()
+                .is_invalid_input(),
+            "不存在的 provider 应拒"
         );
-        assert_eq!(r.provider.as_deref(), Some("opencode"));
-        assert_eq!(r.model, "deepseek-req");
-        assert_eq!(r.thinking.as_deref(), Some("high"));
-    }
-
-    #[test]
-    fn session_selection_fills_missing_request_fields() {
-        // 请求只给 model（旧客户端）：provider/thinking 回落会话选择
-        let session = sel("ollama", "glm-session", Some("max"));
-        let r = resolve_model_selection(None, Some("glm"), None, Some(&session), "default-model");
-        assert_eq!(r.provider.as_deref(), Some("ollama"));
-        assert_eq!(r.model, "glm");
-        assert_eq!(r.thinking.as_deref(), Some("max"));
-    }
-
-    #[test]
-    fn falls_back_to_default_model_without_any_selection() {
-        let r = resolve_model_selection(None, None, None, None, "default-model");
-        assert_eq!(
-            r.provider, None,
-            "无来源时 provider 保持 None（由下层兜底）"
+        assert!(
+            validate_model_selection(&c, "offline", "glm", None)
+                .unwrap_err()
+                .is_invalid_input(),
+            "未启用的 provider 应拒"
         );
-        assert_eq!(r.model, "default-model");
-        assert_eq!(r.thinking, None);
+        assert!(
+            validate_model_selection(&c, "ollama", "nope", None)
+                .unwrap_err()
+                .is_invalid_input(),
+            "provider 下不存在的模型应拒"
+        );
     }
 
     #[test]
-    fn session_thinking_off_is_respected() {
-        // 会话思考为 off（None）时不得凭空产生档位
-        let session = sel("opencode", "m", None);
-        let r = resolve_model_selection(None, None, None, Some(&session), "default-model");
-        assert_eq!(r.provider.as_deref(), Some("opencode"));
-        assert_eq!(r.model, "m");
-        assert_eq!(r.thinking, None);
+    fn rejects_undeclared_thinking_effort() {
+        let c = cfg();
+        assert!(
+            validate_model_selection(&c, "ollama", "glm", Some("ultra"))
+                .unwrap_err()
+                .is_invalid_input(),
+            "未声明的档位应拒"
+        );
+        assert!(
+            validate_model_selection(&c, "ollama", "plain", Some("high"))
+                .unwrap_err()
+                .is_invalid_input(),
+            "不支持思考的模型带了档位应拒"
+        );
+        assert!(
+            validate_model_selection(&c, "ollama", "plain", None).is_ok(),
+            "无思考模型 + 默认档位应放行"
+        );
     }
 }
 

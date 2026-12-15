@@ -720,6 +720,7 @@ async fn start_server_inner(
                         state.agent_lock(),
                         state.working_sets(),
                         state::resolve_chat_model(&app_config),
+                        state::resolve_chat_provider(&app_config),
                         app_config.evolution.review_role.clone(),
                     )))
                 } else {

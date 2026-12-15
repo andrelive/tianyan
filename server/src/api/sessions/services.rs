@@ -444,58 +444,21 @@ impl SessionService {
 
     /// 设置会话级模型选择（对齐 DSH 的 Session-local model selection）。
     ///
-    /// 校验：provider 已启用且包含该模型；`thinking` 非空时须在该模型声明的
-    /// 档位集合内（否则 400）。写入经工作集（ADR-039 写侧收口唯一通道）。
+    /// 校验与 chat 请求落会话头**同一份实现**（`validate_model_selection`）：
+    /// provider 已启用且包含该模型；`thinking` 在模型声明的档位内（`off`/空归一成
+    /// None），否则 400。写入经工作集（ADR-039 写侧收口唯一通道）。
     pub async fn update_model_selection(
         &self,
         session_id: &str,
         request: UpdateSessionModelRequest,
         config: &tianyan::config::TianyanConfig,
     ) -> Result<tianyan::session::types::SessionModelSelection, ApiError> {
-        let provider_name = request.provider.trim();
-        let model_name = request.model.trim();
-        if provider_name.is_empty() || model_name.is_empty() {
-            return Err(ApiError::BadRequest("provider/model 不能为空".to_string()));
-        }
-        // 校验 provider + model（跨 provider 同名模型精确匹配）
-        let provider = config
-            .models
-            .providers
-            .iter()
-            .find(|p| p.name == provider_name && p.enabled)
-            .ok_or_else(|| {
-                ApiError::BadRequest(format!("提供商不存在或未启用：{provider_name}"))
-            })?;
-        let entry = provider
-            .models
-            .iter()
-            .find(|m| m.name == model_name)
-            .ok_or_else(|| {
-                ApiError::BadRequest(format!(
-                    "提供商 '{}' 中未找到模型 '{}'",
-                    provider_name, model_name
-                ))
-            })?;
-        // 思考档位归一：None/空/"off" = 关闭（None）；非空必须在该模型档位集合内
-        let thinking = request
-            .thinking
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty() && *t != "off")
-            .map(str::to_string);
-        if let Some(t) = &thinking {
-            let declared = entry.reasoning_efforts.as_deref().unwrap_or(&[]);
-            if !declared.iter().any(|e| e == t) {
-                return Err(ApiError::BadRequest(format!(
-                    "模型 '{model_name}' 不支持思考档位 '{t}'（声明：{declared:?}）"
-                )));
-            }
-        }
-        let selection = tianyan::session::types::SessionModelSelection {
-            provider: provider_name.to_string(),
-            model: model_name.to_string(),
-            thinking,
-        };
+        let selection = tianyan::session::types::validate_model_selection(
+            config,
+            &request.provider,
+            &request.model,
+            request.thinking.as_deref(),
+        )?;
         // 写侧收口 ③（ADR-035 §3）：model_selection 属头部字段（经工作集镜像）
         let reg = self.working_sets.as_ref().ok_or_else(|| {
             ApiError::Internal("会话服务：未装配会话工作集（ADR-039 写侧收口缺失）".to_string())
