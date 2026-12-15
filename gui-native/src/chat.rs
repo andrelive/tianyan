@@ -2519,6 +2519,22 @@ fn artifact_abs_path(workdir: Option<&str>, rel: &str) -> Option<std::path::Path
     Some(std::path::Path::new(wd).join(rel))
 }
 
+/// 给系统命令行的路径字符串（Windows 上统一反斜杠）。
+///
+/// `rel` 来自快照树（跨平台口径，正斜杠），`Path::join` 不会转换它 →
+/// `display()` 给出 `F:\wd/.scratch/x.html` 这种混合形式。**explorer 的 `/select,`
+/// 把 `/` 当开关符**：正斜杠路径解析不出路径参数，explorer 静默回落到默认文件夹
+/// （实测打开「桌面」，用户报的「点文件夹图标进桌面」；用纯反斜杠路径验证过
+/// 同一文件能正常选中）。`cmd /c start` 对混合斜杠同样不保证，两处共用这份归一。
+fn native_display(path: &std::path::Path) -> String {
+    let s = path.display().to_string();
+    if cfg!(target_os = "windows") {
+        s.replace('/', "\\")
+    } else {
+        s
+    }
+}
+
 /// Windows 上从 GUI 进程 spawn 控制台程序时不要弹黑窗。
 ///
 /// 不加这个标志时，`cmd /c start` 与 `rundll32` 这类控制台宿主会各开一个命令
@@ -2532,7 +2548,7 @@ fn open_with_default(workdir: Option<&str>, rel: &str) {
     let Some(path) = artifact_abs_path(workdir, rel) else {
         return;
     };
-    let full = path.display().to_string();
+    let full = native_display(&path);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -2556,12 +2572,15 @@ fn reveal_in_folder(workdir: Option<&str>, rel: &str) {
     let Some(path) = artifact_abs_path(workdir, rel) else {
         return;
     };
-    let full = path.display().to_string();
+    let full = native_display(&path);
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
+        // 引号只围路径（`/select,"C:\a b\x.html"`）：Rust 的 `.arg()` 对含空格的
+        // 参数会把**整个参数**包成 `"/select,C:\a b\x.html"`，explorer 不认；
+        // `raw_arg` 保留我们拼的命令行片段。
         let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{full}"))
+            .raw_arg(format!("/select,\"{full}\""))
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
@@ -2576,5 +2595,39 @@ fn reveal_in_folder(workdir: Option<&str>, rel: &str) {
         if let Some(dir) = path.parent() {
             let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{artifact_abs_path, native_display};
+
+    /// 判别：快照树的相对路径是正斜杠，`join` 后得到混合形式；`explorer /select`
+    /// 把 `/` 当开关符 → 正斜杠路径会让 explorer 回落到默认文件夹（实测「桌面」）。
+    /// 归一后传给 explorer 的路径不得含正斜杠。
+    #[test]
+    fn artifact_reveal_path_has_no_forward_slashes_on_windows() {
+        let p = artifact_abs_path(
+            Some("F:\\work\\git\\wanxiang"),
+            ".scratch/world-model/index.html",
+        )
+        .expect("合法路径");
+        let s = native_display(&p);
+        if cfg!(target_os = "windows") {
+            assert!(!s.contains('/'), "传给 explorer 的路径不得含 `/`：{s}");
+            assert!(
+                s.ends_with("\\.scratch\\world-model\\index.html"),
+                "归一后应仍指向同一文件：{s}"
+            );
+        } else {
+            assert!(s.ends_with("/.scratch/world-model/index.html"), "{s}");
+        }
+    }
+
+    #[test]
+    fn artifact_abs_path_rejects_empty_workdir_and_traversal() {
+        assert!(artifact_abs_path(None, "a.txt").is_none());
+        assert!(artifact_abs_path(Some("   "), "a.txt").is_none());
+        assert!(artifact_abs_path(Some("F:\\w"), "../secret.txt").is_none());
     }
 }

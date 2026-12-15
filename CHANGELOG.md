@@ -8,6 +8,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **产出物「打开文件夹」图标打开的是桌面而非文件所在目录**：快照树里的相对路径
+  是正斜杠（`.scratch/world-model/index.html`），`Path::join` 不转换 → 传给
+  `explorer /select,` 的是 `F:\wd/.scratch/…` 这种混合斜杠路径；explorer 把 `/`
+  当开关符，解析不出路径就静默回落到默认文件夹（实测打开的正是
+  `C:\Users\andre\Desktop`）。修法：`native_display()` 在 Windows 上把分隔符统一
+  反斜杠（`reveal_in_folder` 与 `open_with_default` 共用）；explorer 参数改
+  `raw_arg("/select,\"<路径>\"")`（引号只围路径——`.arg()` 在含空格路径时会把整个
+  参数包引号，explorer 同样不认）。判别测试：
+  `artifact_reveal_path_has_no_forward_slashes_on_windows`（归一后不含 `/`）、
+  `artifact_abs_path_rejects_empty_workdir_and_traversal`。
 - **会话级模型选择：会话头是唯一事实 + 前端所见即所得**（用户实测：「新建会话，
   在会话开始的时候选了 max，重装回来还是 default」）。定下的口径：前端显示什么就
   发什么（`model` / `provider` / 思考强度**每轮都带**）；后端收到先校验（provider
