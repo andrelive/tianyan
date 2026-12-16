@@ -48,6 +48,7 @@ mod notify;
 mod pages;
 mod scroll_diag;
 mod sessions;
+mod single_instance;
 mod tasks;
 mod theme;
 mod tray;
@@ -1153,6 +1154,16 @@ fn main() {
             .join(tianyan::common::logging::LOG_DIR_NAME),
     );
 
+    // 全局单实例（2026-12-15 用户裁决）：已有实例 → 唤起它的主窗口后本进程退出（不再
+    // 多开一个窗口）。旁路：`--new-instance` / `TIANYAN_GUI_NEW_INSTANCE=1` / 自动化
+    // 端口已设（见 `single_instance` 模块文档）。guard 必须活到进程退出。
+    let _single_instance_guard = match single_instance::claim() {
+        single_instance::Claim::Proceed(guard) => guard,
+        single_instance::Claim::AlreadyRunning => {
+            println!("[启动] 已有天演实例在运行，已唤起它的窗口");
+            return;
+        }
+    };
     // 数据目录搬迁的**执行侧**：`POST /config/migrate-data-dir` 只写请求文件并触发服务
     // 优雅关停，真正的「复制 → 校验 → 改配置 → 删源」必须在服务停掉之后做（SQLite /
     // LanceDB 的文件锁那时才释放）。桌面版（Tauri）由监督循环在进程内完成；原生端

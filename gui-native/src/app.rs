@@ -418,7 +418,6 @@ impl ClientApp {
             while let Some(cmd) = tray_rx.recv().await {
                 match cmd {
                     tray::TrayCommand::Show => tray::show_main_window(),
-                    tray::TrayCommand::Hide => tray::hide_main_window(),
                     tray::TrayCommand::Quit => {
                         tray::begin_quit();
                         let _ = this.update(cx, |this, cx| {

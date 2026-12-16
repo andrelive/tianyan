@@ -27,7 +27,7 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use tokio::sync::mpsc::UnboundedSender;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::TrayIconBuilder;
+use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
 /// 托盘图标（PNG 内嵌进二进制：便携版/安装版都能拿到，不依赖安装目录里有图片）。
 const TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/tray-32.png");
@@ -43,12 +43,10 @@ static QUITTING: AtomicBool = AtomicBool::new(false);
 /// 命中缓存后只校验 `IsWindow`（句柄还活着），不看可见性。
 static MAIN_WINDOW: AtomicIsize = AtomicIsize::new(0);
 
-/// 托盘菜单动作（主线程执行）。
+/// 托盘菜单 / 图标动作（主线程执行）。
 pub enum TrayCommand {
     /// 显示并聚焦主窗口
     Show,
-    /// 隐藏主窗口（从任务栏消失，只留托盘图标）
-    Hide,
     /// 退出应用（放行窗口关闭）
     Quit,
 }
@@ -83,9 +81,11 @@ pub fn spawn(tx: UnboundedSender<TrayCommand>) {
 fn run(tx: UnboundedSender<TrayCommand>) -> Result<(), String> {
     let menu = Menu::new();
     let show = MenuItem::new("显示主窗口", true, None);
-    let hide = MenuItem::new("隐藏到托盘", true, None);
     let quit = MenuItem::new("退出天演", true, None);
-    menu.append_items(&[&show, &hide, &PredefinedMenuItem::separator(), &quit])
+    // 不放「隐藏到托盘」：关闭按钮已经是「藏到托盘」（`on_window_should_close` 拦截），
+    // 再给一条同名菜单只含多一个无意义的入口（用户反馈）。隐藏能力本身（快捷键 /
+    // 自动化）不受影响，只是菜单里不再列它。
+    menu.append_items(&[&show, &PredefinedMenuItem::separator(), &quit])
         .map_err(|e| format!("构建托盘菜单失败：{e}"))?;
 
     // `_tray` 必须活到循环结束（drop 即移除图标），所以绑在函数作用域
@@ -105,8 +105,6 @@ fn run(tx: UnboundedSender<TrayCommand>) -> Result<(), String> {
         while let Ok(event) = MenuEvent::receiver().try_recv() {
             let cmd = if event.id == show.id() {
                 Some(TrayCommand::Show)
-            } else if event.id == hide.id() {
-                Some(TrayCommand::Hide)
             } else if event.id == quit.id() {
                 Some(TrayCommand::Quit)
             } else {
@@ -115,6 +113,25 @@ fn run(tx: UnboundedSender<TrayCommand>) -> Result<(), String> {
             if let Some(cmd) = cmd {
                 // 主线程已退出（channel 关闭）→ 本线程也该结束
                 if tx.send(cmd).is_err() {
+                    return Ok(());
+                }
+            }
+        }
+
+        // 左键单击托盘图标 → 显示主窗口。
+        //
+        // 之前只接了 `MenuEvent`（菜单项），点击事件（`TrayIconEvent`）没人读 →
+        // 左键点了没反应，必须右键→「显示主窗口」（用户实测）。`with_menu_on_left_click(false)`
+        // 已把左键从弹菜单里排除，这里只认「左键 + 抬起」（按下/抬起各发一条，
+        // 不判抬起会触发两次）。
+        while let Ok(event) = TrayIconEvent::receiver().try_recv() {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = event
+            {
+                if tx.send(TrayCommand::Show).is_err() {
                     return Ok(());
                 }
             }

@@ -8,6 +8,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Fixed
+- **再次点击程序会开第二个窗口；托盘左键点了没恢复；右键菜单多一个「隐藏到托盘」**
+  （用户实测）。单实例（`gui-native/src/single_instance.rs`）：命名互斥量
+  `Local\TianyanGuiSingleInstance` 判「是不是已有实例」——`CreateMutexW` 的
+  `ERROR_ALREADY_EXISTS` 是原子的，**同时启动的竞态**（ADR-051 后果 3）一并治了；
+  已有实例 → 新实例 `SetEvent` 命名事件 `Local\TianyanGuiActivate` 后退出，首实例
+  的等待线程调 `tray::show_main_window()`（`SW_SHOW` + `SetForegroundWindow`，藏到
+  托盘也照样亮出来；等窗口最多 3 秒以覆盖首实例还在建窗口的窗口期）。旁路（起
+  新实例）：`--new-instance` / `TIANYAN_GUI_NEW_INSTANCE=1`，或自动化端口
+  `TIANYAN_GUI_AUTOMATION_PORT` 已设（回归脚本的隐藏实例不抢日常实例）。
+  托盘：左键单击 = 「显示主窗口」（之前只接了 `MenuEvent`，`TrayIconEvent` 没人读）；
+  右键菜单删掉「隐藏到托盘」（关闭按钮已是藏到托盘），`TrayCommand::Hide` 随之删除。
 - **产出物「打开文件夹」图标打开的是桌面而非文件所在目录**：快照树里的相对路径
   是正斜杠（`.scratch/world-model/index.html`），`Path::join` 不转换 → 传给
   `explorer /select,` 的是 `F:\wd/.scratch/…` 这种混合斜杠路径；explorer 把 `/`
