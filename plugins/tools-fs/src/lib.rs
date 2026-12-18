@@ -196,7 +196,7 @@ impl DynamicToolExecutor for ReadFileTool {
             // 读不了什么 / 碰到二进制怎么收场），控制在 280 字以内。编码限制如实写——
             // UTF-16 与 GBK 是 sniff_binary 判定口径的已知技术债，本次不修，但必须
             // 让模型提前知道，否则它会以为"读不出来 = 文件坏了"并反复重试。
-            "读取 UTF-8 文本（源码/配置/日志/Markdown/CSV/JSON/XML/YAML/TOML），默认 2000 行/50KB，超出用 offset 续读，apply_edit 无需行号。编码：UTF-16（记事本“Unicode”）判为二进制，GBK 中文出现 �；目录自动转 list_dir。**不支持二进制**（docx/xlsx/pptx/pdf/zip/图片/音视频/可执行/数据库）：返回 binary/format/hint 无文本，别重试别猜 preview，按 hint 行事（图片→view_image），或告知用户无法直读。",
+            "读取 UTF-8 文本文件（默认 2000 行 / 50KB，用 offset/limit 续读）；目录自动转 list_dir。不支持二进制（docx/xlsx/pdf/图片等）→ 返回 binary/format/hint，别重试（图片→view_image）。",
         ))
     }
 
@@ -307,7 +307,7 @@ impl DynamicToolExecutor for WriteFileTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition::function(FunctionDefinition::from_schema::<WriteFileParams>(
             "write_file",
-            "将内容写入指定路径的文件（覆盖写入；文件不存在则创建；父目录不存在时**自动创建**，返回结果的 `created_dirs` 会列出本次新建的目录，若与预期不符请及时清理）。**临时/中间产物**（提交信息文件、一次性脚本、审计产物等）请写系统临时目录的会话区（如 `$env:TEMP\\\\tianyan-scratch\\\\`），**不要**写应用数据目录根或安装目录。",
+            "写入文本文件（覆盖写入；不存在则创建，父目录自动创建；结果回显 created_dirs）。",
         ))
     }
 
@@ -391,7 +391,7 @@ impl DynamicToolExecutor for ApplyEditTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition::function(FunctionDefinition::from_schema::<ApplyEditParams>(
             "apply_edit",
-            "**仅用于能精确复现原文的极小改动**（单个唯一片段，如改一行）。在文件内容中查找 old_string（须唯一，多处出现需 replace_all）替换为 new_string。注意：old_string 必须**逐字节精确匹配**（含空行与缩进），漏空行、抄错缩进都会失败；若修改区域含空行/上下文、或改动较大，请改用 apply_patch（上下文锚定，更稳）。",
+            "按 old_string → new_string 精确替换（old_string 须唯一，否则用 replace_all）。适合能逐字复现原文的极小改动；含空行/改动较大用 apply_patch。",
         ))
     }
 
@@ -473,7 +473,7 @@ impl DynamicToolExecutor for ApplyPatchTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition::function(FunctionDefinition::from_schema::<ApplyPatchParams>(
             "apply_patch",
-            "对一个或多个文件做修改的**主力编辑工具**。格式：`*** Update File: <路径>` 后直接跟 `-`（删除）/ `+`（新增）/ 空格（上下文）行，只写要改的行 + 少量上下文，不要复现整个文件。`<路径>` 可为相对会话工作目录的相对路径，或绝对路径（与 read_file / write_file 同一口径）。`@@` 块头**可省略**（工具按内容定位，无需行号）。`-`/上下文行须与当前文件内容一致。**块内空行**：整行无字符的空行按格式噪声忽略；若原文该行为空、需作为上下文行，须写成「一个空格」的单独一行（上下文行以空格前缀书写，内容可为空），写成裸空行会让期望匹配窗口少一行。小改、大改、单文件、多文件均适用；编辑前建议先 read_file 目标区确认当前内容。",
+            "用 *** Update File 补丁改一个或多个文件（`-` 删除 / `+` 新增 / 空格 上下文行；@@ 可省略，块按内容定位）。块内空行：原文空行需作上下文时写成「一个空格」的单独一行（裸空行会被忽略）。",
         ))
     }
 

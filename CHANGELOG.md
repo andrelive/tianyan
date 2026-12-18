@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **工具描述瘦身（tools 数组 token −19%）**：36 个非 MCP 工具的 description 压成一句话
+  （7,731 → 2,827 字符，−63%）；参数 schema 的开发者注释（历史/设计取舍/ADR 引用）
+  移出 `///`（schemars 会把 doc 注释原样搬进 JSON Schema 的 description）→ 参数描述
+  15,038 → 11,486 字符；跨工具的行为纪律（todo 何时用/颗粒度/完成即重发、
+  compress_context 调用即结束本轮、delegate 异步、临时产物路径、grep/read_file 优先）
+  统一搬到 soul 的「## 工具纪律」段（只写一处，不再每工具重复）；新增描述字数门禁
+  （`tool_catalog::first_over_budget`，预算 140 字，`cargo catalog-check` 超限即红）。
+  实测 `/api/v1/tools`（同一 61 工具）：51,984 → 43,294 字符；按 core
+  `token_estimator` 口径 30,893 → 24,954 token（−19%）；其中 description
+  6,207 → 2,888 token（−53%）、params 24,940 → 22,405 token。
+  工具目录重生成（`docs/architecture/tool-catalog.md`）。
+
 ### Fixed
 - **再次点击程序会开第二个窗口；托盘左键点了没恢复；右键菜单多一个「隐藏到托盘」**
   （用户实测）。单实例（`gui-native/src/single_instance.rs`）：命名互斥量

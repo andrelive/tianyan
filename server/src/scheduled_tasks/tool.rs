@@ -28,23 +28,13 @@ use crate::scheduled_tasks::types::{
 pub struct ScheduleTaskArgs {
     /// 任务显示名称。
     pub name: String,
-    /// 执行间隔（秒）——**旧参数**，仅在没给 `schedule` 时生效。
-    /// 如 1800 = 每 30 分钟、86400 = 每天、604800 = 每周（最小 60）。
+    /// 执行间隔（秒）——旧参数，仅在没给 schedule 时生效（最小 60）。
     #[serde(default)]
     pub interval_secs: u64,
-    /// 调度规格（**推荐**，优先于 `interval_secs`）。
-    ///
-    /// - 定点：`{"kind":"daily","at":"15:30"}`（本地时间）、
-    ///   `{"kind":"weekly","weekdays":[1,3,5],"at":"09:00"}`、
-    ///   `{"kind":"once","at":"2026-11-05T15:30"}`
-    /// - 间隔：`{"kind":"every","secs":1800}`
+    /// 调度规格（推荐，优先于 interval_secs）：{"kind":"daily","at":"15:30"} / {"kind":"weekly","weekdays":[1,3,5],"at":"09:00"} / {"kind":"once","at":"2026-11-05T15:30"} / {"kind":"every","secs":1800}（本地时间）。
     #[serde(default)]
     pub schedule: Option<tianyan::scheduler::Schedule>,
-    /// 错过策略（时刻点已过、但服务没在跑时怎么办）。
-    ///
-    /// - `{"kind":"skip"}`：只在准点跑，错过就等下一个时刻（**收盘后/定点类任务必须用它**）；
-    /// - `{"kind":"within","grace_secs":28800}`：时刻点后 8 小时内可补，超出跳过；
-    /// - `{"kind":"run_once"}`：错过就立即补跑一次（缺省；维护类任务用）。
+    /// 错过策略：skip（只在准点跑，错过等下一个）/ within{grace_secs}（时刻点后 N 秒内可补）/ run_once（错过立即补跑，缺省）。
     #[serde(default)]
     pub missed: Option<tianyan::scheduler::MissedPolicy>,
     /// 工作目录（agent 将在此目录完成工作）。
@@ -102,12 +92,7 @@ impl DynamicToolExecutor for ScheduleTaskTool {
         // schema 由 struct 派生（from_schema）——单一事实源
         ToolDefinition::function(FunctionDefinition::from_schema::<ScheduleTaskArgs>(
             "schedule_task",
-            "创建一个后台定时任务：到点在指定工作目录调用智能体完成给定指令。\
-             【两种调度】① 定点（推荐给「每天/每周某时刻」），如 `schedule={\"kind\":\"daily\",\"at\":\"15:30\"}`（本地时间），也支持 weekly / once；\
-             ② 间隔，如 `schedule={\"kind\":\"every\",\"secs\":1800}` 或旧参数 `interval_secs`（距上次执行达到间隔即触发，最小 60 秒）。\
-             【错过策略】`missed` 决定「时刻点已过但服务没在跑」时怎么办：`{\"kind\":\"skip\"}` 只在准点跑、错过等下一个（**收盘后/盘中不能跑的定点任务必须用它**）；\
-             `{\"kind\":\"within\",\"grace_secs\":28800}` 时刻点后 8 小时内可补、超出跳过；`{\"kind\":\"run_once\"}` 错过立即补跑一次（缺省，维护类任务用）。\
-             注意 `run_once` + 间隔制的旧组合会在服务重启后立刻补跑，定点任务请显式指定 schedule 与 missed=skip/within。",
+            "创建后台定时任务：到点在指定工作目录让智能体执行 prompt。调度用 schedule（daily/weekly/once/every，本地时间）；错过策略 missed 见参数（定点任务请显式 skip/within，避免服务重启后补跑）。",
         ))
     }
 
@@ -275,16 +260,7 @@ impl DynamicToolExecutor for UpdateScheduledTaskTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition::function(FunctionDefinition::from_schema::<UpdateScheduledTaskArgs>(
             "update_scheduled_task",
-            "修改一个**已有**的定时任务（不要为「改」而新建，那会让同一件事有两个任务并行）。\
-             【定位】`task` 传任务 id 或名称（名称必须唯一命中）；不知道叫什么就先传一个大概的名称，\
-             报错信息会列出全部现有任务（名称 / id / 当前调度）。\
-             【只改要改的】其余字段保持原值：只改 `prompt`（指令）不会让它额外跑一次；\
-             改 `schedule` 才按新时刻表从零判定（可能立刻补跑一次已过的时刻点）。\
-             【调度】与 `schedule_task` 同形：`{\"kind\":\"daily\",\"at\":\"15:30\"}` / \
-             `{\"kind\":\"weekly\",\"weekdays\":[1,3,5],\"at\":\"09:00\"}` / \
-             `{\"kind\":\"once\",\"at\":\"2026-11-05T15:30\"}` / `{\"kind\":\"every\",\"secs\":1800}`。\
-             【启停】`enabled=false` 保留定义但不再触发（想彻底删除请让用户在界面上删）。\
-             修改成功后返回新的调度描述与下次触发时间。",
+            "修改一个已有定时任务：task 传 id 或唯一名称（不知道就先传大概的名称，报错会列出全部）；只传要改的字段。要彻底删除请让用户在界面上删。",
         ))
     }
 

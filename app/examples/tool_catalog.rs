@@ -66,6 +66,14 @@ async fn main() {
     let path = std::path::Path::new("docs/architecture/tool-catalog.md");
     if check {
         if tool_catalog::check(path, &generated) {
+            // 尺寸门禁：描述只写一句话（超长会逐轮烧 token；细节进参数说明 /「工具纪律」段）。
+            if let Some((name, n, _)) = tool_catalog::first_over_budget(&generated) {
+                eprintln!(
+                    "FAIL: 工具描述超长：{name} = {n} 字（预算 {}）。详情进参数说明 / 工具纪律段 / docs",
+                    tool_catalog::MAX_DESCRIPTION_CHARS
+                );
+                std::process::exit(1);
+            }
             println!("OK: 工具目录与代码一致");
         } else {
             eprintln!("FAIL: 工具目录已漂移！请运行 scripts/gen-tool-catalog.ps1 重新生成");

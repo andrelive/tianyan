@@ -101,6 +101,34 @@ pub fn check(existing_path: &Path, generated: &str) -> bool {
     normalize_platform_hints(&existing) == normalize_platform_hints(generated)
 }
 
+/// 描述字数预算（字符）：超过即 fail（防再长出「把实测教训堆进描述」的长文）。
+///
+/// 只算 `normalize_platform_hints` 之后的文本（平台 hint 随 shell 配置变化，
+/// 不属于描述本身的长度）。
+pub const MAX_DESCRIPTION_CHARS: usize = 140;
+
+/// 找出第一条超预算的描述：`(工具名, 字数, 描述)`。无 → `None`。
+pub fn first_over_budget(generated: &str) -> Option<(String, usize, String)> {
+    let normalized = normalize_platform_hints(generated);
+    for line in normalized.lines() {
+        let Some(rest) = line.strip_prefix("| `") else {
+            continue;
+        };
+        let Some((name, after)) = rest.split_once("` | ") else {
+            continue;
+        };
+        let Some((_presentation, desc)) = after.split_once(" | ") else {
+            continue;
+        };
+        let desc = desc.trim_end_matches('|').trim().replace("\\|", "|");
+        let n = desc.chars().count();
+        if n > MAX_DESCRIPTION_CHARS {
+            return Some((name.to_string(), n, desc));
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

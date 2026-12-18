@@ -10,10 +10,10 @@ use crate::executor::search_types::OutputMode;
 pub struct ReadFileParams {
     /// 文件路径。
     pub path: String,
-    /// 起始行号（1 起始，默认 1）；大文件按需读取时用它定位目标范围。
+    /// 起始行号（1 起始，默认 1）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub offset: Option<usize>,
-    /// 返回行数上限（默认 2000，单窗口钳制至 2000）；按需读取目标范围时收窄。
+    /// 返回行数上限（默认 2000，上限 2000）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<usize>,
 }
@@ -51,27 +51,15 @@ pub struct ExecuteCommandParams {
     /// 工作目录。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    /// 立即转后台（窗口 0）：true = 不等待，立刻返回 task_id/log_file。
-    /// 缺省 / false = 前台最多等 5 秒，超时自动转后台（窗口是系统策略，不开放参数）。
+    /// 立即转后台（true = 不等待，立刻返回 task_id）。缺省 false = 前台最多等 5 秒，超时自动转后台。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<bool>,
-    /// 就绪探测（**长驻服务应配**）：端口监听或日志关键词匹配后自动通知
-    /// 主 agent「服务已就绪」。默认路径与 `background:true` 均可用
-    /// （命令默认就走后台机制，前台只是等一个窗口）；`port` 与 `pattern`
-    /// **至少给一个**，否则参数校验直接拒绝。
-    /// **就绪 = 该任务的「完成」**（长驻服务进程不退，"进程退出"不是它的完成
-    /// 信号）：就绪后不再计入「等待全部完成」的阻塞（其余任务完成后即可唤醒
-    /// 收尾），服务继续运行、异常退出仍会通知。不配探测则按普通任务语义
-    /// （进程退出才出终态通知）。
+    /// 就绪探测（长驻服务用）：port 与 pattern 至少给一个，任一命中即就绪 → 通知本会话，不再计入「等待全部完成」。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ready: Option<ReadyProbeParams>,
 }
 
-/// 后台命令就绪探测参数。
-///
-/// `port` 与 `pattern` **至少给一个**（可同时给：任一命中即就绪，双保险）；
-/// 两者都缺——含 `pattern` 为空串/纯空白——会被参数校验拒绝：否则探测永远
-/// 不满足，只能静默等到总超时。
+/// 就绪探测参数（port 与 pattern 至少给一个）。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ReadyProbeParams {
     /// 就绪判定端口：TCP 连接成功即就绪（如 3000）。
@@ -80,11 +68,10 @@ pub struct ReadyProbeParams {
     /// 就绪判定日志关键词：日志出现该文本即就绪（如 "Listening"）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pattern: Option<String>,
-    /// 首次探测等待（毫秒；指数退避起点；缺省 500）。
+    /// 首次探测等待（毫秒，默认 500）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_delay_ms: Option<u64>,
-    /// 就绪探测总超时（毫秒；缺省 60000）：超时未就绪 → 通知主 agent「等待
-    /// 结束」并解除完成阻塞（服务继续运行、不杀进程）。
+    /// 就绪探测总超时（毫秒，默认 60000）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
 }
@@ -99,31 +86,19 @@ pub struct SuggestRoleParams {
     pub top_k: Option<usize>,
 }
 
-/// 搜索代码参数。
-///
-/// 字段命名对齐 ripgrep 参数：`pattern` 为正式字段名（serde alias 兼容旧载荷的
-/// `query`），`path` 兼容旧 `scope`；其余为可选的 ripgrep 高级参数。
-///
-/// 形态收敛（依真实调用分布与输出治理）：删 `line_number`（content 模式恒输出行号，
-/// 该字段默认 true 且每次调用都被显式传 true——零信息量）；`before_context` /
-/// `after_context` 曾并入 `context`（`-C` 本就同时管前后），后于 2026-09-29
-/// **随输出治理整体移除**——content 恒为单行预览（带上下文的窗口行实测把单次结果
-/// 放大 7~13 倍），需要上下文改用 read_file 读匹配处附近窗口；`output_mode`
-/// 类型化（非法值解析期即拒，见 [`OutputMode`]）。
+/// 搜索代码参数（字段命名对齐 ripgrep）。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SearchCodeParams {
     /// 搜索模式（正则；兼容旧字段名 `query`）。
     #[serde(alias = "query")]
     pub pattern: String,
-    /// 搜索根目录（相对路径按会话工作目录解析；缺省为会话工作目录，
-    /// 无会话时回退进程当前目录；兼容旧字段名 `scope`）。
+    /// 搜索根目录（相对路径按会话工作目录解析；缺省 = 会话工作目录；兼容旧字段名 `scope`）。
     #[serde(default, alias = "scope", skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     /// glob 过滤器（如 `*.rs`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub glob: Option<String>,
-    /// 输出模式（缺省 files_with_matches，即只列命中文件名）；
-    /// 要看匹配行必须显式传 content。
+    /// 输出模式：files_with_matches（缺省，只列命中文件名）/ content（匹配行单行预览）/ count（每文件命中数）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_mode: Option<OutputMode>,
     /// 文件类型过滤器（rg --type，如 "rust"）。
@@ -153,33 +128,20 @@ pub struct CallSkillParams {
     pub parameters: HashMap<String, serde_json::Value>,
 }
 
-/// 单个追问问题（多问题分步：每个问题一个 tab，对齐 DSH questions 数组）。
-///
-/// `options` 为**纯字符串数组**（选项标签）：此前是 `[{label, description?}]`
-/// 富对象，但模型按惯例（问卷/CLI 的 options 普遍就是字符串数组）常生成
-/// 简化版被拒——实测案例：首次调用失败 → 模型自查源码 → 修正重调，白耗
-/// 三轮。简化后 schema 叶子直接可见（少一级 `$ref`）且与模型的默认直觉
-/// 一致；代价是选项说明文字（description）从 UI 消失。
+/// 单个追问问题。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AskUserQuestion {
     /// 问题内容。
     pub question: String,
-    /// 候选选项（字符串数组，可选；提供时前端渲染为选项列表 + 自定义输入）。
+    /// 候选选项（字符串数组，可选）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<String>>,
 }
 
-/// 追问用户参数。
-///
-/// **单一形态**（对齐 DSH `ask_user_question`）：只有 `questions` 数组——
-/// 单问题即长度为 1 的数组。此前曾并行提供「单问题快捷形态」（顶层
-/// `question` + `options`），于是同一意图存在两种写法，还带出「必填却被
-/// 忽略」的字段（`questions` 提供时忽略 `question`）——**形态分叉是模型生成
-/// 参数时的主要抖动源**（同一份意图要在两套 schema 间做选择），故收敛为一种。
+/// 追问用户参数：questions 数组（单问题也放数组，长度 1）。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AskUserParams {
-    /// 问题列表（必填；每个问题一个 tab 分步追问，末尾附「补充信息」tab）。
-    /// 单个问题也放入数组（长度 1）。
+    /// 问题列表。
     pub questions: Vec<AskUserQuestion>,
 }
 
@@ -203,10 +165,7 @@ pub struct SearchVfsParams {
     pub top_k: Option<usize>,
 }
 
-/// 知识关系查询参数（ADR-058）。
-///
-/// 与 [`SearchVfsParams`] 的分工：`search_vfs` 是**按语义找入口**，
-/// `related` 是**按结构关系从入口扩散**——两种边（相似度 vs 引用）不可混用。
+/// 知识关系查询参数。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RelatedParams {
     /// 起点实体（`tianyan://...` 或 `code://<相对路径>`）。
@@ -244,8 +203,6 @@ pub struct VfsListParams {
 }
 
 /// 委托子 Agent 参数。
-///
-/// 委托采用单轮调用：LLM 返回工具调用请求后，由外层 AgentLoop 自主决策。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct DelegateToAgentParams {
     /// 子任务描述。
@@ -259,13 +216,10 @@ pub struct DelegateToAgentParams {
     /// 委托整体超时（秒）。超时返回错误，子 Agent 循环被中断。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub timeout_secs: Option<u64>,
-    /// 子 Agent 角色名（内置 researcher / editor / reviewer，或 tianyan.toml
-    /// `[agent_roles]` 节自定义角色）。角色提供模型、系统提示、工具白名单、
-    /// max_turns 与 timeout_secs；同名参数显式指定时优先于角色值。
+    /// 子 Agent 角色名（内置 researcher / editor / reviewer，或自定义角色；不确定用 suggest_role 查）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<String>,
-    /// 子 Agent 模型名称（与主 Agent 模型同空间；优先级：
-    /// 显式 model > role.model > 主 Agent 模型）。
+    /// 子 Agent 模型名（覆盖 role / 主 Agent 模型）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
 }
@@ -279,8 +233,7 @@ pub struct TaskStatusParams {
     /// 列表过滤（delegate | command；缺省全部）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
-    /// 查询范围（U5 视野）：workspace（缺省）= 当前会话工作目录下所有会话的
-    /// 任务（同目录跨会话的协调面）；global = 全局（跨目录协调专用）。
+    /// 查询范围：workspace（缺省，当前会话工作目录下）/ global（跨目录协调专用）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>,
     /// 列表模式返回条数上限（默认 20，最大 100；仅列表模式生效）。
@@ -303,15 +256,10 @@ pub struct SelfCheckParams {}
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct ContextStatusParams {}
 
-/// 请求压缩上下文（`compress_context`）。
-///
-/// 调用即**收尾本轮**：系统在轮末压缩，压缩成功后自动唤醒继续。
+/// 请求压缩上下文。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct CompressContextParams {
-    /// 交接说明：接下来要做什么 / 已完成什么 / 注意什么。
-    ///
-    /// 会作为**必须保留项**拼进压缩摘要（压缩后你据此继续）。写具体一点——
-    /// 这是压缩后唯一能保证留下来的"我在干什么"。
+    /// 交接说明：接下来要做什么 / 已完成什么 / 注意什么（作为必须保留项进压缩摘要）。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub handoff: Option<String>,
 }
@@ -422,10 +370,7 @@ pub struct SymbolOutlineParams {
     /// 源码文件路径。
     pub path: String,
 }
-/// 仓库结构地图参数（repo_map 工具）。
-///
-/// 引用度为**文本级近似**（不做名称解析：宏展开、重导出、动态分发不可见），
-/// 仅用于排序权重；精确影响面靠编译器（改完跑 `cargo check`）。
+/// 仓库结构地图参数。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct RepoMapParams {
     /// 扫描根目录（相对路径按会话工作目录解析；缺省会话工作目录）。
@@ -448,8 +393,7 @@ pub struct ExecutionStatsParams {
     /// 起始时间（RFC3339，如 2026-08-18T00:00:00Z；缺省 = 全部历史）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since: Option<String>,
-    /// 类别过滤（file_operation / code_operation / search_operation /
-    /// test_operation / deploy_operation / analysis_operation / general_operation）。
+    /// 类别过滤：file_operation / code_operation / search_operation / test_operation / deploy_operation / analysis_operation / general_operation。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
 }
@@ -476,10 +420,7 @@ pub struct DelegationStatsParams {
     pub since: Option<String>,
 }
 
-/// 会话回忆查询参数（session_recall；FTS5 倒排索引，ADR-017 决策 6）。
-///
-/// 输出治理（2026-09-29）：命中数默认 3/上限 10、窗口半径默认 2/上限 5，
-/// 单次输出另有总预算截断（超出附续查指引）。
+/// 会话回忆查询参数。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct SessionRecallParams {
     /// 回忆关键词（中文子串匹配，无需分词；至少 3 个字符）。

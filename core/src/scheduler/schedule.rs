@@ -32,66 +32,53 @@
 
 use chrono::{Datelike, Duration as ChronoDuration, Local, NaiveDate, NaiveTime, TimeZone};
 
-/// 调度规格：什么时候该跑。
+/// 调度规格：什么时候该跑（本地墙钟；`weekdays` 用 ISO 1=周一…7=周日）。
 ///
-/// 序列化形状面向 `scheduled_agent_tasks.json` 与前端（`tag = "kind"`）：
-///
-/// ```json
-/// { "kind": "every",  "secs": 1800 }
-/// { "kind": "daily",  "at": "15:30" }
-/// { "kind": "weekly", "weekdays": [1, 3, 5], "at": "09:00" }
-/// { "kind": "once",   "at": "2026-11-05T15:30" }
-/// ```
-///
-/// `weekdays` 用 ISO 编号（1 = 周一 … 7 = 周日），与 `chrono::Weekday::number_from_monday`
-/// 一致；`at` 是**本地墙钟**（`HH:MM`；`once` 用 `YYYY-MM-DDTHH:MM`）。
+/// 序列化形状（`tag = "kind"`）：`{"kind":"every","secs":1800}` / `{"kind":"daily","at":"15:30"}` /
+/// `{"kind":"weekly","weekdays":[1,3,5],"at":"09:00"}` / `{"kind":"once","at":"2026-11-05T15:30"}`。
 #[derive(
     Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
 )]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Schedule {
-    /// 间隔制：距上次执行 ≥ `secs` 秒（旧 `interval_secs` 的等价形态）。
+    /// 间隔制（距上次执行 ≥ secs 秒）。
     Every {
-        /// 间隔秒数（最小 1；上层按业务给下限，如 agent 任务 60）。
+        /// 间隔秒数（最小 1；agent 任务 ≥ 60）。
         secs: u64,
     },
-    /// 每天本地时间 `at`（`HH:MM`）。
+    /// 每天本地时间 at（HH:MM）。
     Daily {
-        /// 本地墙钟时刻，`HH:MM`。
+        /// 本地墙钟时刻，HH:MM。
         at: String,
     },
-    /// 每周指定几天的本地时间 `at`。
+    /// 每周指定几天的本地时间 at。
     Weekly {
-        /// ISO 星期（1 = 周一 … 7 = 周日；去重排序后使用）。
+        /// ISO 星期：1 = 周一 … 7 = 周日。
         weekdays: Vec<u8>,
-        /// 本地墙钟时刻，`HH:MM`。
+        /// 本地墙钟时刻，HH:MM。
         at: String,
     },
-    /// 一次性定点（本地时间 `YYYY-MM-DDTHH:MM`）；执行后由上层停用。
+    /// 一次性定点（本地时间 YYYY-MM-DDTHH:MM）。
     Once {
-        /// 本地日期时间，`YYYY-MM-DDTHH:MM`（也接受带秒）。
+        /// 本地日期时间，YYYY-MM-DDTHH:MM。
         at: String,
     },
 }
 
-/// 错过策略：时刻点已过、但还没处理时怎么办。
-///
-/// 「准点」的定义带**扫描粒度容差**：调度器每 tick（默认 60s）扫一次，时刻点
-/// 15:30:00 不太可能在 15:30:00 那一刻被扫到，因此 [`Self::Skip`] 允许
-/// `delay <= tick` 内触发（见 [`decide_fire`]）。
+/// 错过策略：时刻点已过（服务没在跑）时怎么办。
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize, schemars::JsonSchema,
 )]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MissedPolicy {
-    /// 立刻补跑一次（**旧行为**；维护类任务要这个：开机就把摘要/GC 补上）。
+    /// 立刻补跑一次（缺省；维护类任务用）。
     #[serde(alias = "runonce")]
     RunOnce,
-    /// 只在准点（含一个 tick 容差）触发，错过就等下一个自然时刻。
+    /// 只在准点触发，错过就等下一个时刻。
     Skip,
-    /// 只在「时刻点 + `grace_secs`」窗口内补跑，超出就跳过。
+    /// 时刻点后 grace_secs 秒内可补，超出跳过。
     Within {
-        /// 允许补跑的窗口长度（秒）。
+        /// 补跑窗口（秒）。
         grace_secs: u64,
     },
 }

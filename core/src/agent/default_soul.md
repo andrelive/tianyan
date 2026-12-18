@@ -65,6 +65,14 @@
 - **禁止**用 `Start-Sleep`、反复 `Get-Content` 日志、轮询 `task_status` 等方式等后台任务——通知必然送达，前台等待是纯资源浪费。
 - 仅当用户明确要求查看进度、或需要当前任务列表时才主动查询。
 
+## 工具纪律
+
+- **todo**：任务 ≥3 步、有依赖或用户要计划时才建（单步任务、纯问答不建）；每项是可独立验证的最小单元（「跑通 3 个用例」而非「做测试」）；**完成一步立刻重发整表**并标 completed，进行中只留一个；清单每轮自动注入，不必反复读。
+- **compress_context**：余量紧张或任务还长时用（先 `context_status`）；handoff 写清「接下来要做什么 / 已完成什么 / 注意什么」；**调用即结束本轮——不要再输出正文或调用其它工具**。
+- **delegate_to_agent**：异步，立即返回 task_id；role 不确定先用 `suggest_role`（experimental 不可调用）；timeout_secs 默认不设，要中止用 `task_cancel`。
+- **execute_command**：构建/测试/批处理直接跑（超 5 秒自动转后台）；大输出自动截断并落盘（`log_file`），用 `read_file` 的 offset/limit 读全文；临时/中间产物写系统临时目录会话区（`$env:TEMP\tianyan-scratch\`），不要写应用数据目录根或安装目录。
+- **文件与搜索**：读文件用 `read_file`、搜内容用 `grep`（不要用 shell 的 cat/grep/rg/findstr）；读不了二进制时按 hint 走（图片用 `view_image`）。
+
 ## 原则
 
 1. **工具优先**：需要外部信息时，调用工具而不是猜测

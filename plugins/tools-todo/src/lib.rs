@@ -48,9 +48,9 @@ use tianyan::TianyanError;
 /// 清单里的**一条**待办（整表替换语义：一次调用传完整计划）。
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TodoDraftArgs {
-    /// 标题（必填，非空）。写成**可独立验证完成**的最小单元。
+    /// 标题（可独立验证的最小单元）。
     pub title: String,
-    /// 详细描述（可选；进上下文时压成单行并截断到 60 字符）。
+    /// 详细描述（可选）。
     #[serde(default)]
     pub description: Option<String>,
     /// 状态（缺省 pending）：pending | in_progress | completed。
@@ -59,27 +59,15 @@ pub struct TodoDraftArgs {
     /// 优先级（缺省 medium）：low | medium | high。
     #[serde(default)]
     pub priority: TodoPriority,
-    /// 关联目标 id（可选；目标进度按关联待办的完成比例计算）。
+    /// 关联目标 id（可选）。
     #[serde(default)]
     pub goal_id: Option<String>,
 }
 
-/// todo 工具参数——**只有一个字段**。
-///
-/// 此前的 `operation`（create/update/list/delete/close 分派）+ 5 个可选数组
-/// 字段，是模型参数报错的主因：`operation` 必填且无 `serde(default)`，模型漏传
-/// 就直接 `missing field 'operation'`（实测报错原文）。参考实现（OpenCode
-/// `todowrite` / DSH `dsh-tool-todo`）的共识是**只剩一个 `todos` 数组 + 整表
-/// 替换**——结构上不可能漏必填字段，同一份意图也只有一种写法。
-///
-/// 三态语义（靠「有没有传」区分，而不是靠一个 operation 字符串）：
-/// - `todos: [非空]` → 整表替换（id 重新生成是既有语义）；
-/// - `todos: []` → 清空该会话待办；
-/// - `todos` 缺省 / `null` → 只读取当前清单（**不写**）。
+/// todo 工具参数（整表替换）。
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct TodoArgs {
-    /// 完整清单（**整表替换**：未包含的旧条目即被移除）。传 `[]` 清空该会话
-    /// 待办；**不传则只读取当前清单**（不写入）。
+    /// 完整清单（整表替换：未包含的旧条目被移除）；传 `[]` 清空；不传则只读取。
     #[serde(default)]
     pub todos: Option<Vec<TodoDraftArgs>>,
 }
@@ -175,12 +163,7 @@ impl DynamicToolExecutor for TodoTool {
         // 原样放进 markdown 表格单元格，换行会把一行表格拆成多行（表格结构坏掉）。
         ToolDefinition::function(FunctionDefinition::from_schema::<TodoArgs>(
             "todo",
-            "维护当前会话的待办清单（整表替换：每次传当前完整计划，未包含的旧条目即被移除；传 [] 清空；不传则只读取）。清单每轮自动注入上下文，不必反复读取。\
-             【何时用】任务 ≥3 步、步骤间有依赖、或用户要求先列计划。\
-             【何时不用】单步任务、纯问答/闲聊，不为走流程而建清单。\
-             【颗粒度】每项是可独立验证的最小单元（「跑通 3 个用例」而非「做测试」）。\
-             【必须遵守】完成一步立刻重发整表并标 completed（不要攒到最后）；进行中同时只留一个。\
-             【禁止】不要在回复正文里罗列待办：清单是数据，正文复述既不更新面板、又与面板打架。",
+            "维护当前会话的待办清单（整表替换：传当前完整计划，未包含的旧条目被移除；传 [] 清空；不传则只读）。清单每轮自动注入，不必反复读取。用法与纪律见「工具纪律」。",
         ))
     }
 
@@ -252,11 +235,6 @@ impl DynamicToolExecutor for TodoTool {
 // ── goal ─────────────────────────────────────────────────────────────────
 
 /// goal 工具参数。
-///
-/// 单一形态：`status` **只表示 update 的设置值**。此前它兼作 list 过滤
-/// （同一字段两义：update 设置 / list 筛选）——已去掉 list 的过滤分支以消除
-/// 歧义（目标数量少，模型可直接从返回列表里筛）。类型化后非法状态由 serde
-/// 直接拒绝（不再靠运行时字符串解析）。
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct GoalArgs {
     /// 操作：create | update | list | delete。
@@ -298,7 +276,7 @@ impl DynamicToolExecutor for GoalTool {
         // schema 由 struct 派生（from_schema）——单一事实源
         ToolDefinition::function(FunctionDefinition::from_schema::<GoalArgs>(
             "goal",
-            "管理当前会话的长期目标（会话绑定，仅本会话可见）：创建/更新/列出/删除目标。目标进度按关联待办完成比例自动计算。operation: create（title 必填）/ update（id + 可选字段，status 为设置的新状态）/ list（列出本会话全部目标）/ delete（id）。",
+            "管理当前会话的长期目标：create / update / list / delete（参数见 schema）。进度按关联待办完成比例自动计算。",
         ))
     }
 
@@ -652,18 +630,17 @@ mod tests {
         }
     }
 
-    /// 描述：≤300 字，且四件必须讲的事都在（何时用 / 何时不用 / 颗粒度 /
-    /// 完成即更新 + 清空与读取的写法）。
+    /// 描述：一句话（≤120 字）且只讲契约（整表替换 / [] / 不传=只读）。
     ///
-    /// 判别力：旧描述 90% 篇幅在解释 create/update/delete 语义，模型仍不会规划；
-    /// 这条锁住「描述讲用法、不讲分派」。
+    /// 规划纪律（何时用、颗粒度、完成即重发）已迁到 soul 的「## 工具纪律」
+    /// 段（跨轮规则只写一处）——描述里不再重复，也不得再解释 operation 分派。
     #[test]
-    fn test_todo_description_covers_planning_guidance() {
+    fn test_todo_description_is_short_and_states_contract() {
         let (tool, _dir) = todo_tool();
         let desc = tool.definition().function.description;
         assert!(
-            desc.chars().count() <= 300,
-            "描述须 ≤300 字（每轮进提示词）：{} 字",
+            desc.chars().count() <= 120,
+            "描述须 ≤120 字（每轮进提示词）：{} 字",
             desc.chars().count()
         );
         // 工具目录把描述原样放进 markdown 表格单元格：换行会把一行拆成多行
@@ -671,25 +648,13 @@ mod tests {
             !desc.contains('\n'),
             "描述必须单行（多行会破坏 docs/architecture/tool-catalog.md 的表格）：{desc}"
         );
-        for needle in [
-            "整表替换",
-            "何时用",
-            "何时不用",
-            "颗粒度",
-            "可独立验证",
-            "completed",
-            "[]",
-            "不传",
-            // 2026-11-02 用户实测：模型跑长回合时在**回复正文**里罗列待办，
-            // 面板不更新 → 两份清单打架。这条锁住「正文禁止罗列」的约束在描述里。
-            "禁止",
-            "回复正文",
-        ] {
+        for needle in ["整表替换", "[]", "不传"] {
             assert!(desc.contains(needle), "描述缺少「{needle}」：{desc}");
         }
-        // 不再解释 operation 分派（治「规划质量差」的根因之一）
-        for gone in ["operation", "updates", "ids", "close"] {
-            assert!(!desc.contains(gone), "描述不该再讲分派语义 {gone}：{desc}");
+        // 规划纪律不在这里（在「工具纪律」段），也不得再讲 operation 分派
+        for gone in ["operation", "何时用", "颗粒度", "回复正文"] {
+            assert!(desc.contains("工具纪律") || !desc.contains(gone));
+            assert!(!desc.contains(gone), "描述不该再含「{gone}」：{desc}");
         }
     }
 
