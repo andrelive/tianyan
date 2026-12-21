@@ -577,3 +577,20 @@ I4（版本链）与 I6（修订有因）以单测覆盖，不进 SQL：版本�
 **闭环现在的形状**：「读得到」成立、「事实层自洽」成立、「写入后立即能检索」成立；
 缺的只剩**对话内即时写入**与**消费回执**。也就是说：从演化任务写入到下一轮可见已经
 是一步（不再等 6 小时），但用户当场纠正仍要等每日任务。
+
+### 2026-12-21：§9 的「即时工具」落地（`remember`）
+
+| 项 | 落地形态 |
+|---|---|
+| 工具 | `remember`（core 内置，`core/src/agent/tool_registry/memory_ops.rs`）：参数 `category`（只收 preference / fact / decision）、`topic`、`content`、`facts[]`（≥1 条 subject｜predicate｜object）、`basis`（`user` → 置信度 1.0 / 缺省 `inferred` → 0.4）、`importance`、`id` |
+| 装配 | `ToolContext.database`（`Option<Arc<Database>>`）+ `ToolRegistry::with_database`；`AgentBuilder::build` 在 `with_background_task_db` 同一点注入同一份 `Database` |
+| 同主题不新建 | 先查 `FactsRepo::topic_owner`（首条事实的 `(subject, predicate)`——§2.4 主题键），未命中再查 `vfs_entries.topic`（ADR-063 主题列）；命中即改写该条目（结果 `action=revise`），不新建 |
+| 其余闸 | 会话配额 `SESSION_REMEMBER_QUOTA = 8`（超出拒绝，留给每日演化）；facts 必填；`source="session"` |
+| 写路径 | `MemoryWriter::write`（正文 → L0 → 事实取代状态机 → 立即重建向量）；`WriteOutcome` 的 `facts_written / superseded / vector_indexed` 回给模型 |
+
+测试：`core/src/agent/tool_registry/memory_ops_tests.rs`（7 条：facts 必填 / 类别白名单 /
+正常写入 / 同主题 revise / basis 置信度 / 会话配额 / 未装配报错 / 主题列命中）。
+
+**尚未落地不变**：`RuleRecorder` 改走写入器与幻觉工具名过滤、`apply_memory_merge` 的
+改写路径、§2.4 的动作集与主题键硬约束（六动作 / `_history` 版本链 / 限频）、§2.6 的
+`injected_uris` 写入与材料四段、§2.7 的淘汰双通道。

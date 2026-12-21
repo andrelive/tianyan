@@ -98,6 +98,15 @@ pub struct ToolContext {
     /// `AgentLoop`，而子代理的轮边界压缩需要压缩器（主 agent 的压缩挂在
     /// `Agent::run_agent_turn` 轮末，子代理不走那条路）。`None` = 不压缩。
     pub context_port: Option<Arc<dyn crate::context::ContextPort>>,
+    /// 结构化存储（`remember` 工具：`FactsRepo` / `MemoryWriter` 的事实层依赖，ADR-062）。
+    ///
+    /// 与后台任务持久化（`with_background_task_db`）共用同一份 `Database`
+    /// 单连接；`None` = 未装配 → `remember` 报「记忆存储未配置」。
+    pub database: Option<Arc<crate::db::Database>>,
+    /// 即时记忆写入的会话配额计数（会话 id → 本会话已写入条数；`remember` 工具）。
+    ///
+    /// 与 `context_report` 同形：全局一份 `ToolContext`，按会话分条。
+    pub memory_write_counts: Arc<Mutex<HashMap<String, u32>>>,
 }
 
 impl ToolContext {
@@ -120,6 +129,8 @@ impl ToolContext {
                 crate::agent::compression_request::CompressionRequests::new(),
             ),
             context_port: None,
+            database: None,
+            memory_write_counts: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 

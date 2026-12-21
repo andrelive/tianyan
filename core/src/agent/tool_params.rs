@@ -435,3 +435,36 @@ pub struct SessionRecallParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub since_days: Option<u32>,
 }
+
+/// 记忆写入参数（remember：对话内即时写入，ADR-062）。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RememberParams {
+    /// 类别：preference（用户偏好）/ fact（事实）/ decision（决策）。
+    pub category: String,
+    /// 主题键：这条记忆讲什么（同一件事用同一个 topic，同主题会改写既有条目）。
+    pub topic: String,
+    /// 正文。
+    pub content: String,
+    /// 结构化事实（至少一条）：subject｜predicate｜object。
+    pub facts: Vec<RememberFact>,
+    /// 依据：user（用户明确说过/要求记住，置信度 1.0）或 inferred（模型归纳，0.4，缺省）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<String>,
+    /// 重要性（0.0–1.0，缺省 0.5）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub importance: Option<f32>,
+    /// 可选条目 id（kebab-case 短名；缺省由 topic 派生）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+}
+
+/// 一条结构化事实（remember 参数）。
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct RememberFact {
+    /// 主体（能解析到一个实体名）。
+    pub subject: String,
+    /// 谓词（关系名）。
+    pub predicate: String,
+    /// 客体（值）。
+    pub object: String,
+}

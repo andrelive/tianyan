@@ -30,6 +30,8 @@ mod evolution_ops;
 /// 工具执行器实现（按工具域拆分，14 个 `execute_*` 方法）。
 mod file_ops;
 mod knowledge_ops;
+/// 记忆类工具执行器（`remember`：对话内即时记忆写入，ADR-062）。
+mod memory_ops;
 /// 工具执行管线：pre-execute 监听器 / 单调守卫 / post-execute 监听器（A1/A4）。
 mod pipeline;
 
@@ -564,6 +566,14 @@ impl ToolRegistry {
     /// 设置 VFS 引用（search_vfs 工具依赖）。
     pub fn with_vfs(mut self, vfs: Arc<dyn VirtualFileSystem>) -> Self {
         self.ctx.vfs = Some(vfs);
+        self
+    }
+
+    /// 设置结构化存储（`remember` 工具的 `FactsRepo` / `MemoryWriter` 依赖，ADR-062）。
+    ///
+    /// 与 `with_background_task_db` 指向同一份 `Database` 单连接（同一装配点注入）。
+    pub fn with_database(mut self, db: Arc<crate::db::Database>) -> Self {
+        self.ctx.database = Some(db);
         self
     }
 

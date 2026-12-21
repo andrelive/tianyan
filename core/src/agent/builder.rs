@@ -599,6 +599,9 @@ impl AgentBuilder {
         // 后台任务持久化（ADR-013：任务实体化，重启可查询可恢复）
         if let Some(ref db) = self.background_task_db {
             tool_registry = tool_registry.with_background_task_db(db.clone());
+            // 同一份 SQLite 单连接：`remember` 工具的事实层（ADR-062 §9 的
+            // 「ToolContext 需要拿到 FactsRepo」）
+            tool_registry = tool_registry.with_database(db.clone());
         }
         // 后台任务结果自审（G4，opt-in）：完成通知注入前 LLM 自审，
         // 未通过则结果带 [自审未通过] 标记，主 agent 复核。

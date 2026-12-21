@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **对话内即时写入记忆的工具 `remember`（ADR-062 §9 遗留的「即时工具」）**：模型在会话
+  中调用 `remember(category, topic, content, facts[], basis?, importance?, id?)`，写入走
+  `MemoryWriter` 唯一契约（正文 + L0 摘要 + 结构化事实 + 立即重建向量），写完即可被
+  检索，不再等每日演化。三道闸：① 类别白名单（只收 `preference` / `fact` /
+  `decision`）；② 同主题不新建——先查 `FactsRepo::topic_owner`（首条事实的
+  `(subject, predicate)`），再查 `vfs_entries.topic`，命中即改写既有条目
+  （`action=revise`）；③ 会话配额 `SESSION_REMEMBER_QUOTA = 8`（超出拒绝，留给每日
+  演化）。置信度由 `basis` 映射（服务端定，不进模型数值）：`user` → 1.0、缺省
+  `inferred` → 0.4；`source = "session"`。装配：`ToolContext.database` +
+  `ToolRegistry::with_database`（`AgentBuilder` 与 `with_background_task_db` 同点注入
+  同一 `Database`）。测试：`core/src/agent/tool_registry/memory_ops_tests.rs`。
+
 ## [1.3.5] - 2026-12-15
 
 ### Changed

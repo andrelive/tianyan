@@ -19,9 +19,9 @@ use super::ToolRegistry;
 use crate::agent::tool_params::{
     AskUserParams, CallSkillParams, CompressContextParams, ContextStatusParams,
     DelegateToAgentParams, DelegationStatsParams, ExecuteCommandParams, ExecutionDetailParams,
-    ExecutionStatsParams, KnowledgeIngestParams, RelatedParams, SearchVfsParams, SelfCheckParams,
-    SessionRecallParams, SuggestRoleParams, TaskCancelParams, TaskStatusParams, VfsListParams,
-    VfsReadParams,
+    ExecutionStatsParams, KnowledgeIngestParams, RelatedParams, RememberParams, SearchVfsParams,
+    SelfCheckParams, SessionRecallParams, SuggestRoleParams, TaskCancelParams, TaskStatusParams,
+    VfsListParams, VfsReadParams,
 };
 use crate::model::types::{FunctionDefinition, ToolDefinition, ToolPresentation};
 
@@ -146,6 +146,7 @@ builtin_adapter!(exec_execution_stats, execute_execution_stats, args);
 builtin_adapter!(exec_execution_detail, execute_execution_detail, args);
 builtin_adapter!(exec_delegation_stats, execute_delegation_stats, args);
 builtin_adapter!(exec_session_recall, execute_session_recall, args);
+builtin_adapter!(exec_remember, execute_remember, args, session);
 
 /// 内置工具元数据。
 pub(crate) struct BuiltinToolMeta {
@@ -308,6 +309,13 @@ fn def_session_recall(name: &'static str) -> ToolDefinition {
     ))
 }
 
+fn def_remember(name: &'static str) -> ToolDefinition {
+    ToolDefinition::function(FunctionDefinition::from_schema::<RememberParams>(
+        name,
+        "对话内即时写入一条长期记忆（正文+摘要+事实+向量）。同主题改写既有条目；只收 preference / fact / decision。",
+    ))
+}
+
 pub(crate) static BUILTIN_TOOLS: &[BuiltinToolMeta] = &[
     tool(
         "execute_command",
@@ -422,6 +430,12 @@ pub(crate) static BUILTIN_TOOLS: &[BuiltinToolMeta] = &[
         def_session_recall,
         ToolPresentation::Generic,
         exec_session_recall,
+    ),
+    tool(
+        "remember",
+        def_remember,
+        ToolPresentation::Generic,
+        exec_remember,
     ),
 ];
 
