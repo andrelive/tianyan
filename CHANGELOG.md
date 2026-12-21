@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.5] - 2026-12-15
+
 ### Changed
 - **工具描述瘦身（tools 数组 token −19%）**：36 个非 MCP 工具的 description 压成一句话
   （7,731 → 2,827 字符，−63%）；参数 schema 的开发者注释（历史/设计取舍/ADR 引用）
@@ -65,9 +67,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   同形）；自动化口 `/state` 的 `todo_bar_collapsed` 与 `/act` 的 `collapsed`
   参数口径不变（内部换算）。
 
-## [1.3.5] - 2026-12-15
-
-### Fixed
 - **后台命令日志互相覆盖：文件名用了进程内计数器**（`command_logs/` 是全体会话
   共享、跨进程持久的目录，而日志名是 `{id}.log`，`id` = `cmd_{seq}` 里的 `seq` 是
   `CommandManager` 的进程内 `AtomicU64`，每次 `CommandManager::new`——进程启动、
