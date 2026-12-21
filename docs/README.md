@@ -51,6 +51,7 @@
 | 文档 | 性质 |
 |---|---|
 | [`reference/harness-engineering-overview.md`](reference/harness-engineering-overview.md) | 外部资料整理（Harness 工程综述），**非天演机制**，不描述本仓库实现 |
+| [`reference/agent-landscape-2026-12.md`](reference/agent-landscape-2026-12.md) | 外部资料整理（2026 年智能体 / 智能助手业界动态 + 天演对照），**非天演机制** |
 
 ## 归档（历史快照，不作事实来源）
 
