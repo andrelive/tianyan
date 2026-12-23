@@ -27,7 +27,7 @@ pub use working_directory::WorkingDirectory;
 pub use content::{ContentLevel, ContentSource, EntryType};
 pub use content_part::{ContentPart, ImageUrl};
 pub use embedding::Embedding;
-pub use memory::{MemoryCategory, MemoryEntry, MemoryRelation};
+pub use memory::{MemoryCategory, MemoryEntry, MemoryRelation, RelationDef};
 pub use message::{Message, MessageRole};
 pub use metadata::EntryMetadata;
 pub use namespace::ContextNamespace;

@@ -143,6 +143,8 @@ struct PlanApplied {
 const SKILL_USAGE_WINDOW_DAYS: u32 = 30;
 /// 材料中最多列出的技能条数（按调用次数降序；零调用的技能不在表内，靠「与清单交叉」发现）。
 const SKILL_USAGE_LIMIT: usize = 50;
+/// 新关系提案的最小引用数：`from` 各候选在候选池里的 `attempts` 合计门槛。
+const RELATION_PROPOSAL_MIN_ATTEMPTS: i64 = 3;
 
 /// 记忆 diff 计划项。
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -241,8 +243,31 @@ struct EvolutionPlan {
     /// （学成别名，写进 `tianyan://agent/ontology/aliases`）或 `"drop"`（丢弃）。
     #[serde(default)]
     predicate_merges: Vec<PredicateMerge>,
+    /// 新关系提案（记忆本体 v0 第六批）：把候选池里确实归不进 16 关系的词立为新关系。
+    #[serde(default)]
+    relation_proposals: Vec<RelationProposal>,
     #[serde(default)]
     summary: String,
+}
+
+/// 新关系提案（记忆本体 v0 第六批）：候选池里无家可归的词 → 提一个新关系
+/// （固化进 `tianyan://agent/ontology/relations`）。
+#[derive(Debug, Clone, serde::Deserialize)]
+struct RelationProposal {
+    /// 新关系 id（snake_case）。
+    id: String,
+    /// 中文标签（正文展示）。
+    #[serde(default)]
+    label: String,
+    /// 单值关系。
+    #[serde(default)]
+    single: bool,
+    /// 为什么要新关系。
+    #[serde(default)]
+    reason: String,
+    /// 归到新关系的候选词（必须来自候选池；合计 attempts ≥ 门槛才固化）。
+    #[serde(default)]
+    from: Vec<String>,
 }
 
 /// 谓词归并项（记忆本体 v0 第五批）。
@@ -369,6 +394,7 @@ impl EvolutionTask {
                     roles: Vec::new(),
                     deletions: Vec::new(),
                     predicate_merges: Vec::new(),
+                    relation_proposals: Vec::new(),
                     summary: first_line_truncated(&plan_text),
                 }
             }
@@ -883,7 +909,7 @@ impl EvolutionTask {
         match tianyan::memory::list_predicate_candidates(db, 20).await {
             Ok(list) if !list.is_empty() => {
                 let mut out = String::from(
-                    "\n【本体候选·词表外谓词】（写入侧因不在 16 个受控关系里被拒收，attempts = 次数）\n可归到 16 关系之一 → 在 predicate_merges 里写 {\"from\": 原词, \"to\": 关系 id}；无意义 → \"to\": \"drop\"\n",
+                    "\n【本体候选·词表外谓词】（写入侧因不在 16 个受控关系里被拒收，attempts = 次数）\n可归到 16 关系之一 → 在 predicate_merges 里写 {\"from\": 原词, \"to\": 关系 id}；无意义 → \"to\": \"drop\"；确需新关系 → relation_proposals（from 合计 attempts ≥ 3）\n",
                 );
                 for c in &list {
                     out.push_str(&format!(
@@ -992,6 +1018,7 @@ impl EvolutionTask {
   "roles": [{{"action": "create|retire", "id": "role-name", "system_prompt": "...", "tools": ["..."]}}],
   "deletions": [{{"kind": "memory|skill|rule", "id": "...", "reason": "删除证据"}}],
   "predicate_merges": [{{"from": "【本体候选】里的原词", "to": "16 关系 id 之一，或 drop", "reason": "..."}}],
+  "relation_proposals": [{{"id": "英文 snake_case 关系 id（如 pain_point）", "label": "中文标签", "single": false, "reason": "为什么要新关系", "from": ["候选池里的原词"]}}],
   "summary": "一句话总结本期变更"
 }}
 
@@ -1033,6 +1060,11 @@ impl EvolutionTask {
   学成别名后写入侧以后就认这个词）；判定无意义（名词短语 / 一次性描述）的用
   `"to": "drop"`。没写的候选继续留在池里（下期还会出现）。`from` 只能取
   【本体候选】里列出的原词。
+- **确需新关系时才提 `relation_proposals`**：某个候选词确实不属于 16 个关系里的任何
+  一个、而且反复出现（引用数够）时，可提新关系
+  （`{{"id": "snake_case", "label": "中文标签", "single": false, "reason": "...", "from": ["原词"]}}`）。
+  `from` 必须来自【本体候选】，其 attempts 合计 ≥ 3 才会固化；`id` 不能与已有关系重复。
+  偶尔一次、能被现有关系涵盖的别提——新关系进的是永久词表，乱加就废。
 - 不确定的内容宁可少写，不要污染注册表。
 "#,
             last = last,
@@ -1125,6 +1157,14 @@ impl EvolutionTask {
             Ok(n) => applied += n,
             Err(e) => tracing::warn!(error = %e, "谓词归并应用失败"),
         }
+        // 新关系提案（记忆本体 v0 第六批）：候选池里无家可归的词 → 新关系。
+        match self
+            .apply_relation_proposals(ctx, &plan.relation_proposals)
+            .await
+        {
+            Ok(n) => applied += n,
+            Err(e) => tracing::warn!(error = %e, "新关系提案应用失败"),
+        }
         Ok(PlanApplied { applied, revived })
     }
 
@@ -1154,7 +1194,7 @@ impl EvolutionTask {
                     return Ok(0);
                 }
             };
-        let mut to_learn: Vec<(String, tianyan::common::types::MemoryRelation)> = Vec::new();
+        let mut to_learn: Vec<(String, String)> = Vec::new();
         let mut done = 0usize;
         for m in merges {
             let from = m.from.trim();
@@ -1173,8 +1213,7 @@ impl EvolutionTask {
                 }
                 continue;
             }
-            let Some(relation) = tianyan::common::types::MemoryRelation::from_id(m.to.trim())
-            else {
+            let Some(relation) = tianyan::memory::relation_by_id(m.to.trim()) else {
                 tracing::warn!(
                     from,
                     to = %m.to,
@@ -1182,7 +1221,7 @@ impl EvolutionTask {
                 );
                 continue;
             };
-            to_learn.push((from.to_string(), relation));
+            to_learn.push((from.to_string(), relation.id));
         }
         if !to_learn.is_empty() {
             match tianyan::memory::learn_relation_aliases(&ctx.vfs, &to_learn).await {
@@ -1195,6 +1234,90 @@ impl EvolutionTask {
                     done += to_learn.len();
                 }
                 Err(e) => tracing::warn!(error = %e, "演化：学谓词别名失败（候选保留）"),
+            }
+        }
+        Ok(done)
+    }
+
+    /// 应用新关系提案（记忆本体 v0 第六批）：候选池里无家可归的词 → 提新关系并固化。
+    ///
+    /// 门槛：`id` 合法（snake_case）且不与现有关系冲突（`learn_relations` 把关）；
+    /// `from` 里的词必须在候选池里，且**合计 `attempts` ≥ [`RELATION_PROPOSAL_MIN_ATTEMPTS`]**
+    /// （「引用数」——偶尔出现一次的碎片词不该为一个词开一个新关系类）；
+    /// 预算 [`tianyan::memory::MAX_DYNAMIC_RELATIONS`] 条（超了整批拒绝）。
+    /// 学成后把 `from` 词学成指向新关系的别名并清候选。
+    async fn apply_relation_proposals(
+        &self,
+        ctx: &TaskContext,
+        proposals: &[RelationProposal],
+    ) -> Result<usize> {
+        if proposals.is_empty() {
+            return Ok(0);
+        }
+        let Some(db) = ctx.db.as_ref() else {
+            return Ok(0);
+        };
+        let candidates = match tianyan::memory::list_predicate_candidates(db, 100).await {
+            Ok(l) => l,
+            Err(e) => {
+                tracing::warn!(error = %e, "演化：读取谓词候选池失败，跳过 relation_proposals");
+                return Ok(0);
+            }
+        };
+        let attempts: std::collections::HashMap<String, i64> = candidates
+            .into_iter()
+            .map(|c| (c.predicate, c.attempts))
+            .collect();
+
+        let mut done = 0usize;
+        for p in proposals {
+            let id = p.id.trim();
+            if id.is_empty() {
+                continue;
+            }
+            tracing::debug!(id, single = p.single, reason = %p.reason, "演化：新关系提案");
+            let from: Vec<String> = p
+                .from
+                .iter()
+                .map(|f| f.trim().to_string())
+                .filter(|f| attempts.contains_key(f.as_str()))
+                .collect();
+            let total: i64 = from
+                .iter()
+                .map(|f| attempts.get(f).copied().unwrap_or(0))
+                .sum();
+            if from.is_empty() || total < RELATION_PROPOSAL_MIN_ATTEMPTS {
+                tracing::warn!(
+                    id,
+                    total,
+                    "演化：新关系提案的引用数不足或 from 不在候选池，跳过"
+                );
+                continue;
+            }
+            let def = tianyan::common::types::RelationDef {
+                id: id.to_string(),
+                label: p.label.trim().to_string(),
+                single: p.single,
+            };
+            match tianyan::memory::learn_relations(&ctx.vfs, std::slice::from_ref(&def)).await {
+                Ok(added) if added > 0 => {
+                    let aliases: Vec<(String, String)> =
+                        from.iter().map(|f| (f.clone(), id.to_string())).collect();
+                    if let Err(e) =
+                        tianyan::memory::learn_relation_aliases(&ctx.vfs, &aliases).await
+                    {
+                        tracing::warn!(id, error = %e, "演化：新关系的候选词学别名失败");
+                    }
+                    for f in &from {
+                        if let Err(e) = tianyan::memory::clear_predicate_candidate(db, f).await {
+                            tracing::warn!(from = %f, error = %e, "演化：清理已归并的谓词候选失败");
+                        }
+                    }
+                    tracing::info!(id, from = from.len(), "演化：新关系已固化");
+                    done += 1;
+                }
+                Ok(_) => tracing::warn!(id, "演化：新关系 id 已存在或非法，跳过"),
+                Err(e) => tracing::warn!(id, error = %e, "演化：学新关系失败"),
             }
         }
         Ok(done)
@@ -1262,7 +1385,7 @@ impl EvolutionTask {
                             match tianyan::memory::resolve_relation(&f.predicate) {
                                 Some(rel) => Some(tianyan::memory::NewFact {
                                     subject: f.subject.clone(),
-                                    predicate: rel.id().to_string(),
+                                    predicate: rel.id,
                                     object: f.object.clone(),
                                 }),
                                 None => {
@@ -2526,8 +2649,8 @@ mod tests {
         assert_eq!(n, 2, "一条学别名 + 一条 drop；不在池里的跳过");
 
         assert_eq!(
-            tianyan::memory::resolve_relation("随便写写"),
-            Some(tianyan::common::types::MemoryRelation::Constraint),
+            tianyan::memory::resolve_relation("随便写写").map(|r| r.id),
+            Some("constraint".to_string()),
             "别名已学（缓存立即生效）"
         );
         let left = tianyan::memory::list_predicate_candidates(&db, 10)
@@ -2542,6 +2665,71 @@ mod tests {
         assert!(body.contains("随便写写"), "{body}");
 
         tianyan::memory::clear_dynamic_aliases();
+    }
+
+    /// 记忆本体 v0 第六批：`relation_proposals` 把候选池里的词立为新关系（写 VFS + 学别名 + 清候选）；
+    /// 引用数不足（attempts 合计 < 3）或 from 不在候选池 → 跳过。
+    #[tokio::test]
+    async fn test_apply_relation_proposals_learns_new_relation() {
+        let vfs = Arc::new(MockVfs::new());
+        let db = tianyan::db::Database::open_in_memory().unwrap();
+        db.init_schemas().await.unwrap();
+        let ctx = make_context_with_config(
+            vfs.clone() as Arc<dyn VirtualFileSystem>,
+            tianyan::config::TianyanConfig::default(),
+        )
+        .with_db(db.clone());
+        let task = new_task();
+
+        // 两条候选：痛点词 attempts=3（够门槛）；偶发词 attempts=1（不够）
+        for _ in 0..3 {
+            tianyan::memory::record_predicate_candidate(&db, "痛点词", Some("用户｜甲"))
+                .await
+                .unwrap();
+        }
+        tianyan::memory::record_predicate_candidate(&db, "偶发词", Some("用户｜乙"))
+            .await
+            .unwrap();
+
+        let proposals = vec![
+            RelationProposal {
+                id: "pain_point".to_string(),
+                label: "痛点".to_string(),
+                single: false,
+                reason: "反复出现的痛点".to_string(),
+                from: vec!["痛点词".to_string()],
+            },
+            RelationProposal {
+                id: "rare_rel".to_string(),
+                label: "偶发".to_string(),
+                single: false,
+                reason: "引用数不足".to_string(),
+                from: vec!["偶发词".to_string()],
+            },
+        ];
+        let n = task
+            .apply_relation_proposals(&ctx, &proposals)
+            .await
+            .unwrap();
+        assert_eq!(n, 1, "只固化引用数够的那条");
+
+        assert_eq!(
+            tianyan::memory::resolve_relation("痛点词").map(|r| r.id),
+            Some("pain_point".to_string()),
+            "候选词成为新关系的别名"
+        );
+        assert!(tianyan::memory::relation_by_id("pain_point").is_some());
+        assert!(
+            tianyan::memory::relation_by_id("rare_rel").is_none(),
+            "未达门槛的不固化"
+        );
+        let left = tianyan::memory::list_predicate_candidates(&db, 10)
+            .await
+            .unwrap();
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_eq!(left[0].predicate, "偶发词");
+
+        tianyan::memory::clear_dynamic_ontology();
     }
 
     // ── 真实后端（SqliteBackend）集成验证 ────────────────────────────
@@ -3195,6 +3383,7 @@ mod tests {
             roles: Vec::new(),
             deletions: Vec::new(),
             predicate_merges: Vec::new(),
+            relation_proposals: Vec::new(),
             summary: "test".to_string(),
         };
         let outcome = task.apply_plan(&ctx, &plan, &[]).await.unwrap();

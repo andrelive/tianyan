@@ -57,9 +57,10 @@
 
 **词表外的词不进入断言层**：写入时未命中词表 id 的谓词 → 候选池（不是自动接受）。
 归并的产物是**别名映射**（别名 → canonical id），原词保留可追溯。
-**别名可生长（v0 第五批）**：演化任务每日审阅候选池，把可归的词学成**动态别名**
-（`tianyan://agent/ontology/aliases`，JSON `{"别名": "relation_id"}`）；写入侧统一入口
-`resolve_relation` 先静态 16 关系、再动态别名。
+**词表可生长（v0 第五/六批）**：演化任务每日审阅候选池——可归的词学成**动态别名**
+（`tianyan://agent/ontology/aliases`，JSON `{"别名": "relation_id"}`）；确实归不进 16 关系的
+提**新关系**（`tianyan://agent/ontology/relations`，预算 32 条、引用数 ≥ 3）。写入侧统一入口
+`resolve_relation` 依次解析：内置 16（id / 别名）→ 动态关系（id / label）→ 动态别名。
 
 ---
 
@@ -143,8 +144,6 @@ embed-only 命中抽样有明显误判（「需要添加」→location、「岗�
 
 ## 6. 未实施
 
-- 16 个关系 id 仍是代码常量（`MemoryRelation`，`Copy` enum）——**别名**已数据化（§7 第五批），
-  **新关系提案**（新 id 生效）未做：要改造 enum 为运行时表；
 - 实体约束（`subject` 必须是 `vfs_entities` id）与时间（`valid_from`）未做；
 - embedding 对照已做（见 §4.1）。
 
@@ -217,3 +216,21 @@ embed-only 命中抽样有明显误判（「需要添加」→location、「岗�
 - 启动：`AppState::spawn_fact_predicate_normalize` 先 `reload_relation_aliases`。
 - 尚未：**新关系提案**（16 个 id 仍是代码常量，`MemoryRelation` 是 `Copy` enum，
   新增动态关系要改造 enum → 运行时表）。
+
+### 2026-12-23：新关系提案——动态关系（v0 第六批）
+
+- `core/src/common/types/memory.rs`：`RelationDef { id, label, single }`——运行时关系视图；
+  `MemoryRelation::def()` 把内置 16 转成它（enum 不动）。
+- `core/src/memory/ontology.rs`：动态关系的 VFS 数据 `tianyan://agent/ontology/relations`
+  （JSON `[{"id","label","single"}]`）+ 缓存；`MAX_DYNAMIC_RELATIONS = 32`；
+  - `resolve_relation` 返回 `RelationDef`：内置（id / 别名）→ 动态关系（id 或中文 label）
+    → 动态别名；
+  - `relation_by_id` / `all_relations` / `all_relation_ids`（`normalize` 的 `IN` 列表与
+    `violating_topics` 的 multi ids 都改用动态全集）；
+  - `learn_relations`（id 必须 snake_case、不与内置冲突；超预算整批拒绝）；
+  - `reload_ontology`（启动：动态关系 → 动态别名）。
+- 演化协议：`EvolutionPlan.relation_proposals`（`{id, label, single, reason, from[]}`）——
+  `from` 必须在候选池且合计 `attempts ≥ 3`（引用数门槛）；`apply_relation_proposals`
+  学新关系 + 把 `from` 学成别名 + 清候选。
+- 类型变动：`normalize::classify` 从 `Option<&'static str>` → `Option<String>`
+  （动态关系 id 不再能是 `'static`）。

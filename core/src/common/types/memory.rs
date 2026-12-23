@@ -263,6 +263,31 @@ impl MemoryRelation {
             Self::Alias => &["别名", "又称"],
         }
     }
+
+    /// 转成运行时关系视图（内置 16 个的 [`RelationDef`]）。
+    pub fn def(self) -> RelationDef {
+        RelationDef {
+            id: self.id().to_string(),
+            label: self.label().to_string(),
+            single: self.is_single(),
+        }
+    }
+}
+
+/// 一条关系定义（内置 16 个之一，或演化学来的动态关系）。
+///
+/// 与 [`MemoryRelation`]（内置 16 个的静态枚举）分工：`RelationDef` 是**运行时**
+/// 的关系视图（词表 id + 中文标签 + 基数），[`MemoryRelation::def`] 把内置关系转成它；
+/// 动态关系（`tianyan://agent/ontology/relations`）也以同一形状表示。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelationDef {
+    /// 稳定 id（落库 predicate 与协议用；snake_case）。
+    pub id: String,
+    /// 中文标签（正文事实块展示用）。
+    pub label: String,
+    /// 单值关系：同 `(subject, 关系)` 只允许一条 `active` 断言。
+    #[serde(default)]
+    pub single: bool,
 }
 
 /// 长期记忆系统中的记忆条目。

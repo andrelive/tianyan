@@ -12,7 +12,7 @@
 //! - **类别白名单**：只收 `preference` / `fact` / `decision`——`case` / `pattern`
 //!   等类别仍由演化任务产出，避免模型把会话里的偶发事件刷成「成功案例」；
 //! - **关系词表（本体 v0）**：`facts[].predicate` 必须是 16 个受控关系之一的 id
-//!   或中文别名（[`MemoryRelation::resolve`]），否则 `invalid_input` 拒收；写入时
+//!   或中文别名（[`crate::memory::resolve_relation`]），否则 `invalid_input` 拒收；写入时
 //!   归一为规范 id；
 //! - **同主题不新建**：先查 `FactsRepo::topic_owner`（**单值关系**的首条事实
 //!   `(subject, relation)`——ADR-062 §2.4 的主题键），命中即改写该条目
@@ -34,7 +34,7 @@ use rusqlite::OptionalExtension;
 use crate::agent::tool_context::ToolContext;
 use crate::agent::tool_params::RememberParams;
 use crate::common::error::TianyanError;
-use crate::common::types::{sanitize_slug, MemoryCategory, MemoryRelation, TianyanUri};
+use crate::common::types::{sanitize_slug, MemoryCategory, TianyanUri};
 use crate::db::{Database, FactsRepo};
 use crate::memory::{MemoryDraft, MemoryWriter, NewFact};
 use crate::vfs::VirtualFileSystem;
@@ -98,12 +98,12 @@ impl ToolContext {
                 return Err(TianyanError::invalid_input(format!(
                     "remember: facts[{i}] 的 predicate `{predicate}` 不在关系词表里；\
                      可用：{}",
-                    MemoryRelation::ids_csv()
+                    crate::memory::all_relation_ids().join(" / ")
                 )));
             };
             facts.push(NewFact {
                 subject: subject.to_string(),
-                predicate: relation.id().to_string(),
+                predicate: relation.id,
                 object: object.to_string(),
             });
         }
@@ -142,7 +142,7 @@ impl ToolContext {
         // 单活值」语义，跳过主题键这一路，只按 topic 列判同主题。
         let first = &facts[0];
         let single_valued = crate::memory::resolve_relation(&first.predicate)
-            .map(MemoryRelation::is_single)
+            .map(|d| d.single)
             .unwrap_or(false);
         let mut owner = if single_valued {
             facts_repo

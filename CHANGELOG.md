@@ -8,6 +8,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **新关系提案：动态关系（记忆本体 v0 第六批）**：`RelationDef { id, label, single }`
+  （`core/src/common/types/memory.rs`，`MemoryRelation::def()`）；`core/src/memory/ontology.rs`
+  新增动态关系数据 `tianyan://agent/ontology/relations`（JSON）+ 缓存，
+  `MAX_DYNAMIC_RELATIONS = 32`；`resolve_relation` 返回 `RelationDef`（内置 → 动态关系
+  id / label → 动态别名）；`relation_by_id` / `all_relations`（normalize 的 `IN` 列表与
+  `violating_topics` 用动态全集）；演化输出 `relation_proposals`（`from` 在候选池且
+  attempts 合计 ≥ 3）→ `apply_relation_proposals` 学新关系 + 学别名 + 清候选；
+  启动 `reload_ontology`（关系 → 别名）。
 - **词表自长：动态别名（记忆本体 v0 第五批）**：`core/src/memory/ontology.rs`——
   动态别名的 VFS 数据 `tianyan://agent/ontology/aliases`（JSON `{"别名":"relation_id"}`）+
   进程内缓存；`resolve_relation`（静态 16 关系 → 动态别名）替换写入侧 6 个

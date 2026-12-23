@@ -13,7 +13,6 @@ use std::sync::Arc;
 use rusqlite::{params, OptionalExtension};
 
 use crate::common::error::TianyanError;
-use crate::common::types::MemoryRelation;
 use crate::db::Database;
 
 /// 置信度比较的容差。
@@ -153,7 +152,7 @@ impl FactsRepo {
         //     同 object 的活值已存在 → 刷新置信度；否则直接落 active。
         //     词表外的谓词（存量 / 测试）按旧的单值语义处理（`unwrap_or(true)`）。
         let single_valued = crate::memory::resolve_relation(predicate)
-            .map(MemoryRelation::is_single)
+            .map(|d| d.single)
             .unwrap_or(true);
         if !single_valued {
             let same_object: Option<(i64, f64)> = tx
@@ -341,14 +340,14 @@ impl FactsRepo {
 
     /// 违反 I1 的主题数（同 `(subject, predicate)` 有 ≥2 条活值）。正常应恒为 0。
     ///
-    /// 只统计**单值关系**（[`MemoryRelation::is_single`]，含词表外的旧谓词）：
+    /// 只统计**单值关系**（[`crate::common::types::RelationDef::single`]，含词表外的旧谓词）：
     /// 多值关系（constraint / preference / method…）本来就允许多条活值并发（本体 v0）。
     pub async fn violating_topics(&self) -> Result<usize, TianyanError> {
         let conn = self.db.lock().await;
-        let multi_ids = MemoryRelation::ALL
+        let multi_ids = crate::memory::all_relations()
             .iter()
-            .filter(|r| !r.is_single())
-            .map(|r| format!("'{}'", r.id()))
+            .filter(|r| !r.single)
+            .map(|r| format!("'{}'", r.id))
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!(

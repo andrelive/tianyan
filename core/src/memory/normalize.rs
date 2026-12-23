@@ -1,6 +1,6 @@
 //! 事实谓词的自动归并（记忆本体 v0）。
 //!
-//! 把 `vfs_facts.predicate` 从自由文本归并到 16 个受控关系（[`MemoryRelation`]）：
+//! 把 `vfs_facts.predicate` 从自由文本归并到 16 个受控关系（[`crate::common::types::MemoryRelation`]）：
 //!
 //! 1. **分类**：`MemoryRelation`（id / 中文别名）→ [`MANUAL`]（2026-12-22 实验：top 200
 //!    谓词由模型逐条判定，含判「无」的 `None`）→ 长尾正则（[`REGEX`]）→ 未归类。
@@ -24,7 +24,6 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::common::error::{Result, TianyanError};
-use crate::common::types::MemoryRelation;
 use crate::db::Database;
 
 /// 一次归并的结果统计。
@@ -61,11 +60,11 @@ struct Row {
     state: String,
 }
 
-/// 16 个 v0 关系 id 的 SQL `IN` 列表（`'constraint','preference',…`）。
+/// 关系 id 的 SQL `IN` 列表（内置 16 + 动态关系；`'constraint','preference',…`）。
 fn v0_ids_sql() -> String {
-    MemoryRelation::ALL
+    crate::memory::all_relation_ids()
         .iter()
-        .map(|r| format!("'{}'", r.id()))
+        .map(|id| format!("'{id}'"))
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -120,7 +119,7 @@ pub async fn normalize_fact_predicates(db: &Arc<Database>) -> Result<NormalizeOu
         }
     }
 
-    let newpred: Vec<Option<&'static str>> = rows.iter().map(|r| classify(&r.predicate)).collect();
+    let newpred: Vec<Option<String>> = rows.iter().map(|r| classify(&r.predicate)).collect();
     let total = rows.len();
     let mapped = newpred.iter().filter(|x| x.is_some()).count();
     let unmapped = total - mapped;
@@ -136,7 +135,7 @@ pub async fn normalize_fact_predicates(db: &Arc<Database>) -> Result<NormalizeOu
     // 唯一索引冲突（归并后同 key 多行）→ 保留 (confidence 高, id 小)
     let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, r) in rows.iter().enumerate() {
-        if let Some(np) = newpred[i] {
+        if let Some(np) = newpred[i].as_deref() {
             let key = format!(
                 "{}\u{1}{}\u{1}{}\u{1}{}",
                 r.subject, np, r.object, r.source_uri
@@ -164,14 +163,16 @@ pub async fn normalize_fact_predicates(db: &Arc<Database>) -> Result<NormalizeOu
     let dup_set: HashSet<i64> = dup_ids.iter().copied().collect();
 
     // 单值关系多活值（归并后）→ 保留 (confidence 高, id 小) 一条 active，其余 superseded
-    let mut single_groups: HashMap<(String, &'static str), Vec<usize>> = HashMap::new();
+    let mut single_groups: HashMap<(String, String), Vec<usize>> = HashMap::new();
     for (i, r) in rows.iter().enumerate() {
-        let Some(np) = newpred[i] else { continue };
+        let Some(np) = newpred[i].as_deref() else {
+            continue;
+        };
         if r.state != "active" {
             continue;
         }
-        if !MemoryRelation::from_id(np)
-            .map(|x| x.is_single())
+        if !crate::memory::relation_by_id(np)
+            .map(|x| x.single)
             .unwrap_or(false)
         {
             continue;
@@ -180,7 +181,7 @@ pub async fn normalize_fact_predicates(db: &Arc<Database>) -> Result<NormalizeOu
             continue;
         }
         single_groups
-            .entry((r.subject.clone(), np))
+            .entry((r.subject.clone(), np.to_string()))
             .or_default()
             .push(i);
     }
@@ -203,12 +204,12 @@ pub async fn normalize_fact_predicates(db: &Arc<Database>) -> Result<NormalizeOu
         }
     }
 
-    let updates: Vec<(i64, &'static str)> = rows
+    let updates: Vec<(i64, String)> = rows
         .iter()
         .enumerate()
-        .filter(|(i, r)| matches!(newpred[*i], Some(np) if np != r.predicate.as_str()))
+        .filter(|(i, r)| matches!(newpred[*i].as_deref(), Some(np) if np != r.predicate.as_str()))
         .filter(|(_, r)| !dup_set.contains(&r.id) && !unmapped_set.contains(&r.id))
-        .map(|(i, r)| (r.id, newpred[i].unwrap_or_default()))
+        .map(|(i, r)| (r.id, newpred[i].clone().unwrap_or_default()))
         .collect();
 
     let tx = conn
@@ -228,7 +229,7 @@ pub async fn normalize_fact_predicates(db: &Arc<Database>) -> Result<NormalizeOu
     for (id, np) in &updates {
         tx.execute(
             "UPDATE vfs_facts SET predicate = ?1, updated_at = datetime('now') WHERE id = ?2",
-            (*np, *id),
+            (np.as_str(), *id),
         )
         .map_err(|e| TianyanError::Custom(format!("memory: 改写 predicate 失败：{e}")))?;
     }
@@ -253,18 +254,15 @@ pub async fn normalize_fact_predicates(db: &Arc<Database>) -> Result<NormalizeOu
     })
 }
 
-/// 分类：predicate → 规范 v0 id（`None` = 未归类）。
-fn classify(predicate: &str) -> Option<&'static str> {
-    if let Some(r) = MemoryRelation::from_id(predicate) {
-        return Some(r.id());
-    }
-    if let Some(r) = crate::memory::resolve_relation(predicate) {
-        return Some(r.id());
+/// 分类：predicate → 规范关系 id（`None` = 未归类）。
+fn classify(predicate: &str) -> Option<String> {
+    if let Some(d) = crate::memory::resolve_relation(predicate) {
+        return Some(d.id);
     }
     if let Some((_, v)) = MANUAL.iter().find(|(k, _)| *k == predicate) {
-        return *v;
+        return v.map(str::to_string);
     }
-    auto(predicate)
+    auto(predicate).map(str::to_string)
 }
 
 /// 长尾正则粗归（顺序即优先级，首命中）。
@@ -604,11 +602,15 @@ mod tests {
 
     #[test]
     fn test_classify_id_alias_manual_regex() {
-        assert_eq!(classify("constraint"), Some("constraint"), "已是 id");
-        assert_eq!(classify("要求"), Some("constraint"), "MANUAL");
+        assert_eq!(
+            classify("constraint").as_deref(),
+            Some("constraint"),
+            "已是 id"
+        );
+        assert_eq!(classify("要求").as_deref(), Some("constraint"), "MANUAL");
         assert_eq!(classify("会"), None, "MANUAL 判无必须拦住正则");
         assert_eq!(classify("问题"), None, "问题 在 MANUAL 里是 None");
-        assert_eq!(classify("偏好"), Some("preference"), "别名");
+        assert_eq!(classify("偏好").as_deref(), Some("preference"), "别名");
     }
 
     #[test]

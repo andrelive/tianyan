@@ -236,14 +236,14 @@ fn render_body(draft: &MemoryDraft) -> String {
 /// 谓词归一：词表 id / 中文别名 → 规范 id；词表外的谓词原样保留（由入口层决定拒收）。
 fn canonical_predicate(raw: &str) -> String {
     super::resolve_relation(raw)
-        .map(|r| r.id().to_string())
+        .map(|r| r.id)
         .unwrap_or_else(|| raw.trim().to_string())
 }
 
 /// 正文事实块的谓词展示：词表内给 `id（中文）`，词表外原样。
 fn display_predicate(raw: &str) -> String {
     match super::resolve_relation(raw) {
-        Some(r) => format!("{}（{}）", r.id(), r.label()),
+        Some(r) => format!("{}（{}）", r.id, r.label),
         None => raw.to_string(),
     }
 }

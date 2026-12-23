@@ -23,8 +23,10 @@ pub use candidate::{
 };
 pub use normalize::{normalize_fact_predicates, NormalizeOutcome};
 pub use ontology::{
-    aliases_uri, clear_dynamic_aliases, dynamic_alias_count, learn_relation_aliases,
-    reload_relation_aliases, resolve_relation, MAX_DYNAMIC_ALIASES,
+    aliases_uri, all_relation_ids, all_relations, clear_dynamic_aliases, clear_dynamic_ontology,
+    dynamic_alias_count, dynamic_relation_count, is_valid_relation_id, learn_relation_aliases,
+    learn_relations, relation_by_id, relations_uri, reload_dynamic_relations, reload_ontology,
+    reload_relation_aliases, resolve_relation, MAX_DYNAMIC_ALIASES, MAX_DYNAMIC_RELATIONS,
 };
 pub use reorg::{
     ArchiveCandidate, EntryKind, MemoryReorg, MergeDone, ReorgLimits, ReorgOutcome, ReorgPlan,
