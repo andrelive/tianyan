@@ -57,6 +57,9 @@
 
 **词表外的词不进入断言层**：写入时未命中词表 id 的谓词 → 候选池（不是自动接受）。
 归并的产物是**别名映射**（别名 → canonical id），原词保留可追溯。
+**别名可生长（v0 第五批）**：演化任务每日审阅候选池，把可归的词学成**动态别名**
+（`tianyan://agent/ontology/aliases`，JSON `{"别名": "relation_id"}`）；写入侧统一入口
+`resolve_relation` 先静态 16 关系、再动态别名。
 
 ---
 
@@ -131,7 +134,7 @@ embed-only 命中抽样有明显误判（「需要添加」→location、「岗�
 
 | 本体元素 | 落点 |
 |---|---|
-| 关系词表 | VFS 条目（待建，例如 `tianyan://agent/ontology/relations`） |
+| 关系词表 | 16 个关系 id：代码常量 `MemoryRelation`；动态别名：VFS 条目 `tianyan://agent/ontology/aliases`（JSON） |
 | 实体 | `vfs_entities` / `vfs_entry_entities`（已有） |
 | 断言 | `vfs_facts`（subject / predicate / object / confidence / state / superseded_by / source_uri） |
 | 笔记 | `vfs_entries` 正文（不变） |
@@ -140,8 +143,8 @@ embed-only 命中抽样有明显误判（「需要添加」→location、「岗�
 
 ## 6. 未实施
 
-- 词表未落 VFS（代码常量 `MemoryRelation` 是当前唯一来源；候选池已能记录，但**还不能自动改词表**）；
-- 候选池只记录 + 在演化材料里列出（§7 第四批）——「归并到 16 关系 / 提案新关系」的落地没做；
+- 16 个关系 id 仍是代码常量（`MemoryRelation`，`Copy` enum）——**别名**已数据化（§7 第五批），
+  **新关系提案**（新 id 生效）未做：要改造 enum 为运行时表；
 - 实体约束（`subject` 必须是 `vfs_entities` id）与时间（`valid_from`）未做；
 - embedding 对照已做（见 §4.1）。
 
@@ -196,3 +199,21 @@ embed-only 命中抽样有明显误判（「需要添加」→location、「岗�
 - 演化材料：`collect_ontology_candidates` 把候选池 top-20 附在【知识状态】之后
   （【本体候选·词表外谓词】）。
 - 尚未：候选池的**消费**（演化任务把候选归到 16 关系 / 提案新关系 → 写回词表）。
+
+### 2026-12-23：词表自长——动态别名（v0 第五批）
+
+- `core/src/memory/ontology.rs`：动态别名的 VFS 数据（`tianyan://agent/ontology/aliases`，
+  JSON `{"别名": "relation_id"}`）与进程内缓存（`OnceLock<RwLock<HashMap<_, MemoryRelation>>>`）。
+  - `resolve_relation(raw)`：静态 16 关系（id / 内置别名）→ 动态别名；写入侧 6 个调用点
+    统一切到这里（`remember` / `FactsRepo::put` / `MemoryWriter` / `normalize` /
+    演化任务 facts 归一 / `remember` 的单值判定）；
+  - `reload_relation_aliases(vfs)`：从 VFS 条目加载（服务启动时调用；空条目 = 无别名）；
+  - `learn_relation_aliases(vfs, merges)`：读 → 合并 → 写回 → 刷缓存；预算
+    `MAX_DYNAMIC_ALIASES = 200`，超出整批拒绝（`invalid_input`）。
+- 演化协议：`EvolutionPlan.predicate_merges`（`{from, to, reason}`）——`to` = 16 关系 id
+  （学成别名）或 `drop`（丢弃，只清候选）；`from` 必须在候选池里（防模型凭空造别名）。
+  `apply_predicate_merges` 落实并清候选。
+- 演化材料：【本体候选·词表外谓词】段补协议说明；JSON 模板与写前原则各加一条。
+- 启动：`AppState::spawn_fact_predicate_normalize` 先 `reload_relation_aliases`。
+- 尚未：**新关系提案**（16 个 id 仍是代码常量，`MemoryRelation` 是 `Copy` enum，
+  新增动态关系要改造 enum → 运行时表）。

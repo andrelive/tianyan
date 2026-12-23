@@ -83,7 +83,7 @@ impl ToolContext {
                     "remember: facts[{i}] 的 subject / predicate / object 不能为空"
                 )));
             }
-            let Some(relation) = MemoryRelation::resolve(predicate) else {
+            let Some(relation) = crate::memory::resolve_relation(predicate) else {
                 // 词表外谓词 → 候选池（记忆本体 v0 第四批）：不丢，留给每日演化审阅
                 // （归到现有 16 个关系之一 / 提案新关系）。记录 best-effort，不改变拒收。
                 if let Some(db) = self.database.as_ref() {
@@ -141,7 +141,7 @@ impl ToolContext {
         // 多值关系（本体 v0：constraint / preference / …）没有「同（subject, 关系）
         // 单活值」语义，跳过主题键这一路，只按 topic 列判同主题。
         let first = &facts[0];
-        let single_valued = MemoryRelation::resolve(&first.predicate)
+        let single_valued = crate::memory::resolve_relation(&first.predicate)
             .map(MemoryRelation::is_single)
             .unwrap_or(false);
         let mut owner = if single_valued {

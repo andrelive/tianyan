@@ -258,7 +258,7 @@ fn classify(predicate: &str) -> Option<&'static str> {
     if let Some(r) = MemoryRelation::from_id(predicate) {
         return Some(r.id());
     }
-    if let Some(r) = MemoryRelation::resolve(predicate) {
+    if let Some(r) = crate::memory::resolve_relation(predicate) {
         return Some(r.id());
     }
     if let Some((_, v)) = MANUAL.iter().find(|(k, _)| *k == predicate) {

@@ -1213,6 +1213,14 @@ impl AppState {
                 return;
             };
             let db = state.database();
+            // 记忆本体 v0 第五批：从 VFS 加载动态别名（`tianyan://agent/ontology/aliases`），
+            // 让写入侧 `resolve_relation` 认之前学到的词（空条目 = 无别名）。
+            let vfs: Arc<dyn tianyan::vfs::VirtualFileSystem> = state.vfs();
+            match tianyan::memory::reload_relation_aliases(&vfs).await {
+                Ok(n) if n > 0 => tracing::info!(aliases = n, "动态关系别名已加载（记忆本体 v0）"),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e, "动态关系别名加载失败（按无别名启动）"),
+            }
             match tianyan::memory::normalize_fact_predicates(&db).await {
                 Ok(outcome) if outcome.changed() => tracing::info!(
                     total = outcome.total,

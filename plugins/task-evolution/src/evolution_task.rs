@@ -237,8 +237,23 @@ struct EvolutionPlan {
     roles: Vec<RolePlan>,
     #[serde(default)]
     deletions: Vec<DeletionPlan>,
+    /// 谓词归并（记忆本体 v0 第五批）：候选池里词表外的词 → 归到 16 关系之一
+    /// （学成别名，写进 `tianyan://agent/ontology/aliases`）或 `"drop"`（丢弃）。
+    #[serde(default)]
+    predicate_merges: Vec<PredicateMerge>,
     #[serde(default)]
     summary: String,
+}
+
+/// 谓词归并项（记忆本体 v0 第五批）。
+#[derive(Debug, Clone, serde::Deserialize)]
+struct PredicateMerge {
+    /// 候选池里的原词（词表外）。
+    from: String,
+    /// 目标：16 个关系 id 之一，或 `"drop"`。
+    to: String,
+    #[serde(default)]
+    reason: String,
 }
 
 /// 自演化任务（ADR-017：每日演化综述 + 记账提交）。
@@ -353,6 +368,7 @@ impl EvolutionTask {
                     rules: Vec::new(),
                     roles: Vec::new(),
                     deletions: Vec::new(),
+                    predicate_merges: Vec::new(),
                     summary: first_line_truncated(&plan_text),
                 }
             }
@@ -867,7 +883,7 @@ impl EvolutionTask {
         match tianyan::memory::list_predicate_candidates(db, 20).await {
             Ok(list) if !list.is_empty() => {
                 let mut out = String::from(
-                    "\n【本体候选·词表外谓词】（写入侧因不在 16 个受控关系里被拒收，attempts = 次数）\n",
+                    "\n【本体候选·词表外谓词】（写入侧因不在 16 个受控关系里被拒收，attempts = 次数）\n可归到 16 关系之一 → 在 predicate_merges 里写 {\"from\": 原词, \"to\": 关系 id}；无意义 → \"to\": \"drop\"\n",
                 );
                 for c in &list {
                     out.push_str(&format!(
@@ -975,6 +991,7 @@ impl EvolutionTask {
   "rules": [{{"action": "add", "id": "英文 kebab-case 语义短名（必填）", "abstract": "**触发场景 → 动作**（例：apply_patch 连续两次定位失败 → 停止重试，改用唯一短锚点 apply_edit）", "content": "规则详情（证据 + 做法）"}}],
   "roles": [{{"action": "create|retire", "id": "role-name", "system_prompt": "...", "tools": ["..."]}}],
   "deletions": [{{"kind": "memory|skill|rule", "id": "...", "reason": "删除证据"}}],
+  "predicate_merges": [{{"from": "【本体候选】里的原词", "to": "16 关系 id 之一，或 drop", "reason": "..."}}],
   "summary": "一句话总结本期变更"
 }}
 
@@ -1011,6 +1028,11 @@ impl EvolutionTask {
   合计 12.5K 字符（≈6.6K tokens，占固定前缀四成），而其中被用过的只有 28 条。
   展开说明、步骤、反模式、**全部适用场景**都写进 `content`（L2 正文），那里按需加载
   才付成本。正例：`排查 bug / 改动没生效：先造红得起来的反馈回路再谈假设（来源: evolution）`；
+- **【本体候选·词表外谓词】（若材料里有这一节）**：逐条判断——能归到现有 16 个
+  关系之一的写进 `predicate_merges`（`{{"from": "原词", "to": "关系 id", "reason": "..."}}`，
+  学成别名后写入侧以后就认这个词）；判定无意义（名词短语 / 一次性描述）的用
+  `"to": "drop"`。没写的候选继续留在池里（下期还会出现）。`from` 只能取
+  【本体候选】里列出的原词。
 - 不确定的内容宁可少写，不要污染注册表。
 "#,
             last = last,
@@ -1095,7 +1117,87 @@ impl EvolutionTask {
                 Err(e) => tracing::warn!(id = %d.id, error = %e, "删除应用失败"),
             }
         }
+        // 谓词归并（记忆本体 v0 第五批）：候选池 → 16 关系别名 / 丢弃。
+        match self
+            .apply_predicate_merges(ctx, &plan.predicate_merges)
+            .await
+        {
+            Ok(n) => applied += n,
+            Err(e) => tracing::warn!(error = %e, "谓词归并应用失败"),
+        }
         Ok(PlanApplied { applied, revived })
+    }
+
+    /// 应用谓词归并（记忆本体 v0 第五批）：候选池里词表外的词 → 归到 16 关系之一（学别名）
+    /// 或丢弃（`to = "drop"`）。
+    ///
+    /// 硬约束：`from` 必须在候选池里——防模型凭空造别名，把词表外自由词塞进词表绕过写入闸门；
+    /// `to` 必须是 16 关系 id 或 `drop`。学到的别名写进 `tianyan://agent/ontology/aliases`
+    /// （[`tianyan::memory::learn_relation_aliases`] 同时刷新进程内缓存），
+    /// 此后 [`tianyan::memory::resolve_relation`] 即认。
+    async fn apply_predicate_merges(
+        &self,
+        ctx: &TaskContext,
+        merges: &[PredicateMerge],
+    ) -> Result<usize> {
+        if merges.is_empty() {
+            return Ok(0);
+        }
+        let Some(db) = ctx.db.as_ref() else {
+            return Ok(0);
+        };
+        let pool: std::collections::HashSet<String> =
+            match tianyan::memory::list_predicate_candidates(db, 100).await {
+                Ok(list) => list.into_iter().map(|c| c.predicate).collect(),
+                Err(e) => {
+                    tracing::warn!(error = %e, "演化：读取谓词候选池失败，跳过 predicate_merges");
+                    return Ok(0);
+                }
+            };
+        let mut to_learn: Vec<(String, tianyan::common::types::MemoryRelation)> = Vec::new();
+        let mut done = 0usize;
+        for m in merges {
+            let from = m.from.trim();
+            if from.is_empty() {
+                continue;
+            }
+            tracing::debug!(from, to = %m.to, reason = %m.reason, "演化：谓词归并项");
+            if !pool.contains(from) {
+                tracing::warn!(from, "演化：predicate_merges 的 from 不在候选池，跳过");
+                continue;
+            }
+            if m.to.trim() == "drop" {
+                match tianyan::memory::clear_predicate_candidate(db, from).await {
+                    Ok(_) => done += 1,
+                    Err(e) => tracing::warn!(from, error = %e, "演化：清理谓词候选失败"),
+                }
+                continue;
+            }
+            let Some(relation) = tianyan::common::types::MemoryRelation::from_id(m.to.trim())
+            else {
+                tracing::warn!(
+                    from,
+                    to = %m.to,
+                    "演化：predicate_merges 的 to 不是 16 关系 id（或 drop），跳过"
+                );
+                continue;
+            };
+            to_learn.push((from.to_string(), relation));
+        }
+        if !to_learn.is_empty() {
+            match tianyan::memory::learn_relation_aliases(&ctx.vfs, &to_learn).await {
+                Ok(_) => {
+                    for (from, _) in &to_learn {
+                        if let Err(e) = tianyan::memory::clear_predicate_candidate(db, from).await {
+                            tracing::warn!(from, error = %e, "演化：清理已归并的谓词候选失败");
+                        }
+                    }
+                    done += to_learn.len();
+                }
+                Err(e) => tracing::warn!(error = %e, "演化：学谓词别名失败（候选保留）"),
+            }
+        }
+        Ok(done)
     }
 
     /// 应用记忆新增（写入 VFS memory 命名空间 + L0 摘要）。
@@ -1157,7 +1259,7 @@ impl EvolutionTask {
                         .facts
                         .iter()
                         .filter_map(|f| {
-                            match tianyan::common::types::MemoryRelation::resolve(&f.predicate) {
+                            match tianyan::memory::resolve_relation(&f.predicate) {
                                 Some(rel) => Some(tianyan::memory::NewFact {
                                     subject: f.subject.clone(),
                                     predicate: rel.id().to_string(),
@@ -2382,6 +2484,66 @@ mod tests {
         assert_eq!(facts[0].state, tianyan::db::FactState::Active);
     }
 
+    /// 记忆本体 v0 第五批：`predicate_merges` 把候选池里的词学成别名（VFS 数据）并清候选；
+    /// `drop` 只清候选；`from` 不在候选池 → 跳过（防凭空造别名）。
+    #[tokio::test]
+    async fn test_apply_predicate_merges_learns_alias_or_drops() {
+        let vfs = Arc::new(MockVfs::new());
+        let db = tianyan::db::Database::open_in_memory().unwrap();
+        db.init_schemas().await.unwrap();
+        let ctx = make_context_with_config(
+            vfs.clone() as Arc<dyn VirtualFileSystem>,
+            tianyan::config::TianyanConfig::default(),
+        )
+        .with_db(db.clone());
+        let task = new_task();
+
+        tianyan::memory::record_predicate_candidate(&db, "随便写写", Some("用户｜甲"))
+            .await
+            .unwrap();
+        tianyan::memory::record_predicate_candidate(&db, "没意义", Some("用户｜乙"))
+            .await
+            .unwrap();
+
+        let merges = vec![
+            PredicateMerge {
+                from: "随便写写".to_string(),
+                to: "constraint".to_string(),
+                reason: "归到约束".to_string(),
+            },
+            PredicateMerge {
+                from: "没意义".to_string(),
+                to: "drop".to_string(),
+                reason: String::new(),
+            },
+            PredicateMerge {
+                from: "不在池里".to_string(),
+                to: "method".to_string(),
+                reason: String::new(),
+            },
+        ];
+        let n = task.apply_predicate_merges(&ctx, &merges).await.unwrap();
+        assert_eq!(n, 2, "一条学别名 + 一条 drop；不在池里的跳过");
+
+        assert_eq!(
+            tianyan::memory::resolve_relation("随便写写"),
+            Some(tianyan::common::types::MemoryRelation::Constraint),
+            "别名已学（缓存立即生效）"
+        );
+        let left = tianyan::memory::list_predicate_candidates(&db, 10)
+            .await
+            .unwrap();
+        assert!(left.is_empty(), "两条候选都已清：{left:?}");
+        assert_eq!(tianyan::memory::resolve_relation("不在池里"), None);
+        let body = vfs
+            .read_content(&tianyan::memory::aliases_uri(), ContentLevel::Detail)
+            .await
+            .unwrap();
+        assert!(body.contains("随便写写"), "{body}");
+
+        tianyan::memory::clear_dynamic_aliases();
+    }
+
     // ── 真实后端（SqliteBackend）集成验证 ────────────────────────────
     // find_entry 缺陷的教训：旧测试以"目录形态"Mock 条目掩盖了与生产
     // 数据形态（文件条目）的差异。以下测试在真实存储后端上锁定删除/合并链。
@@ -3032,6 +3194,7 @@ mod tests {
             rules: Vec::new(),
             roles: Vec::new(),
             deletions: Vec::new(),
+            predicate_merges: Vec::new(),
             summary: "test".to_string(),
         };
         let outcome = task.apply_plan(&ctx, &plan, &[]).await.unwrap();

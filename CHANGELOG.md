@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **词表自长：动态别名（记忆本体 v0 第五批）**：`core/src/memory/ontology.rs`——
+  动态别名的 VFS 数据 `tianyan://agent/ontology/aliases`（JSON `{"别名":"relation_id"}`）+
+  进程内缓存；`resolve_relation`（静态 16 关系 → 动态别名）替换写入侧 6 个
+  `MemoryRelation::resolve` 调用点（remember / FactsRepo::put / MemoryWriter / normalize /
+  演化 facts）。演化输出新增 `predicate_merges`（`from` 必须在候选池，`to` = 16 关系 id
+  或 `drop`）→ `apply_predicate_merges` 学别名并清候选；预算 `MAX_DYNAMIC_ALIASES = 200`
+  （超出整批拒绝）。服务启动先 `reload_relation_aliases`。
 - **词表外谓词候选池（记忆本体 v0 第四批）**：新表 `fact_predicate_candidates`
   （predicate / attempts / first_seen / last_seen / sample）+ `core/src/memory/candidate.rs`
   （`record_predicate_candidate` / `list_predicate_candidates` / `clear_predicate_candidate`）。

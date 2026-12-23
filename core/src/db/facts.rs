@@ -152,7 +152,7 @@ impl FactsRepo {
         //     同一 (subject, 关系) 允许多条活值（如「用户｜constraint」的 18 条约束）。
         //     同 object 的活值已存在 → 刷新置信度；否则直接落 active。
         //     词表外的谓词（存量 / 测试）按旧的单值语义处理（`unwrap_or(true)`）。
-        let single_valued = MemoryRelation::resolve(predicate)
+        let single_valued = crate::memory::resolve_relation(predicate)
             .map(MemoryRelation::is_single)
             .unwrap_or(true);
         if !single_valued {

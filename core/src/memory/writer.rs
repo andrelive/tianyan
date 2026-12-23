@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use crate::common::error::Result;
-use crate::common::types::{MemoryCategory, MemoryRelation, TianyanUri};
+use crate::common::types::{MemoryCategory, TianyanUri};
 use crate::db::{FactsRepo, PutOutcome};
 use crate::vfs::VirtualFileSystem;
 
@@ -23,7 +23,7 @@ use crate::vfs::VirtualFileSystem;
 /// `object` 是值。三者的归一化口径由调用方保证：本模块不做别名传播与向量聚类
 /// （与 ADR-059 的实体消解取舍一致，宁可漏合并，不错误合并）。
 ///
-/// `predicate` 取记忆本体 v0 的关系 id 或中文别名（[`MemoryRelation::resolve`]）：
+/// `predicate` 取记忆本体 v0 的关系 id 或中文别名（见 [`super::resolve_relation`]）：
 /// 写入时归一为规范 id；词表外的谓词原样保留（入口侧——`remember` / 演化任务——
 /// 负责拒收）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -235,14 +235,14 @@ fn render_body(draft: &MemoryDraft) -> String {
 
 /// 谓词归一：词表 id / 中文别名 → 规范 id；词表外的谓词原样保留（由入口层决定拒收）。
 fn canonical_predicate(raw: &str) -> String {
-    MemoryRelation::resolve(raw)
+    super::resolve_relation(raw)
         .map(|r| r.id().to_string())
         .unwrap_or_else(|| raw.trim().to_string())
 }
 
 /// 正文事实块的谓词展示：词表内给 `id（中文）`，词表外原样。
 fn display_predicate(raw: &str) -> String {
-    match MemoryRelation::resolve(raw) {
+    match super::resolve_relation(raw) {
         Some(r) => format!("{}（{}）", r.id(), r.label()),
         None => raw.to_string(),
     }

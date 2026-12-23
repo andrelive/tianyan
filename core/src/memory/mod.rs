@@ -12,6 +12,7 @@
 
 pub mod candidate;
 pub mod normalize;
+pub mod ontology;
 pub mod reorg;
 pub mod review;
 pub mod writer;
@@ -21,6 +22,10 @@ pub use candidate::{
     PredicateCandidate,
 };
 pub use normalize::{normalize_fact_predicates, NormalizeOutcome};
+pub use ontology::{
+    aliases_uri, clear_dynamic_aliases, dynamic_alias_count, learn_relation_aliases,
+    reload_relation_aliases, resolve_relation, MAX_DYNAMIC_ALIASES,
+};
 pub use reorg::{
     ArchiveCandidate, EntryKind, MemoryReorg, MergeDone, ReorgLimits, ReorgOutcome, ReorgPlan,
     RuleFamilyGroup, TopicGroup, DAILY_CHANGE_LIMIT,
