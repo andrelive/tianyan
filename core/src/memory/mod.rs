@@ -10,10 +10,12 @@
 //! [`FactsRepo`] 写（`vfs_facts` 是派生索引，可直接用共享的 `Database` 连接）。
 //! 两条路在同一个函数里合成一次写入，调用方不需要知道这个分工。
 
+pub mod normalize;
 pub mod reorg;
 pub mod review;
 pub mod writer;
 
+pub use normalize::{normalize_fact_predicates, NormalizeOutcome};
 pub use reorg::{
     ArchiveCandidate, EntryKind, MemoryReorg, MergeDone, ReorgLimits, ReorgOutcome, ReorgPlan,
     RuleFamilyGroup, TopicGroup, DAILY_CHANGE_LIMIT,

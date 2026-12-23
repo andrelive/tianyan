@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **存量事实谓词自动归并（记忆本体 v0 第三批）**：`core/src/memory/normalize.rs` 的
+  `normalize_fact_predicates(db)`（幂等、单事务）把 `vfs_facts.predicate` 从自由文本归到
+  16 个受控关系（`MemoryRelation` id/别名 → `MANUAL` top-200 模型判定 → 长尾正则）；
+  未归类行删除；归并后唯一索引冲突 / 单值关系多活值按 `(confidence, id)` 收敛。两个
+  自动触发点：服务启动 `AppState::spawn_fact_predicate_normalize`（历史用户升级零操作）
+  与每日演化任务 `collect_reorg_plan`（兜底）。真库 dry-run：3,898 行 → 可归 2,863（73.4%）
+  / 未归 1,035（26.6%）。
 - **对话内即时写入记忆的工具 `remember`（ADR-062 §9 遗留的「即时工具」）**：模型在会话
   中调用 `remember(category, topic, content, facts[], basis?, importance?, id?)`，写入走
   `MemoryWriter` 唯一契约（正文 + L0 摘要 + 结构化事实 + 立即重建向量），写完即可被
@@ -19,6 +26,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `inferred` → 0.4；`source = "session"`。装配：`ToolContext.database` +
   `ToolRegistry::with_database`（`AgentBuilder` 与 `with_background_task_db` 同点注入
   同一 `Database`）。测试：`core/src/agent/tool_registry/memory_ops_tests.rs`。
+
+### Changed
+- **摘要任务停止抽 facts（记忆本体 v0 第二批）**：`SummaryEngine::generate_structured`
+  不再产 `facts`（`StructuredSummary.facts` / `ExtractedFact` 删除，旧输出的 facts
+  被 serde 忽略）；`StorageBackend::replace_structure(uri, entities, facts)` →
+  `replace_entities(uri, entities)`——只替换 `vfs_entry_entities`，不再
+  `DELETE FROM vfs_facts` / 插入 facts（此前每轮摘要都会把 writer 写的词表断言冲掉）。
+  事实（断言）只来自写入者：`remember` / 演化任务。
+- **记忆本体 v0：写入侧改用 16 个受控关系（词表内选）**：新增 `MemoryRelation`
+  （`core/src/common/types/memory.rs`：16 个关系 id + 中文标签 + 单值/多值 + 别名归一
+  `resolve`）。`remember` 的 `facts[].predicate` 必须是关系 id 或中文别名，否则
+  `invalid_input` 拒收（错误信息列出 16 个 id）；`MemoryWriter::write` 把谓词归一为
+  规范 id、正文事实块显示 `id（中文）`；演化任务的 `facts` 谓词词表外跳过（`warn!`），
+  提示词要求写词表 id。`FactsRepo::put` 按基数分叉：多值关系（constraint / preference /
+  …）不再走「同主题单活值」取代状态机（同 object 刷新、否则 active 并存），单值关系
+  （definition / purpose / location / source）照旧按置信度取代；`violating_topics()`
+  只统计单值关系。词表与能力问题见 `docs/architecture/memory-ontology.md`。
 
 ## [1.3.5] - 2026-12-15
 

@@ -102,3 +102,16 @@ prompt 增加第 5 条约束：**重复候选先核对再合并**（确属重复
 - `process_uri` 发现摘要已新鲜 → 走 `fill_structure_only`：读正文 → 一次调用抽实体/事实
   → 覆盖写；**抽取或写入失败不记 processed**，下一轮扫描重试；
 - 短内容（< 400 字节）直接记 processed，保住「短内容零 LLM 调用」的既有契约。
+
+## 7. 后续演进（2026-12-23）：摘要任务不再抽 facts
+
+记忆本体 v0 落地后，**事实（断言）只由写入者声明**（`remember` / 演化任务的
+`MemoryPlan.facts`，受 16 个受控关系约束，见 [memory-ontology](../memory-ontology.md)）。
+
+- `SummaryEngine::generate_structured` 不再产出 `facts`（`StructuredSummary.facts`
+  与 `ExtractedFact` 删除）；
+- `replace_structure(uri, entities, facts)` → `replace_entities(uri, entities)`：
+  只替换 `vfs_entry_entities`，**不触碰 `vfs_facts`**（此前的 `DELETE ... WHERE source_uri`
+  会把 writer 写的词表断言冲掉，置信度也被重置成 0.6 / active）。
+
+实体（`vfs_entities` / `vfs_entry_entities`）仍由摘要任务维护；事实层归写入者。

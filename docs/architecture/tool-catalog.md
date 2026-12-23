@@ -26,7 +26,7 @@
 | `list_dir` | search | 列出单层目录下的条目。目录带尾部 '/'。支持 offset/limit 分页。 |
 | `read_file` | read | 读取 UTF-8 文本文件（默认 2000 行 / 50KB，用 offset/limit 续读）；目录自动转 list_dir。不支持二进制（docx/xlsx/pdf/图片等）→ 返回 binary/format/hint，别重试（图片→view_image）。 |
 | `related` | search | 按结构关系（显式引用 / 代码路径提及）从起点扩散邻域。与 search_vfs 互补（语义 vs 引用）。返回 text（带出处）与 nodes/edges；depth 1–2，kinds/max_nodes 见参数。 |
-| `remember` | generic | 对话内即时写入一条长期记忆（正文+摘要+事实+向量）。同主题改写既有条目；只收 preference / fact / decision。 |
+| `remember` | generic | 对话内即时写入一条长期记忆（正文+摘要+事实+向量）。facts[].predicate 取关系词表 id（16 个之一）；同主题改写既有条目；只收 preference / fact / decision。 |
 | `repo_map` | code | 生成仓库结构地图（跨文件符号骨架，按引用度排序）。focus 聚焦关键字子图，path 限定子树。引用度是文本级近似，精确影响面改完跑 cargo check。 |
 | `schedule_task` | generic | 创建后台定时任务：到点在指定工作目录让智能体执行 prompt。调度用 schedule（daily/weekly/once/every，本地时间）；错过策略 missed 见参数（定点任务请显式 skip/within，避免服务重启后补跑）。 |
 | `search_vfs` | search | 语义搜索整个 VFS（知识/记忆/规则/技能，RRF 融合）。返回摘要 + URI；详情用 vfs_read 加载。找技能、规则、记忆也用它。 |

@@ -430,6 +430,18 @@ impl EvolutionTask {
         ctx: &TaskContext,
     ) -> Option<(tianyan::memory::ReorgPlan, tianyan::memory::ReorgOutcome)> {
         let db = ctx.db.as_ref()?;
+        // 记忆本体 v0：每日先做一遍谓词归并（幂等兜底；启动期已做过一次）。
+        // 历史存量与漏网的自由谓词在这里自动收进 16 个受控关系，再进重整。
+        match tianyan::memory::normalize_fact_predicates(db).await {
+            Ok(outcome) if outcome.changed() => tracing::info!(
+                deleted = outcome.deleted,
+                rewritten = outcome.rewritten,
+                superseded = outcome.superseded,
+                "演化任务：事实谓词归并完成（记忆本体 v0）"
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "演化任务：事实谓词归并失败（不影响本期）"),
+        }
         let reorg = tianyan::memory::MemoryReorg::new(db.clone());
         let plan = match reorg
             .plan(tianyan::memory::ReorgLimits::default(), chrono::Utc::now())
@@ -924,7 +936,7 @@ impl EvolutionTask {
 【输出格式】只输出以下 JSON（不要输出其他内容）。
 不要使用任何工具（如 clipboard_write）输出综述结果——最终回复文本必须直接就是 JSON：
 {{
-  "memories": [{{"action": "add", "category": "preference|decision|fact|entity|pattern|successful_case|failed_case", "id": "英文 kebab-case 语义短名（必填）", "topic": "这条记忆讲的那件事（见写前原则）", "content": "...", "importance": 0.8, "facts": [{{"subject": "稳定实体名（如 用户 / 天演 / 万变）", "predicate": "简短关系名（如 偏好输出 / 数据库选型）", "object": "值"}}]}}{merge_example}],
+  "memories": [{{"action": "add", "category": "preference|decision|fact|entity|pattern|successful_case|failed_case", "id": "英文 kebab-case 语义短名（必填）", "topic": "这条记忆讲的那件事（见写前原则）", "content": "...", "importance": 0.8, "facts": [{{"subject": "稳定实体名（如 用户 / 天演 / 万变）", "predicate": "关系词表 id（16 个之一，见写前原则）", "object": "值"}}]}}{merge_example}],
   "skills": [{{"action": "add|update", "id": "kebab-case", "name": "...", "description": "...", "content": "使用说明（Markdown）", "applicable_scenarios": ["..."]}}],
   "rules": [{{"action": "add", "id": "英文 kebab-case 语义短名（必填）", "abstract": "**触发场景 → 动作**（例：apply_patch 连续两次定位失败 → 停止重试，改用唯一短锚点 apply_edit）", "content": "规则详情（证据 + 做法）"}}],
   "roles": [{{"action": "create|retire", "id": "role-name", "system_prompt": "...", "tools": ["..."]}}],
@@ -937,10 +949,12 @@ impl EvolutionTask {
   `topic`（例如「定时任务旧实例退役」「表格输出偏好」）。重整按 `topic` 找同主题条目
   并合并；不声明或每次换说法，同一件事就会散成多条且无法自动收拢。
 - **每条记忆必须声明 `facts`（至少一条）**：`subject` 取稳定实体名（如「用户」「天演」「万变」），
-  `predicate` 取简短关系名（如「偏好输出」「数据库选型」），`object` 是值。它是「同主题单活值」
-  的判据：以后出现同 `(subject, predicate)` 的新结论时，新事实会按置信度取代旧的，
-  旧条目自动退场，而不是又写一条新记忆堆着。不声明 `facts` 的条目仍会落库，但不参与取代判定，
-  旧结论也不会退场；
+  `predicate` 必须是**关系词表 id**（16 个之一：constraint / preference / method / decision /
+  rejected / definition / purpose / cause / result / state / location / depends_on / goal /
+  source / attribute / alias；中文别名 约束 / 偏好 / 做法 / 决策 / 否决 / 定义 / 用途 / 原因 /
+  结果 / 状态 / 位置 / 依赖 / 目标 / 来源 / 属性 / 别名 亦可），`object` 是值。**词表外的谓词会被跳过**。
+  单值关系（definition / purpose / location / source）同 `(subject, predicate)` 只留一条活值
+  （新事实按置信度取代旧的）；多值关系（constraint / preference / …）可多条并存，不互相取代。
 - **`id` 是 URI 文件名，必须是英文 kebab-case 语义短名**（3-48 字符，只含 `a-z` `0-9` `-`）；
   它决定这条记忆/规则在 `tianyan://…` 下的名字，也是检索与人工浏览时唯一的可读标识。
   正例：`user-prefers-table-output`、`gnss-ztd-height-datum`、`apply-patch-context-anchoring`；
@@ -1101,13 +1115,26 @@ impl EvolutionTask {
                 category,
                 content,
                 abstract_text: first_line_truncated(&entry.content),
+                // 记忆本体 v0：谓词必须命中关系词表（id 或中文别名）→ 归一为规范 id；
+                // 词表外的谓词跳过（`warn!`）——它们属于候选池，不进断言层。
                 facts: m
                     .facts
                     .iter()
-                    .map(|f| tianyan::memory::NewFact {
-                        subject: f.subject.clone(),
-                        predicate: f.predicate.clone(),
-                        object: f.object.clone(),
+                    .filter_map(|f| {
+                        match tianyan::common::types::MemoryRelation::resolve(&f.predicate) {
+                            Some(rel) => Some(tianyan::memory::NewFact {
+                                subject: f.subject.clone(),
+                                predicate: rel.id().to_string(),
+                                object: f.object.clone(),
+                            }),
+                            None => {
+                                tracing::warn!(
+                                    predicate = %f.predicate,
+                                    "演化事实谓词不在关系词表，已跳过（候选池）"
+                                );
+                                None
+                            }
+                        }
                     })
                     .collect(),
                 // 演化推断的置信度：低于用户口述（1.0），高于模型自述（0.4）。
@@ -2290,7 +2317,7 @@ mod tests {
         );
         // ① 正文带事实声明块（人读条目时看得见「这条主张了什么」）
         let body = vfs.read_content(&uri, ContentLevel::Detail).await.unwrap();
-        assert!(body.contains("用户｜偏好输出｜表格"), "{body}");
+        assert!(body.contains("用户｜preference（偏好）｜表格"), "{body}");
         // ② 事实落库且为活值
         let facts = tianyan::db::FactsRepo::new(db)
             .facts_of(uri.as_str())
@@ -2298,7 +2325,10 @@ mod tests {
             .unwrap();
         assert_eq!(facts.len(), 1, "{facts:?}");
         assert_eq!(facts[0].subject, "用户");
-        assert_eq!(facts[0].predicate, "偏好输出");
+        assert_eq!(
+            facts[0].predicate, "preference",
+            "词表别名（偏好输出）应归一为规范 id"
+        );
         assert_eq!(facts[0].state, tianyan::db::FactState::Active);
     }
 

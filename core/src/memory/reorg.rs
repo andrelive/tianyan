@@ -1235,11 +1235,11 @@ mod tests {
 
         let facts = crate::db::FactsRepo::new(db.clone());
         facts
-            .put("用户", "偏好输出", "甲", 0.6, a.as_str())
+            .put("用户", "constraint", "甲", 0.6, a.as_str())
             .await
             .unwrap();
         facts
-            .put("用户", "偏好节奏", "乙", 0.6, b.as_str())
+            .put("用户", "state", "乙", 0.6, b.as_str())
             .await
             .unwrap();
 

@@ -463,7 +463,9 @@ pub struct RememberParams {
 pub struct RememberFact {
     /// 主体（能解析到一个实体名）。
     pub subject: String,
-    /// 谓词（关系名）。
+    /// 谓词：关系词表 id（constraint / preference / method / decision / rejected /
+    /// definition / purpose / cause / result / state / location / depends_on / goal /
+    /// source / attribute / alias）或中文别名；词表外会被拒收。
     pub predicate: String,
     /// 客体（值）。
     pub object: String,

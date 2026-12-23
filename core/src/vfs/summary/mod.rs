@@ -6,6 +6,6 @@ mod engine;
 pub use engine::MockSummaryEngine;
 pub use engine::{
     parse_doc_index, parse_structured_summary, render_doc_index, DocIndex, ExtractedEntity,
-    ExtractedFact, IndexSection, StructuredSummary, SummaryEngine, SummaryLevel, SummaryService,
+    IndexSection, StructuredSummary, SummaryEngine, SummaryLevel, SummaryService,
     ABSTRACT_TOKEN_LIMIT, OVERVIEW_TOKEN_LIMIT,
 };

@@ -72,6 +72,199 @@ impl std::fmt::Display for MemoryCategory {
     }
 }
 
+/// 记忆本体 v0 的受控关系（16 个，见 `docs/architecture/memory-ontology.md`）。
+///
+/// 断言层的谓词只能取这里的 id（或其中文别名，经 [`MemoryRelation::resolve`] 归一）。
+/// [`MemoryRelation::is_single`] 决定 `(subject, 关系)` 是否只允许一条活值——
+/// 单值关系走 `FactsRepo::put` 的取代状态机，多值关系可以多条并存。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MemoryRelation {
+    /// 必须遵守的要求、禁令、前提。
+    Constraint,
+    /// 喜欢 / 倾向的做法、输出形式。
+    Preference,
+    /// 遇到某情形的处理方式、步骤。
+    Method,
+    /// 已定案的结论（含理由）。
+    Decision,
+    /// 被否的方案及原因。
+    Rejected,
+    /// 概念 / 术语是什么（单值）。
+    Definition,
+    /// 用来做什么（单值）。
+    Purpose,
+    /// 失败 / 问题的根因。
+    Cause,
+    /// 执行 / 实验的结果与影响。
+    Result,
+    /// 当前状况 / 进度 / 计数。
+    State,
+    /// 放在哪里 / 路径（单值）。
+    Location,
+    /// 依赖什么。
+    DependsOn,
+    /// 要达成什么 / 目标版本。
+    Goal,
+    /// 出处 / 依据（单值）。
+    Source,
+    /// 配置 / 默认值 / 参数 / 版本。
+    Attribute,
+    /// 又叫什么。
+    Alias,
+}
+
+impl MemoryRelation {
+    /// 全部 16 个关系（错误提示与测试用）。
+    pub const ALL: [MemoryRelation; 16] = [
+        Self::Constraint,
+        Self::Preference,
+        Self::Method,
+        Self::Decision,
+        Self::Rejected,
+        Self::Definition,
+        Self::Purpose,
+        Self::Cause,
+        Self::Result,
+        Self::State,
+        Self::Location,
+        Self::DependsOn,
+        Self::Goal,
+        Self::Source,
+        Self::Attribute,
+        Self::Alias,
+    ];
+
+    /// 落库与协议用的稳定 id。
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Constraint => "constraint",
+            Self::Preference => "preference",
+            Self::Method => "method",
+            Self::Decision => "decision",
+            Self::Rejected => "rejected",
+            Self::Definition => "definition",
+            Self::Purpose => "purpose",
+            Self::Cause => "cause",
+            Self::Result => "result",
+            Self::State => "state",
+            Self::Location => "location",
+            Self::DependsOn => "depends_on",
+            Self::Goal => "goal",
+            Self::Source => "source",
+            Self::Attribute => "attribute",
+            Self::Alias => "alias",
+        }
+    }
+
+    /// 中文标签（正文事实块展示用）。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Constraint => "约束",
+            Self::Preference => "偏好",
+            Self::Method => "做法",
+            Self::Decision => "决策",
+            Self::Rejected => "否决",
+            Self::Definition => "定义",
+            Self::Purpose => "用途",
+            Self::Cause => "原因",
+            Self::Result => "结果",
+            Self::State => "状态",
+            Self::Location => "位置",
+            Self::DependsOn => "依赖",
+            Self::Goal => "目标",
+            Self::Source => "来源",
+            Self::Attribute => "属性",
+            Self::Alias => "别名",
+        }
+    }
+
+    /// 单值关系：同 `(subject, 关系)` 只能有一条 `active` 断言。
+    pub fn is_single(self) -> bool {
+        matches!(
+            self,
+            Self::Definition | Self::Purpose | Self::Location | Self::Source
+        )
+    }
+
+    /// 由 id 精确解析（大小写不敏感、忽略首尾空白）。
+    pub fn from_id(raw: &str) -> Option<Self> {
+        let s = raw.trim().to_ascii_lowercase();
+        Self::ALL.iter().copied().find(|r| r.id() == s)
+    }
+
+    /// 由 id 或中文别名解析：写入侧归一的唯一入口。
+    pub fn resolve(raw: &str) -> Option<Self> {
+        let s = raw.trim();
+        if let Some(r) = Self::from_id(s) {
+            return Some(r);
+        }
+        Self::ALL.iter().copied().find(|r| r.aliases().contains(&s))
+    }
+
+    /// 全部 id 的空格分隔清单（错误信息用）。
+    pub fn ids_csv() -> String {
+        Self::ALL
+            .iter()
+            .map(|r| r.id())
+            .collect::<Vec<_>>()
+            .join(" / ")
+    }
+
+    /// 中文别名（常用说法；只做精确匹配，不做子串匹配）。
+    fn aliases(self) -> &'static [&'static str] {
+        match self {
+            Self::Constraint => &[
+                "约束",
+                "要求",
+                "必须",
+                "禁止",
+                "不得",
+                "应",
+                "须",
+                "需",
+                "限制",
+                "规则",
+                "纪律",
+                "原则",
+                "判据",
+                "前提",
+                "条件",
+                "范围",
+                "上限",
+                "优先级",
+                "规范",
+                "标准",
+                "边界",
+            ],
+            Self::Preference => &["偏好", "倾向", "喜好", "偏好输出"],
+            Self::Method => &[
+                "做法",
+                "处理方式",
+                "步骤",
+                "流程",
+                "修法",
+                "实现方式",
+                "方法",
+                "操作",
+                "处理",
+            ],
+            Self::Decision => &["决策", "结论", "裁定", "裁决", "定案"],
+            Self::Rejected => &["否决", "放弃", "不采用"],
+            Self::Definition => &["定义", "含义", "语义", "是什么"],
+            Self::Purpose => &["用途", "作用", "职责", "功能"],
+            Self::Cause => &["原因", "根因", "错误"],
+            Self::Result => &["结果", "后果", "效果", "影响"],
+            Self::State => &["状态", "取值", "进度"],
+            Self::Location => &["位置", "路径", "存放", "归属"],
+            Self::DependsOn => &["依赖", "requires"],
+            Self::Goal => &["目标", "目标版本"],
+            Self::Source => &["来源", "出处", "依据"],
+            Self::Attribute => &["属性", "默认值", "参数", "配置", "版本", "格式"],
+            Self::Alias => &["别名", "又称"],
+        }
+    }
+}
+
 /// 长期记忆系统中的记忆条目。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MemoryEntry {
@@ -218,5 +411,44 @@ mod tests {
 
         entry.set_importance(1.5);
         assert!((entry.importance - 1.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_memory_relation_ids_are_unique_and_resolvable() {
+        let mut ids: Vec<&str> = MemoryRelation::ALL.iter().map(|r| r.id()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), MemoryRelation::ALL.len(), "id 必须唯一");
+        for r in MemoryRelation::ALL {
+            assert_eq!(MemoryRelation::from_id(r.id()), Some(r), "{:?}", r);
+            assert_eq!(MemoryRelation::resolve(r.label()), Some(r), "{:?}", r);
+        }
+    }
+
+    #[test]
+    fn test_memory_relation_resolve_alias_and_unknown() {
+        assert_eq!(
+            MemoryRelation::resolve("  CONSTRAINT "),
+            Some(MemoryRelation::Constraint)
+        );
+        assert_eq!(
+            MemoryRelation::resolve("要求"),
+            Some(MemoryRelation::Constraint)
+        );
+        assert_eq!(
+            MemoryRelation::resolve("偏好输出"),
+            Some(MemoryRelation::Preference)
+        );
+        assert_eq!(MemoryRelation::resolve("自由造词"), None);
+    }
+
+    #[test]
+    fn test_memory_relation_single_cardinality() {
+        let single: Vec<&str> = MemoryRelation::ALL
+            .iter()
+            .filter(|r| r.is_single())
+            .map(|r| r.id())
+            .collect();
+        assert_eq!(single, vec!["definition", "purpose", "location", "source"]);
     }
 }

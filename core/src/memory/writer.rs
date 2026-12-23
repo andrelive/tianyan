@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use crate::common::error::Result;
-use crate::common::types::{MemoryCategory, TianyanUri};
+use crate::common::types::{MemoryCategory, MemoryRelation, TianyanUri};
 use crate::db::{FactsRepo, PutOutcome};
 use crate::vfs::VirtualFileSystem;
 
@@ -22,11 +22,15 @@ use crate::vfs::VirtualFileSystem;
 /// `subject` 必须能对应到一个实体（`vfs_entities`），`predicate` 是关系名，
 /// `object` 是值。三者的归一化口径由调用方保证：本模块不做别名传播与向量聚类
 /// （与 ADR-059 的实体消解取舍一致，宁可漏合并，不错误合并）。
+///
+/// `predicate` 取记忆本体 v0 的关系 id 或中文别名（[`MemoryRelation::resolve`]）：
+/// 写入时归一为规范 id；词表外的谓词原样保留（入口侧——`remember` / 演化任务——
+/// 负责拒收）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewFact {
     /// 主体。
     pub subject: String,
-    /// 谓词。
+    /// 谓词（关系词表 id 或中文别名）。
     pub predicate: String,
     /// 客体。
     pub object: String,
@@ -141,10 +145,11 @@ impl MemoryWriter {
                     );
                 }
                 for fact in &draft.facts {
+                    let predicate = canonical_predicate(&fact.predicate);
                     match facts
                         .put(
                             &fact.subject,
-                            &fact.predicate,
+                            &predicate,
                             &fact.object,
                             draft.confidence,
                             draft.uri.as_str(),
@@ -168,8 +173,9 @@ impl MemoryWriter {
                     }
                 }
                 if let Some(first) = draft.facts.first() {
+                    let first_predicate = canonical_predicate(&first.predicate);
                     topic_owner = facts
-                        .topic_owner(&first.subject, &first.predicate)
+                        .topic_owner(&first.subject, &first_predicate)
                         .await
                         .ok()
                         .flatten();
@@ -217,11 +223,29 @@ fn render_body(draft: &MemoryDraft) -> String {
     for fact in &draft.facts {
         body.push_str(&format!(
             "- {}｜{}｜{}（置信度 {:.1}）\n",
-            fact.subject, fact.predicate, fact.object, draft.confidence
+            fact.subject,
+            display_predicate(&fact.predicate),
+            fact.object,
+            draft.confidence
         ));
     }
     body.push_str(&format!("\n来源: {}\n", draft.source));
     body
+}
+
+/// 谓词归一：词表 id / 中文别名 → 规范 id；词表外的谓词原样保留（由入口层决定拒收）。
+fn canonical_predicate(raw: &str) -> String {
+    MemoryRelation::resolve(raw)
+        .map(|r| r.id().to_string())
+        .unwrap_or_else(|| raw.trim().to_string())
+}
+
+/// 正文事实块的谓词展示：词表内给 `id（中文）`，词表外原样。
+fn display_predicate(raw: &str) -> String {
+    match MemoryRelation::resolve(raw) {
+        Some(r) => format!("{}（{}）", r.id(), r.label()),
+        None => raw.to_string(),
+    }
 }
 
 /// 渲染 L0 摘要首行。
@@ -325,7 +349,10 @@ mod tests {
             body.contains("## 结构化事实"),
             "正文必须带事实声明块：{body}"
         );
-        assert!(body.contains("用户｜偏好输出｜表格"), "{body}");
+        assert!(
+            body.contains("用户｜preference（偏好）｜表格"),
+            "词表内谓词归一并带中文标签：{body}"
+        );
     }
 
     /// 同主题换结论：旧值被取代，`superseded` 计数上报（调用方据此提示用户）。
@@ -337,7 +364,7 @@ mod tests {
                 "tianyan://memory/facts/a",
                 vec![NewFact {
                     subject: "用户".to_string(),
-                    predicate: "偏好输出".to_string(),
+                    predicate: "definition".to_string(),
                     object: "表格".to_string(),
                 }],
             ))
@@ -348,7 +375,7 @@ mod tests {
             "tianyan://user/preferences/b",
             vec![NewFact {
                 subject: "用户".to_string(),
-                predicate: "偏好输出".to_string(),
+                predicate: "definition".to_string(),
                 object: "散文".to_string(),
             }],
         );
@@ -360,6 +387,36 @@ mod tests {
             Some("tianyan://user/preferences/b"),
             "主题归属切到新条目"
         );
+    }
+
+    /// 多值关系（本体 v0）：两条 constraint 并存，不互相取代。
+    #[tokio::test]
+    async fn test_write_multi_valued_relation_keeps_previous_value() {
+        let (writer, _vfs) = writer_with_facts().await;
+        writer
+            .write(draft(
+                "tianyan://memory/facts/m1",
+                vec![NewFact {
+                    subject: "用户".to_string(),
+                    predicate: "constraint".to_string(),
+                    object: "不要假设方案已经定型".to_string(),
+                }],
+            ))
+            .await
+            .unwrap();
+        let outcome = writer
+            .write(draft(
+                "tianyan://memory/facts/m2",
+                vec![NewFact {
+                    subject: "用户".to_string(),
+                    predicate: "constraint".to_string(),
+                    object: "先用自己的话重述问题".to_string(),
+                }],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(outcome.facts_written, 1);
+        assert_eq!(outcome.superseded, 0, "多值关系不互相取代");
     }
 
     /// 没有事实时正文照写，但 `facts_written` 为 0（调用方可据此观测降级）。

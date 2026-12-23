@@ -1,0 +1,185 @@
+# 记忆本体 v0：能力问题与关系词表
+
+> **状态：v0，写入侧已实施（2026-12-23，见 §7）。** 本文定义记忆本体的「是什么」：
+> 18 条能力问题与 16 个受控关系，以及在真实库上跑过的存量归并结果。
+> 涉及既有机制：[ADR-059](decisions/059-structure-layer-entities-facts.md)（实体 / 事实结构层）、
+> [ADR-062](decisions/062-memory-closed-loop.md)（记忆闭环）、[ADR-063](decisions/063-memory-reorganization.md)（每日重整）。
+
+---
+
+## 1. 能力问题（本体要能回答什么）
+
+| # | 问题 | 主用关系 |
+|---|---|---|
+| 1 | 用户对我有哪些明确的约束 / 禁令？ | constraint |
+| 2 | 用户偏好什么样的输出形式与工作方式？ | preference |
+| 3 | 用户是谁（身份、背景、长期目标）？ | definition / goal |
+| 4 | 用户在哪些地方明确否决过什么做法、为什么？ | rejected |
+| 5 | 哪些关键决策已定案、理由是什么？ | decision |
+| 6 | 哪些方案被否决了、依据是什么？ | rejected |
+| 7 | 哪些结论被新说法取代过？ | state（取代链） |
+| 8 | 某条结论的依据是什么？ | source |
+| 9 | X 项目现在的状态 / 进度？ | state |
+| 10 | X 项目的技术栈 / 关键约束？ | constraint / attribute |
+| 11 | X 项目现在有哪些未决问题？ | state |
+| 12 | 谁依赖谁？ | depends_on |
+| 13 | 某工具 / 命令的用途、已知失败模式？ | purpose / cause |
+| 14 | 某类错误的原因与修法？ | cause / method |
+| 15 | 某概念 / 术语在我们这里的定义？ | definition |
+| 16 | 有哪些必须遵守的规则 / 纪律，适用什么场景？ | constraint |
+| 17 | 某个东西放在哪个路径？ | location |
+| 18 | 某条信息的出处？ | source |
+
+**验收口径**：每条能力问题要能落成一句可执行的查询（SQL 或 `search_vfs`），答案从断言层直接得出。
+
+---
+
+## 2. 关系词表 v0（16 个）
+
+| id | 中文 | 基数 | 定义 | 典型 domain → range |
+|---|---|---|---|---|
+| `constraint` | 约束 | 多 | 必须遵守的要求、禁令、前提 | person / project → text |
+| `preference` | 偏好 | 多 | 喜欢 / 倾向的做法、输出形式 | person → text |
+| `method` | 做法 | 多 | 遇到某情形的处理方式、步骤 | any → text |
+| `decision` | 决策 | 多 | 已定案的结论（含理由） | project → text |
+| `rejected` | 否决 | 多 | 被否的方案及原因 | project → text |
+| `definition` | 定义 | **单** | 概念 / 术语是什么 | concept / tool → text |
+| `purpose` | 用途 | **单** | 用来做什么 | tool → text |
+| `cause` | 原因 | 多 | 失败 / 问题的根因 | event / tool → text |
+| `result` | 结果 | 多 | 执行 / 实验的结果与影响 | any → text |
+| `state` | 状态 | 多 | 当前状况 / 进度 / 计数 | project / tool → text |
+| `location` | 位置 | **单** | 放在哪里 / 路径 | any → path |
+| `depends_on` | 依赖 | 多 | 依赖什么 | project / tool → entity |
+| `goal` | 目标 | 多 | 要达成什么 / 目标版本 | project → text |
+| `source` | 来源 | **单** | 出处 / 依据 | any → text |
+| `attribute` | 属性 | 多 | 配置 / 默认值 / 参数 / 版本 | any → text |
+| `alias` | 别名 | 多 | 又叫什么 | concept → text |
+
+**词表外的词不进入断言层**：写入时未命中词表 id 的谓词 → 候选池（不是自动接受）。
+归并的产物是**别名映射**（别名 → canonical id），原词保留可追溯。
+
+---
+
+## 3. 写入侧结构约束（硬约束，代码可拒收）
+
+1. **谓词必须命中词表 id**（别名可归一）；自由短语拒收 → 候选池。
+2. **主语必须是实体 id**（`vfs_entities` 已有；或达到引用门槛的候选实体）。
+3. **基数事先声明**：单值关系下同一 `(subject, relation)` 只能有一条 `state='active'`。
+4. **必须带 `source_uri`**；断言可带 `valid_from`。
+5. **词表有预算**：数量上限；新增需理由 + 最小引用数（候选词攒够引用才固化）。
+
+---
+
+## 4. 存量归并结果
+
+**测量条件**：`D:\tianyan\tianyan.db`，2026-12-22，`vfs_facts` 中 `state='active'` 的
+3,898 行 / 2,463 个 distinct 谓词（只读查询，不改库）。
+
+| 阶段 | 词数 | 行数 | 覆盖率 |
+|---|---:|---:|---:|
+| top 200 谓词（模型逐条判定） | 200 | 1,488 | 38.2% |
+| └ 归入 v0 | — | 1,405 | 36.0% |
+| └ 判「无」（进候选池） | — | 83 | 2.1% |
+| 长尾 2,230 词（正则粗归、未验证） | 1,320 hit | 1,387 | 35.6% |
+| **合计可归入 v0** | — | **2,792** | **71.6%** |
+| 未归（候选池 / 丢弃） | — | 1,106 | 28.4% |
+
+**top 200 的归一分布（模型判定）**：
+
+| 关系 | 行数 | 关系 | 行数 |
+|---|---:|---|---:|
+| constraint | 512 | cause | 55 |
+| method | 196 | decision | 41 |
+| definition | 185 | goal | 32 |
+| state | 96 | location | 23 |
+| purpose | 84 | depends_on | 19 |
+| result | 79 | source | 10 |
+| attribute | 73 | preference / rejected / alias | 0 |
+
+**单值关系检查**：553 组 `(subject, 单值关系)` 中多活值 21 组（3.8%）——
+不是多值关系，是同一断言的两种说法（如 `D4 | definition` 3 种写法、`timeout_secs | definition` 2 种）
+→ 属于重复，要合并 / 取代，不是设计问题。
+
+**能力问题试答**：`用户 | 约束` 19 条（可读）——能力问题 1 能从断言层直接回答。
+
+**空白**：`rejected`、`alias` 在 2,463 个谓词里一个都没出现；`preference` 仅 7 个长尾词根命中
+（如「机制讲解偏好」）→ 能力问题 2 / 4 / 6 现在**答不上来**（历史抽取从未抽过它们）。
+
+**局限**：top 200 是模型逐条判定（可信）；长尾 59.2% 是正则关键词粗归（自动、未验证），
+所以 71.6% 里约 36 个点是高可信、36 个点是低可信。
+
+### 4.1 embedding 对照（2026-12-22）
+
+`text-embedding-v4`（bailian）：16 个关系各取示例词（同义词）的均值向量作原型，长尾 2,263 词做余弦最近邻。
+
+| 阈值 | 长尾命中词 | 行数（占总行） |
+|---|---:|---:|
+| 0.45 | 1,900（84.0%）| 2,041（52.4%）|
+| 0.50 | 1,575（69.6%）| 1,707（43.8%）|
+| 0.55 | 1,097（48.5%）| 1,204（30.9%）|
+| 0.60 | 627（27.7%）| 697（17.9%）|
+| 0.65 | 326（14.4%）| 365（9.4%）|
+
+与正则都命中（th=0.55）的 740 词中同判 456（**62%**）；按关系从 19%（definition）到 100%（depends_on）。
+embed-only 命中抽样有明显误判（「需要添加」→location、「岗位」→purpose、「cannot」→depends_on，
+一串英文词 covers/holds/ignore/increase 等全堆到 depends_on）。
+**结论：embedding 最近邻只能产候选，不能自动归类；长尾归并的接受值仍是模型逐条判定。**
+
+---
+
+## 5. 与现有存储的衔接
+
+| 本体元素 | 落点 |
+|---|---|
+| 关系词表 | VFS 条目（待建，例如 `tianyan://agent/ontology/relations`） |
+| 实体 | `vfs_entities` / `vfs_entry_entities`（已有） |
+| 断言 | `vfs_facts`（subject / predicate / object / confidence / state / superseded_by / source_uri） |
+| 笔记 | `vfs_entries` 正文（不变） |
+
+---
+
+## 6. 未实施
+
+- 词表未落 VFS（代码常量 `MemoryRelation` 是当前唯一来源）；
+- 候选池没有存储（词表外谓词：`remember` 拒收，演化任务 `warn!` 后跳过，无留存）；
+- 实体约束（`subject` 必须是 `vfs_entities` id）与时间（`valid_from`）未做；
+- embedding 对照已做（见 §4.1）。
+
+---
+
+## 7. 实施进展
+
+### 2026-12-23：写入侧词表内选（v0 第一批）
+
+| 项 | 落点 |
+|---|---|
+| 关系词表 | `MemoryRelation`（`core/src/common/types/memory.rs`）：16 个 id + 中文标签（`label`）+ 单值/多值（`is_single`）+ 别名归一（`resolve`：id 或中文别名） |
+| `remember` | `facts[].predicate` 必须 `resolve` 命中，否则 `invalid_input` 拒收（错误信息列 16 个 id）；写入时归一为规范 id；「同主题不新建」判据只对单值关系查 `topic_owner`，其余只按 topic 列 |
+| `MemoryWriter::write` | 谓词归一（`canonical_predicate`）；正文事实块展示 `id（中文）`（`display_predicate`） |
+| 演化任务 | `facts` 谓词词表外跳过（`warn!`）；提示词改为「predicate 必须是关系词表 id」 |
+| `FactsRepo::put` | 按基数分叉：多值关系同 object 刷新、否则 active 并存（不取代）；单值关系照旧按置信度取代 |
+| `violating_topics()` | 只统计单值关系（多值关系不算违反 I1） |
+
+### 2026-12-23：摘要任务停止抽事实（v0 第二批）
+
+- `SummaryEngine::generate_structured` 的 prompt 不再要求 `facts`；`StructuredSummary`
+  去掉 `facts` 字段、`ExtractedFact` 类型删除（旧格式残留的 `facts` 字段被 serde 忽略）。
+- `StorageBackend::replace_structure` → `replace_entities`（只写实体关联）；实现
+  **不再** `DELETE FROM vfs_facts` / 插入 facts——此前每轮摘要都会把 writer 写的词表断言冲掉。
+- `summary_task` 两处调用改成 `replace_entities`（只传 entities）。
+- 结果：facts（断言）只来自写入者（`remember` / 演化任务）；摘要任务只做
+  abstract / overview / entities。
+
+### 2026-12-23：存量谓词自动归并（v0 第三批）
+
+- `core/src/memory/normalize.rs`：`normalize_fact_predicates(db)`（幂等、单事务）——
+  分类 `MemoryRelation`（id / 别名）→ `MANUAL`（top 200 谓词模型逐条判定，含判「无」的
+  `None`）→ 长尾正则；未归类行删除；归并后唯一索引冲突 / 单值关系多活值按
+  `(confidence, id)` 收敛（后者置 `superseded`）。全库已合规时只做一次 COUNT 即返回。
+- **两个自动触发点（历史用户无需手工操作）**：
+  - 服务启动：`AppState::spawn_fact_predicate_normalize`（`server/src/lib.rs`，在
+    `spawn_mcp_warmup` 之后）—— 升级后首次启动即完成归并；
+  - 每日演化任务：`collect_reorg_plan` 开头（兜底，防再崩坏）。
+- 真库 dry-run（2026-12-23）：3,898 行 → 可归 **2,863（73.4%）**、未归 1,035（26.6%）；
+  改写 2,855 行；唯一索引冲突 1 组（删 1 行）；单值多活值 25 组（superseded 30 行）。
+- 原 tools-ops 手工工具 `migrate_fact_predicates` 已删（逻辑搬入 core）。

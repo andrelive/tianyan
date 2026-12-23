@@ -594,3 +594,13 @@ I4（版本链）与 I6（修订有因）以单测覆盖，不进 SQL：版本�
 **尚未落地不变**：`RuleRecorder` 改走写入器与幻觉工具名过滤、`apply_memory_merge` 的
 改写路径、§2.4 的动作集与主题键硬约束（六动作 / `_history` 版本链 / 限频）、§2.6 的
 `injected_uris` 写入与材料四段、§2.7 的淘汰双通道。
+
+### 2026-12-23：关系词表 v0（写入侧约束）
+
+见 [memory-ontology](../memory-ontology.md)。要点：16 个受控关系 `MemoryRelation`
+（`core/src/common/types/memory.rs`，含中文别名归一）；`remember` 与演化任务的
+`facts.predicate` 必须是词表 id / 中文别名（`remember` 词表外 `invalid_input` 拒收，
+演化任务词表外跳过）；`FactsRepo::put` 按基数分叉——单值关系（definition / purpose /
+location / source）沿用 §2.3 的取代状态机，多值关系（constraint / preference / …）
+允许多条 `active` 并存、不再互相取代；**I1 的适用范围因此收窄到单值关系 + 词表外旧谓词**
+（`violating_topics()` 同步收窄）。

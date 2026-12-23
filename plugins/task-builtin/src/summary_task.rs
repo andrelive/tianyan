@@ -217,7 +217,7 @@ impl SummaryTask {
             || detail.updated_at > overview_meta.updated_at))
     }
 
-    /// 只补结构：读正文 → 一次调用抽实体/事实 → 覆盖写。
+    /// 只补结构：读正文 → 一次调用抽实体 → 覆盖写（只写实体；事实层归写入者，本体 v0）。
     ///
     /// - 短内容（< [`STRUCTURE_MIN_BYTES`]）：直接记 processed，保住「短内容零 LLM
     ///   调用」的契约，不反复进队列；
@@ -240,7 +240,7 @@ impl SummaryTask {
             Ok(structured) => {
                 if let Err(e) = ctx
                     .vfs
-                    .replace_structure(uri.as_str(), &structured.entities, &structured.facts)
+                    .replace_entities(uri.as_str(), &structured.entities)
                     .await
                 {
                     tracing::warn!(uri = %uri, error = %e, "结构补齐写入失败，下轮重试");
@@ -281,7 +281,7 @@ impl SummaryTask {
 
         // 短内容：全文直用（零 LLM 调用，既有契约）——同时跳过结构抽取：
         // 不足 100 token 的内容信息量太小，抽出的实体/事实多半是碎片。
-        // 长内容：一次调用同时产出摘要与实体/事实（ADR-059）。
+        // 长内容：一次调用同时产出摘要与实体（ADR-059；事实不再由摘要任务抽）。
         let is_short = estimate_tokens(&detail_content) < ABSTRACT_TOKEN_LIMIT;
         let structured = if is_short {
             tracing::debug!("短内容直接用作摘要（跳过结构抽取）：{}", uri);
@@ -330,14 +330,11 @@ impl SummaryTask {
         ctx.vfs.write_abstract(uri, &abstract_content).await?;
         ctx.vfs.write_overview(uri, &overview_content).await?;
 
-        // 结构写入（提交点之后）：实体/事实是派生索引，失败不回滚摘要——但**不记
+        // 结构写入（提交点之后）：实体是派生索引，失败不回滚摘要——但**不记
         // processed**，让下一轮扫描命中「摘要齐全 + 无结构」并走只补结构分支重试。
+        // 只写实体，不写 facts（事实层归写入者：remember / 演化任务，本体 v0）。
         if let Some(s) = structured {
-            if let Err(e) = ctx
-                .vfs
-                .replace_structure(uri.as_str(), &s.entities, &s.facts)
-                .await
-            {
+            if let Err(e) = ctx.vfs.replace_entities(uri.as_str(), &s.entities).await {
                 tracing::warn!(uri = %uri, error = %e, "结构写入失败（摘要已落库，下轮补结构）");
                 return Ok(());
             }
@@ -554,7 +551,7 @@ mod tests {
         let mut chat = MockChatService::new();
         chat.expect_chat_completion().times(1).returning(|_| {
             Ok(mock_chat_response(
-                r#"{"abstract":"不应覆盖已有摘要","entities":[{"name":"实体B","kind":"concept"}],"facts":[]}"#,
+                r#"{"abstract":"不应覆盖已有摘要","entities":[{"name":"实体B","kind":"concept"}]}"#,
             ))
         });
         let vfs = Arc::new(MockVfs::new());
@@ -606,7 +603,7 @@ mod tests {
         let mut chat = MockChatService::new();
         chat.expect_chat_completion().times(1).returning(|_| {
             Ok(mock_chat_response(
-                r#"{"abstract":"结构化摘要","entities":[{"name":"实体A","kind":"concept","aliases":[]}],"facts":[{"subject":"实体A","predicate":"触发","object":"条件B"}]}"#,
+                r#"{"abstract":"结构化摘要","entities":[{"name":"实体A","kind":"concept","aliases":[]}]}"#,
             ))
         });
         let vfs = Arc::new(MockVfs::new());

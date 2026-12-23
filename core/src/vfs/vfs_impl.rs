@@ -653,14 +653,13 @@ impl VirtualFileSystem for VirtualFileSystemImpl {
         self.storage.resolve_alias(uri).await
     }
 
-    /// 结构写入：委托后端（文件后端无结构表 → 0）。
-    async fn replace_structure(
+    /// 实体结构写入：委托后端（文件后端无结构表 → 0）。
+    async fn replace_entities(
         &self,
         uri: &str,
         entities: &[crate::vfs::ExtractedEntity],
-        facts: &[crate::vfs::ExtractedFact],
     ) -> Result<usize> {
-        self.storage.replace_structure(uri, entities, facts).await
+        self.storage.replace_entities(uri, entities).await
     }
 
     /// 结构层概览：委托后端（文件后端为空）。

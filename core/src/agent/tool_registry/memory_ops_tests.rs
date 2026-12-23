@@ -105,12 +105,12 @@ async fn test_remember_writes_memory_and_fact() {
         .await
         .expect("正文");
     assert!(body.contains("## 结构化事实"), "{body}");
-    assert!(body.contains("用户｜偏好输出｜表格"), "{body}");
+    assert!(body.contains("用户｜preference（偏好）｜表格"), "{body}");
     assert!(body.contains("来源: session"), "{body}");
 
     let repo = FactsRepo::new(db.clone());
     assert_eq!(
-        repo.topic_owner("用户", "偏好输出")
+        repo.topic_owner("用户", "preference")
             .await
             .unwrap()
             .as_deref(),
@@ -119,7 +119,7 @@ async fn test_remember_writes_memory_and_fact() {
     );
 }
 
-/// 同主题（同 (subject, predicate)）再次写入 → revise 既有条目，不新建。
+/// 同主题（单值关系：同 (subject, 关系) 即主题键）再次写入 → revise 既有条目，不新建。
 #[tokio::test]
 async fn test_remember_same_topic_revises_owner() {
     let (registry, _vfs, _db) = registry_with_store().await;
@@ -129,7 +129,7 @@ async fn test_remember_same_topic_revises_owner() {
                 "fact",
                 "输出格式",
                 "用户偏好表格输出",
-                &[("用户", "偏好输出", "表格")],
+                &[("用户", "definition", "表格")],
             ),
             "s1",
         )
@@ -139,7 +139,7 @@ async fn test_remember_same_topic_revises_owner() {
         "fact",
         "输出格式",
         "用户偏好散文输出",
-        &[("用户", "偏好输出", "散文")],
+        &[("用户", "definition", "散文")],
     ))
     .unwrap();
     second_args["basis"] = serde_json::json!("user");
@@ -150,7 +150,7 @@ async fn test_remember_same_topic_revises_owner() {
 
     assert_eq!(second["action"], "revise");
     assert_eq!(second["uri"], first["uri"], "同主题不得新建条目");
-    assert_eq!(second["superseded"], 1, "更高置信的新值应取代旧值");
+    assert_eq!(second["superseded"], 1, "单值关系的更高置信新值应取代旧值");
 }
 
 /// `basis` 决定置信度：user → 1.0，缺省 inferred → 0.4。
@@ -161,7 +161,7 @@ async fn test_remember_basis_sets_confidence() {
         "preference",
         "输出偏好-用户",
         "用户要求表格输出",
-        &[("用户", "偏好排版", "表格")],
+        &[("用户", "preference", "表格")],
     ))
     .unwrap();
     user_args["basis"] = serde_json::json!("user");
@@ -177,7 +177,7 @@ async fn test_remember_basis_sets_confidence() {
                 "preference",
                 "输出偏好-推断",
                 "模型归纳的偏好",
-                &[("用户", "偏好语言", "中文")],
+                &[("用户", "preference", "中文")],
             ),
             "s1",
         )
@@ -262,4 +262,54 @@ async fn test_remember_topic_column_owner_is_revised() {
         .unwrap();
     assert_eq!(out["action"], "revise");
     assert_eq!(out["uri"], existing_uri);
+}
+
+/// 关系词表：词表外的 predicate → invalid_input 拒收（可拒收，进候选池）。
+#[tokio::test]
+async fn test_remember_rejects_predicate_outside_ontology() {
+    let (registry, _vfs, _db) = registry_with_store().await;
+    let err = registry
+        .execute_remember(
+            &args("fact", "t", "内容", &[("用户", "自由造词", "值")]),
+            "s1",
+        )
+        .await
+        .expect_err("词表外谓词必须被拒");
+    assert!(err.is_invalid_input(), "{err}");
+    let msg = err.to_string();
+    assert!(msg.contains("关系词表"), "{msg}");
+    assert!(msg.contains("constraint"), "错误信息应列出可用 id：{msg}");
+}
+
+/// 单值关系（definition）同 (subject, 关系) 走取代状态机：高置信新值取代旧值。
+#[tokio::test]
+async fn test_remember_single_valued_relation_supersedes() {
+    let (registry, _vfs, _db) = registry_with_store().await;
+    let first = registry
+        .execute_remember(
+            &args(
+                "fact",
+                "用户定义",
+                "用户是工程师",
+                &[("用户", "definition", "工程师")],
+            ),
+            "s1",
+        )
+        .await
+        .unwrap();
+    let mut second_args: serde_json::Value = serde_json::from_str(&args(
+        "fact",
+        "用户定义",
+        "用户是架构师",
+        &[("用户", "definition", "架构师")],
+    ))
+    .unwrap();
+    second_args["basis"] = serde_json::json!("user");
+    let second = registry
+        .execute_remember(&second_args.to_string(), "s1")
+        .await
+        .unwrap();
+    assert_eq!(second["action"], "revise");
+    assert_eq!(second["uri"], first["uri"]);
+    assert_eq!(second["superseded"], 1, "单值关系：高置信新值取代旧值");
 }

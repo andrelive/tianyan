@@ -10,9 +10,9 @@ use std::sync::Arc;
 use tianyan::common::error::{Result, TianyanError};
 use tianyan::common::types::{ContentLevel, EntryMetadata, TianyanUri};
 use tianyan::db::Database;
+use tianyan::vfs::ExtractedEntity;
 use tianyan::vfs::{ContextEntry, EntryAttributes, StorageBackend, CURRENT_SCHEMA_VERSION};
 use tianyan::vfs::{DuplicatePair, EntityStat, FactSubject, StructureOverview};
-use tianyan::vfs::{ExtractedEntity, ExtractedFact};
 use tianyan::vfs::{RelationKind, RelationNode, RelationSlice, VfsRelation};
 
 /// 基于 SQLite 的 VFS 存储后端。
@@ -598,13 +598,11 @@ impl StorageBackend for SqliteBackend {
         .map_err(|e| TianyanError::Custom(format!("存储后端错误：解析别名失败: {e}")))
     }
 
-    /// 覆盖式写入条目的结构（实体 + 事实），同事务先删后插。
-    async fn replace_structure(
-        &self,
-        uri: &str,
-        entities: &[ExtractedEntity],
-        facts: &[ExtractedFact],
-    ) -> Result<usize> {
+    /// 覆盖式写入条目的**实体结构**（只替换实体关联），同事务先删后插。
+    ///
+    /// **不触碰 `vfs_facts`**：断言层只由写入者声明（记忆本体 v0）——摘要任务
+    /// 不再抽事实；此前这里的 DELETE + INSERT 会把 writer 写的词表断言冲掉。
+    async fn replace_entities(&self, uri: &str, entities: &[ExtractedEntity]) -> Result<usize> {
         let mut conn = self.db.lock().await;
         let tx = conn
             .transaction()
@@ -614,11 +612,6 @@ impl StorageBackend for SqliteBackend {
             rusqlite::params![uri],
         )
         .map_err(|e| TianyanError::Custom(format!("存储后端错误：清理旧实体关联失败: {e}")))?;
-        tx.execute(
-            "DELETE FROM vfs_facts WHERE source_uri = ?1",
-            rusqlite::params![uri],
-        )
-        .map_err(|e| TianyanError::Custom(format!("存储后端错误：清理旧事实失败: {e}")))?;
         let mut written = 0usize;
         {
             let mut upsert = tx
@@ -665,30 +658,6 @@ impl StorageBackend for SqliteBackend {
                         TianyanError::Custom(format!("存储后端错误：写入实体关联失败: {e}"))
                     })?;
                 written += 1;
-            }
-        }
-        if !facts.is_empty() {
-            let mut stmt = tx
-                .prepare(
-                    "INSERT INTO vfs_facts
-                        (subject, predicate, object, source_uri, confidence, updated_at)
-                     VALUES(?1, ?2, ?3, ?4, ?5, datetime('now'))",
-                )
-                .map_err(|e| {
-                    TianyanError::Custom(format!("存储后端错误：准备事实写入失败: {e}"))
-                })?;
-            for fact in facts {
-                if fact.subject.trim().is_empty() || fact.predicate.trim().is_empty() {
-                    continue;
-                }
-                stmt.execute(rusqlite::params![
-                    fact.subject.trim(),
-                    fact.predicate.trim(),
-                    fact.object.trim(),
-                    uri,
-                    0.6f64,
-                ])
-                .map_err(|e| TianyanError::Custom(format!("存储后端错误：写入事实失败: {e}")))?;
             }
         }
         tx.commit()
@@ -1314,16 +1283,8 @@ mod tests {
         }
     }
 
-    fn fact(subject: &str, predicate: &str, object: &str) -> ExtractedFact {
-        ExtractedFact {
-            subject: subject.to_string(),
-            predicate: predicate.to_string(),
-            object: object.to_string(),
-        }
-    }
-
     #[tokio::test]
-    async fn test_replace_structure_overwrites_and_cascades() {
+    async fn test_replace_entities_overwrites_and_cascades() {
         let be = setup().await;
         let a = "tianyan://knowledge/a.md";
         let b = "tianyan://memory/cases/b";
@@ -1332,24 +1293,23 @@ mod tests {
             .await
             .unwrap();
 
-        // 首次写入：两个实体 + 一条事实
-        be.replace_structure(
+        // 首次写入：两个实体
+        be.replace_entities(
             a,
             &[
                 entity("上下文压缩", "concept"),
                 entity("tools-code", "module"),
             ],
-            &[fact("上下文压缩", "触发条件", "占用超过 80%")],
         )
         .await
         .unwrap();
-        // 覆盖写：只剩一个实体、零事实（正文改了要整体替换）
-        be.replace_structure(a, &[entity("上下文压缩", "concept")], &[])
+        // 覆盖写：只剩一个实体（正文改了要整体替换）
+        be.replace_entities(a, &[entity("上下文压缩", "concept")])
             .await
             .unwrap();
 
         // B 共享同一实体 → A 的 1 跳邻域应出现弱边
-        be.replace_structure(b, &[entity("上下文压缩", "concept")], &[])
+        be.replace_entities(b, &[entity("上下文压缩", "concept")])
             .await
             .unwrap();
         let slice = be.relations_slice(a, 1, None, 20).await.unwrap();
@@ -1387,15 +1347,49 @@ mod tests {
         );
     }
 
+    /// 判别力：`replace_entities` 不得触碰 `vfs_facts`——旧 `replace_structure` 的
+    /// `DELETE FROM vfs_facts WHERE source_uri` 会把 writer 写的词表断言冲掉。
+    #[tokio::test]
+    async fn test_replace_entities_does_not_touch_facts() {
+        let be = setup().await;
+        let a = "tianyan://memory/facts/keep";
+        be.replace_entities(a, &[entity("上下文压缩", "concept")])
+            .await
+            .unwrap();
+
+        let facts = tianyan::db::FactsRepo::new(be.db.clone());
+        facts
+            .put("用户", "constraint", "不要假设方案已经定型", 1.0, a)
+            .await
+            .unwrap();
+        // 再跑一次实体覆盖写（模拟摘要任务重写实体）
+        be.replace_entities(a, &[entity("上下文压缩", "concept")])
+            .await
+            .unwrap();
+
+        let after = facts.facts_of(a).await.unwrap();
+        assert_eq!(
+            after.len(),
+            1,
+            "replace_entities 不得删/改 vfs_facts：{after:?}"
+        );
+        assert_eq!(after[0].state, tianyan::db::FactState::Active);
+        assert!(
+            (after[0].confidence - 1.0).abs() < 1e-6,
+            "置信度不得被重置成 0.6：{}",
+            after[0].confidence
+        );
+    }
+
     #[tokio::test]
     async fn test_relations_kinds_filter_excludes_weak_edge() {
         let be = setup().await;
         let a = "tianyan://knowledge/a.md";
         let b = "tianyan://memory/cases/b";
-        be.replace_structure(a, &[entity("共同概念", "concept")], &[])
+        be.replace_entities(a, &[entity("共同概念", "concept")])
             .await
             .unwrap();
-        be.replace_structure(b, &[entity("共同概念", "concept")], &[])
+        be.replace_entities(b, &[entity("共同概念", "concept")])
             .await
             .unwrap();
 
@@ -1418,26 +1412,35 @@ mod tests {
         let be = setup().await;
         let a = "tianyan://memory/cases/a";
         let b = "tianyan://memory/cases/b";
-        be.replace_structure(
+        be.replace_entities(
             a,
             &[
                 entity("上下文压缩", "concept"),
                 entity("tools-code", "module"),
             ],
-            &[fact("上下文压缩", "触发条件", "占用超过 80%")],
         )
         .await
         .unwrap();
-        be.replace_structure(
+        be.replace_entities(
             b,
             &[
                 entity("上下文压缩", "concept"),
                 entity("tools-code", "module"),
             ],
-            &[fact("上下文压缩", "做法", "分层摘要")],
         )
         .await
         .unwrap();
+
+        // 事实（断言）由写入者声明：经 FactsRepo 落库（摘要任务不再写 facts）。
+        let facts = tianyan::db::FactsRepo::new(be.db.clone());
+        facts
+            .put("上下文压缩", "constraint", "占用超过 80%", 0.6, a)
+            .await
+            .unwrap();
+        facts
+            .put("上下文压缩", "state", "分层摘要", 0.6, b)
+            .await
+            .unwrap();
 
         let overview = be.structure_overview(20).await.unwrap();
         assert_eq!(overview.entities.len(), 2, "两个实体都该出现");

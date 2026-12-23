@@ -43,8 +43,9 @@ impl SummaryLevel {
 
 /// 一次摘要调用附带抽出的结构（ADR-059 草案：结构层的生产端）。
 ///
-/// **为什么合并进摘要调用**：摘要任务本来就要读一遍正文；结构（实体 / 事实）
-/// 是同一次阅读的副产品。单独再跑一条「解析管线」会让同一份文本被 LLM 读两遍
+/// **为什么合并进摘要调用**：摘要任务本来就要读一遍正文；结构（实体）
+/// 是同一次阅读的副产品。**事实（断言）不在这里抽**——断言层只由写入者声明
+/// （`remember` / 演化任务，记忆本体 v0）。单独再跑一条「解析管线」会让同一份文本被 LLM 读两遍
 /// （成本翻倍、口径漂移），也违反「不做第二条 RAG 管道」的约束。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StructuredSummary {
@@ -54,9 +55,6 @@ pub struct StructuredSummary {
     /// 实体（3–10 个；只列正文里真实出现的关键概念/模块/项目）。
     #[serde(default)]
     pub entities: Vec<ExtractedEntity>,
-    /// 事实（0–5 条；只抽明确陈述的「条件→做法 / 结论 / 约束」，不推测）。
-    #[serde(default)]
-    pub facts: Vec<ExtractedFact>,
 }
 
 /// 从正文抽出的一个实体。
@@ -70,17 +68,6 @@ pub struct ExtractedEntity {
     /// 别名（用于实体消解：同一实体的不同写法）。
     #[serde(default)]
     pub aliases: Vec<String>,
-}
-
-/// 从正文抽出的一个事实（subject–predicate–object）。
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ExtractedFact {
-    /// 主体（通常是实体名）。
-    pub subject: String,
-    /// 属性或关系（如「触发条件」「做法」「反例」）。
-    pub predicate: String,
-    /// 取值。
-    pub object: String,
 }
 
 /// 从 LLM 原始输出里解析结构化摘要（容错：允许前后有说明文字）。
@@ -380,12 +367,10 @@ impl SummaryService for SummaryEngine {
             r#"请阅读下面内容，只输出一个 JSON 对象（不要输出其它文字，不要代码块围栏）：
 {{
   "abstract": "不超过 100 token 的摘要，突出结论与前提",
-  "entities": [{{"name": "实体名", "kind": "concept|module|skill|rule|project|person|other", "aliases": ["别名"]}}],
-  "facts": [{{"subject": "主体", "predicate": "属性或关系", "object": "取值"}}]
+  "entities": [{{"name": "实体名", "kind": "concept|module|skill|rule|project|person|other", "aliases": ["别名"]}}]
 }}
 要求：
 - entities 3–10 个：只列正文里**真实出现**的关键概念/模块/项目，不要列泛化词（如「系统」「问题」「方法」）；
-- facts 0–5 条：只抽**明确陈述**的事实（条件→做法、结论、约束），不要推测；不确定就留空数组；
 - 不要编造正文里没有的内容。
 
 内容：
@@ -403,7 +388,6 @@ impl SummaryService for SummaryEngine {
             let StructuredSummary {
                 abstract_content,
                 entities,
-                facts,
             } = parsed;
             let abstract_content = if abstract_content.trim().is_empty() {
                 response.chars().take(500).collect()
@@ -413,7 +397,6 @@ impl SummaryService for SummaryEngine {
             return Ok(StructuredSummary {
                 abstract_content,
                 entities,
-                facts,
             });
         }
         tracing::warn!("结构化摘要解析失败，降级为纯文本摘要");
@@ -558,13 +541,19 @@ mod tests {
     #[test]
     fn test_parse_structured_summary_with_surrounding_text() {
         // LLM 常带说明文字（甚至代码块围栏）：解析必须取首尾花括号之间
-        let raw = "好的：\n{\"abstract\":\"摘要\",\"entities\":[{\"name\":\"上下文压缩\",\"kind\":\"concept\",\"aliases\":[\"压缩\"]}],\"facts\":[{\"subject\":\"压缩\",\"predicate\":\"触发\",\"object\":\"80%\"}]}\n以上。";
+        let raw = "好的：\n{\"abstract\":\"摘要\",\"entities\":[{\"name\":\"上下文压缩\",\"kind\":\"concept\",\"aliases\":[\"压缩\"]}]}\n以上。";
         let parsed = parse_structured_summary(raw).expect("应解析成功");
         assert_eq!(parsed.abstract_content, "摘要");
         assert_eq!(parsed.entities.len(), 1);
         assert_eq!(parsed.entities[0].name, "上下文压缩");
-        assert_eq!(parsed.facts.len(), 1);
-        assert_eq!(parsed.facts[0].object, "80%");
+    }
+
+    /// 旧格式残留的 `facts` 字段被忽略：摘要任务不再抽事实（断言层归写入者）。
+    #[test]
+    fn test_parse_structured_summary_ignores_legacy_facts_field() {
+        let raw = "{\"abstract\":\"摘要\",\"facts\":[{\"subject\":\"压缩\",\"predicate\":\"触发\",\"object\":\"80%\"}]}";
+        let parsed = parse_structured_summary(raw).expect("应解析成功");
+        assert_eq!(parsed.abstract_content, "摘要");
     }
 
     #[test]
@@ -577,7 +566,6 @@ mod tests {
     fn test_parse_structured_summary_missing_fields_default_empty() {
         let parsed = parse_structured_summary("{\"abstract\":\"只有摘要\"}").expect("应解析");
         assert!(parsed.entities.is_empty());
-        assert!(parsed.facts.is_empty());
     }
 
     #[test]

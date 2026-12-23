@@ -7,14 +7,18 @@
 //! [`MemoryWriter::write`] 的唯一契约（正文 → L0 摘要 → 结构化事实 → 立即重建
 //! 向量），不新开存储、不绕过取代状态机。
 //!
-//! ## 三道闸
+//! ## 四道闸
 //!
 //! - **类别白名单**：只收 `preference` / `fact` / `decision`——`case` / `pattern`
 //!   等类别仍由演化任务产出，避免模型把会话里的偶发事件刷成「成功案例」；
-//! - **同主题不新建**：先查 `FactsRepo::topic_owner`（首条事实的
-//!   `(subject, predicate)`——ADR-062 §2.4 的主题键），命中即改写该条目
+//! - **关系词表（本体 v0）**：`facts[].predicate` 必须是 16 个受控关系之一的 id
+//!   或中文别名（[`MemoryRelation::resolve`]），否则 `invalid_input` 拒收；写入时
+//!   归一为规范 id；
+//! - **同主题不新建**：先查 `FactsRepo::topic_owner`（**单值关系**的首条事实
+//!   `(subject, relation)`——ADR-062 §2.4 的主题键），命中即改写该条目
 //!   （`action = revise`）；未命中再查 `vfs_entries.topic` 同值条目（ADR-063 的
-//!   主题列，同样 `revise`）；
+//!   主题列，同样 `revise`）；多值关系没有「同（subject, 关系）单活值」语义，
+//!   只按 topic 列判同主题；
 //! - **会话配额**：每会话最多 [`SESSION_REMEMBER_QUOTA`] 条即时写入，超出拒绝，
 //!   本条留给每日演化（它读全量会话材料，不会漏）。
 //!
@@ -30,7 +34,7 @@ use rusqlite::OptionalExtension;
 use crate::agent::tool_context::ToolContext;
 use crate::agent::tool_params::RememberParams;
 use crate::common::error::TianyanError;
-use crate::common::types::{sanitize_slug, MemoryCategory, TianyanUri};
+use crate::common::types::{sanitize_slug, MemoryCategory, MemoryRelation, TianyanUri};
 use crate::db::{Database, FactsRepo};
 use crate::memory::{MemoryDraft, MemoryWriter, NewFact};
 use crate::vfs::VirtualFileSystem;
@@ -79,9 +83,16 @@ impl ToolContext {
                     "remember: facts[{i}] 的 subject / predicate / object 不能为空"
                 )));
             }
+            let Some(relation) = MemoryRelation::resolve(predicate) else {
+                return Err(TianyanError::invalid_input(format!(
+                    "remember: facts[{i}] 的 predicate `{predicate}` 不在关系词表里；\
+                     可用：{}",
+                    MemoryRelation::ids_csv()
+                )));
+            };
             facts.push(NewFact {
                 subject: subject.to_string(),
-                predicate: predicate.to_string(),
+                predicate: relation.id().to_string(),
                 object: object.to_string(),
             });
         }
@@ -115,12 +126,21 @@ impl ToolContext {
         }
 
         let facts_repo = FactsRepo::new(db.clone());
-        // 同主题不新建：先按首条事实的主题键（ADR-062 §2.4），再按主题列（ADR-063）。
+        // 同主题不新建：单值关系先按首条事实的主题键（ADR-062 §2.4），再按主题列（ADR-063）。
+        // 多值关系（本体 v0：constraint / preference / …）没有「同（subject, 关系）
+        // 单活值」语义，跳过主题键这一路，只按 topic 列判同主题。
         let first = &facts[0];
-        let mut owner = facts_repo
-            .topic_owner(&first.subject, &first.predicate)
-            .await
-            .map_err(|e| TianyanError::Custom(format!("remember: 主题归属查询失败：{e}")))?;
+        let single_valued = MemoryRelation::resolve(&first.predicate)
+            .map(MemoryRelation::is_single)
+            .unwrap_or(false);
+        let mut owner = if single_valued {
+            facts_repo
+                .topic_owner(&first.subject, &first.predicate)
+                .await
+                .map_err(|e| TianyanError::Custom(format!("remember: 主题归属查询失败：{e}")))?
+        } else {
+            None
+        };
         if owner.is_none() {
             owner = topic_owner_by_column(&db, topic).await?;
         }

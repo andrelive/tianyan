@@ -31,6 +31,7 @@
 | [`architecture/contracts.md`](architecture/contracts.md) | S / A / B 契约分级与跨层接口（常驻台账） |
 | [`architecture/module-map.md`](architecture/module-map.md) | 模块口径（crate / core 子模块 / server / GUI），唯一的模块文档 |
 | [`architecture/tool-catalog.md`](architecture/tool-catalog.md) | 工具目录，**自动生成**，改 schema 后跑 `cargo catalog-gen`，勿手改 |
+| [`architecture/memory-ontology.md`](architecture/memory-ontology.md) | 记忆本体 v0 草案：18 条能力问题 + 16 个受控关系词表 + 存量归并数字（尚未实施） |
 
 ## 开发与运维
 

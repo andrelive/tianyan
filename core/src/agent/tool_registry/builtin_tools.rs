@@ -312,7 +312,7 @@ fn def_session_recall(name: &'static str) -> ToolDefinition {
 fn def_remember(name: &'static str) -> ToolDefinition {
     ToolDefinition::function(FunctionDefinition::from_schema::<RememberParams>(
         name,
-        "对话内即时写入一条长期记忆（正文+摘要+事实+向量）。同主题改写既有条目；只收 preference / fact / decision。",
+        "对话内即时写入一条长期记忆（正文+摘要+事实+向量）。facts[].predicate 取关系词表 id（16 个之一）；同主题改写既有条目；只收 preference / fact / decision。",
     ))
 }
 

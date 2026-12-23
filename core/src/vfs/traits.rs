@@ -237,12 +237,14 @@ pub trait VirtualFileSystem: VfsCore + ContentStore + VfsSearch {
         Ok(None)
     }
 
-    /// 覆盖式写入某条目的结构（实体 + 事实），返回写入的实体数。
-    async fn replace_structure(
+    /// 覆盖式写入某条目的**实体结构**（只替换实体关联），返回写入的实体数。
+    ///
+    /// 事实（断言）不在这里写：断言层只由写入者声明（`remember` / 演化任务，
+    /// 记忆本体 v0）。实现方不得触碰 `vfs_facts`。
+    async fn replace_entities(
         &self,
         _uri: &str,
         _entities: &[super::ExtractedEntity],
-        _facts: &[super::ExtractedFact],
     ) -> Result<usize> {
         Ok(0)
     }

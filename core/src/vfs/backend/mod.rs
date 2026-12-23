@@ -133,17 +133,19 @@ pub trait StorageBackend: Send + Sync {
         Ok(None)
     }
 
-    /// 覆盖式写入某条目的结构（实体 + 事实），返回写入的实体数。
+    /// 覆盖式写入某条目的**实体结构**（只替换实体关联），返回写入的实体数。
     ///
     /// **派生索引**（ADR-059）：摘要任务从正文抽出，随条目生命周期清理
     /// （`delete_entry` 一并删）。实现方必须在同一事务内先删该 `uri` 的
-    /// `vfs_entry_entities` / `vfs_facts` 再插入——正文改了要整体替换，
-    /// 增量合并会留下已从正文消失的实体与事实。
-    async fn replace_structure(
+    /// `vfs_entry_entities` 再插入——正文改了要整体替换，增量合并会留下
+    /// 已从正文消失的实体。
+    ///
+    /// **不触碰 `vfs_facts`**：事实（断言）只由写入者声明（记忆本体 v0）；
+    /// 此前这里的 DELETE + INSERT 会把 writer 写的词表断言冲掉。
+    async fn replace_entities(
         &self,
         _uri: &str,
         _entities: &[crate::vfs::ExtractedEntity],
-        _facts: &[crate::vfs::ExtractedFact],
     ) -> Result<usize> {
         Ok(0)
     }

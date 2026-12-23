@@ -13,6 +13,7 @@ use std::sync::Arc;
 use rusqlite::{params, OptionalExtension};
 
 use crate::common::error::TianyanError;
+use crate::common::types::MemoryRelation;
 use crate::db::Database;
 
 /// 置信度比较的容差。
@@ -145,6 +146,45 @@ impl FactsRepo {
             tx.commit()
                 .map_err(|e| TianyanError::Custom(format!("db: 事实写入提交失败：{e}")))?;
             return Ok(PutOutcome::Refreshed);
+        }
+
+        // ①.5 基数分叉（记忆本体 v0）：多值关系不做「同主题单活值」——
+        //     同一 (subject, 关系) 允许多条活值（如「用户｜constraint」的 18 条约束）。
+        //     同 object 的活值已存在 → 刷新置信度；否则直接落 active。
+        //     词表外的谓词（存量 / 测试）按旧的单值语义处理（`unwrap_or(true)`）。
+        let single_valued = MemoryRelation::resolve(predicate)
+            .map(MemoryRelation::is_single)
+            .unwrap_or(true);
+        if !single_valued {
+            let same_object: Option<(i64, f64)> = tx
+                .query_row(
+                    "SELECT id, confidence FROM vfs_facts
+                      WHERE subject=?1 AND predicate=?2 AND object=?3 AND state='active'",
+                    params![subject, predicate, object],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()
+                .map_err(|e| TianyanError::Custom(format!("db: 多值事实查重失败：{e}")))?;
+            if let Some((id, old_conf)) = same_object {
+                let merged = f64::from(confidence).max(old_conf);
+                tx.execute(
+                    "UPDATE vfs_facts SET confidence=?1, updated_at=datetime('now') WHERE id=?2",
+                    params![merged, id],
+                )
+                .map_err(|e| TianyanError::Custom(format!("db: 多值事实置信度刷新失败：{e}")))?;
+                tx.commit()
+                    .map_err(|e| TianyanError::Custom(format!("db: 事实写入提交失败：{e}")))?;
+                return Ok(PutOutcome::Refreshed);
+            }
+            tx.execute(
+                "INSERT INTO vfs_facts (subject, predicate, object, source_uri, confidence, state)
+                 VALUES (?1,?2,?3,?4,?5,'active')",
+                params![subject, predicate, object, source_uri, confidence],
+            )
+            .map_err(|e| TianyanError::Custom(format!("db: 多值事实插入失败：{e}")))?;
+            tx.commit()
+                .map_err(|e| TianyanError::Custom(format!("db: 事实写入提交失败：{e}")))?;
+            return Ok(PutOutcome::Inserted);
         }
 
         // ② 现存活值（理论上至多一条；存量的多活值会在这里被一次清账）。
@@ -300,17 +340,26 @@ impl FactsRepo {
     }
 
     /// 违反 I1 的主题数（同 `(subject, predicate)` 有 ≥2 条活值）。正常应恒为 0。
+    ///
+    /// 只统计**单值关系**（[`MemoryRelation::is_single`]，含词表外的旧谓词）：
+    /// 多值关系（constraint / preference / method…）本来就允许多条活值并发（本体 v0）。
     pub async fn violating_topics(&self) -> Result<usize, TianyanError> {
         let conn = self.db.lock().await;
+        let multi_ids = MemoryRelation::ALL
+            .iter()
+            .filter(|r| !r.is_single())
+            .map(|r| format!("'{}'", r.id()))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT COUNT(*) FROM (
+                 SELECT 1 FROM vfs_facts WHERE state='active'
+                   AND predicate NOT IN ({multi_ids})
+                  GROUP BY subject, predicate HAVING COUNT(*) > 1
+             )"
+        );
         let count: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM (
-                     SELECT 1 FROM vfs_facts WHERE state='active'
-                      GROUP BY subject, predicate HAVING COUNT(*) > 1
-                 )",
-                [],
-                |r| r.get(0),
-            )
+            .query_row(&sql, [], |r| r.get(0))
             .map_err(|e| TianyanError::Custom(format!("db: I1 复核查询失败：{e}")))?;
         Ok(count as usize)
     }
@@ -494,6 +543,85 @@ mod tests {
             repo.violating_topics().await.unwrap(),
             0,
             "写入后 I1 必须成立"
+        );
+    }
+
+    /// 多值关系（本体 v0）：同 (subject, 关系) 允许多条活值并发，不走取代状态机。
+    #[tokio::test]
+    async fn test_put_multi_valued_relation_allows_multiple_live_values() {
+        let repo = repo().await;
+        let first = repo
+            .put(
+                "用户",
+                "constraint",
+                "不要假设方案已经定型",
+                1.0,
+                "tianyan://memory/facts/a",
+            )
+            .await
+            .unwrap();
+        assert_eq!(first, PutOutcome::Inserted);
+        let second = repo
+            .put(
+                "用户",
+                "constraint",
+                "先用自己的话重述问题",
+                1.0,
+                "tianyan://memory/facts/b",
+            )
+            .await
+            .unwrap();
+        assert_eq!(second, PutOutcome::Inserted, "多值关系不得互相取代");
+        let third = repo
+            .put(
+                "用户",
+                "constraint",
+                "先用自己的话重述问题",
+                1.0,
+                "tianyan://memory/facts/c",
+            )
+            .await
+            .unwrap();
+        assert_eq!(third, PutOutcome::Refreshed, "同 object 只刷新，不叠行");
+        assert_eq!(
+            repo.violating_topics().await.unwrap(),
+            0,
+            "多值关系不算违反 I1"
+        );
+    }
+
+    /// 单值关系（definition / purpose / location / source）仍然「同主题单活值」。
+    #[tokio::test]
+    async fn test_put_single_valued_relation_supersedes() {
+        let repo = repo().await;
+        repo.put(
+            "用户",
+            "definition",
+            "旧说法",
+            0.4,
+            "tianyan://memory/facts/a",
+        )
+        .await
+        .unwrap();
+        let outcome = repo
+            .put(
+                "用户",
+                "definition",
+                "新说法",
+                0.9,
+                "tianyan://memory/facts/b",
+            )
+            .await
+            .unwrap();
+        assert_eq!(outcome, PutOutcome::Superseded { replaced: 1 });
+        assert_eq!(repo.violating_topics().await.unwrap(), 0);
+        assert_eq!(
+            repo.topic_owner("用户", "definition")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("tianyan://memory/facts/b"),
+            "主题归属必须切到新值"
         );
     }
 

@@ -504,6 +504,10 @@ async fn create_app_inner(
     // `AppState::spawn_mcp_warmup` 文档）。没配 MCP 时该任务立即返回。
     AppState::spawn_mcp_warmup(&state);
 
+    // 记忆本体 v0：启动后台自动归并存量事实谓词（幂等、不阻塞启动）。
+    // 历史用户升级后零操作；每日演化任务再兜一遍。全库合规时只付一次 COUNT。
+    AppState::spawn_fact_predicate_normalize(&state);
+
     // Configure CORS - 仅允许本地来源访问
     let cors = CorsLayer::new()
         .allow_origin(ALLOWED_ORIGINS)

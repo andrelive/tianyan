@@ -1202,6 +1202,36 @@ impl AppState {
         });
     }
 
+    /// 启动后后台把 `vfs_facts.predicate` 归并到记忆本体 v0 的 16 个关系（幂等）。
+    ///
+    /// 历史用户升级后**首次启动即完成归并**（不需要手工跑脚本）；之后每日演化任务还会
+    /// 再兜一遍（`collect_reorg_plan`）。全库已合规时只做一次 COUNT 查询即返回。
+    pub(crate) fn spawn_fact_predicate_normalize(state: &Arc<Self>) {
+        let weak = Arc::downgrade(state);
+        tokio::spawn(async move {
+            let Some(state) = weak.upgrade() else {
+                return;
+            };
+            let db = state.database();
+            match tianyan::memory::normalize_fact_predicates(&db).await {
+                Ok(outcome) if outcome.changed() => tracing::info!(
+                    total = outcome.total,
+                    mapped = outcome.mapped,
+                    unmapped = outcome.unmapped,
+                    deleted = outcome.deleted,
+                    rewritten = outcome.rewritten,
+                    superseded = outcome.superseded,
+                    "启动期事实谓词归并完成（记忆本体 v0）"
+                ),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "启动期事实谓词归并失败（下次启动 / 次日演化任务再试）"
+                ),
+            }
+        });
+    }
+
     /// 获取定时智能体任务管理器（未装配时为 None）。
     pub async fn scheduled_agent_tasks(&self) -> Option<Arc<ScheduledAgentTaskManager>> {
         self.scheduled_agent_tasks.read().await.clone()
