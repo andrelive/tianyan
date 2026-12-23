@@ -267,7 +267,7 @@ async fn test_remember_topic_column_owner_is_revised() {
 /// 关系词表：词表外的 predicate → invalid_input 拒收（可拒收，进候选池）。
 #[tokio::test]
 async fn test_remember_rejects_predicate_outside_ontology() {
-    let (registry, _vfs, _db) = registry_with_store().await;
+    let (registry, _vfs, db) = registry_with_store().await;
     let err = registry
         .execute_remember(
             &args("fact", "t", "内容", &[("用户", "自由造词", "值")]),
@@ -279,6 +279,14 @@ async fn test_remember_rejects_predicate_outside_ontology() {
     let msg = err.to_string();
     assert!(msg.contains("关系词表"), "{msg}");
     assert!(msg.contains("constraint"), "错误信息应列出可用 id：{msg}");
+
+    // 第四批：被拒的词进候选池（attempts 计数 + 样例），留给每日演化审阅。
+    let cands = crate::memory::list_predicate_candidates(&db, 10)
+        .await
+        .unwrap();
+    assert_eq!(cands.len(), 1, "{cands:?}");
+    assert_eq!(cands[0].predicate, "自由造词");
+    assert_eq!(cands[0].attempts, 1);
 }
 
 /// 单值关系（definition）同 (subject, 关系) 走取代状态机：高置信新值取代旧值。

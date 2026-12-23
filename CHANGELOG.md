@@ -8,6 +8,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **词表外谓词候选池（记忆本体 v0 第四批）**：新表 `fact_predicate_candidates`
+  （predicate / attempts / first_seen / last_seen / sample）+ `core/src/memory/candidate.rs`
+  （`record_predicate_candidate` / `list_predicate_candidates` / `clear_predicate_candidate`）。
+  `remember` 词表外拒收与演化任务 facts 词表外跳过都先记候选池（不再只 `warn!` 掉）；
+  演化材料在【知识状态】后附「【本体候选·词表外谓词】」top-20。消费/归并落地尚未做。
 - **存量事实谓词自动归并（记忆本体 v0 第三批）**：`core/src/memory/normalize.rs` 的
   `normalize_fact_predicates(db)`（幂等、单事务）把 `vfs_facts.predicate` 从自由文本归到
   16 个受控关系（`MemoryRelation` id/别名 → `MANUAL` top-200 模型判定 → 长尾正则）；

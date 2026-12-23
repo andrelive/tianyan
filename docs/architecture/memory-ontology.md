@@ -140,8 +140,8 @@ embed-only 命中抽样有明显误判（「需要添加」→location、「岗�
 
 ## 6. 未实施
 
-- 词表未落 VFS（代码常量 `MemoryRelation` 是当前唯一来源）；
-- 候选池没有存储（词表外谓词：`remember` 拒收，演化任务 `warn!` 后跳过，无留存）；
+- 词表未落 VFS（代码常量 `MemoryRelation` 是当前唯一来源；候选池已能记录，但**还不能自动改词表**）；
+- 候选池只记录 + 在演化材料里列出（§7 第四批）——「归并到 16 关系 / 提案新关系」的落地没做；
 - 实体约束（`subject` 必须是 `vfs_entities` id）与时间（`valid_from`）未做；
 - embedding 对照已做（见 §4.1）。
 
@@ -183,3 +183,16 @@ embed-only 命中抽样有明显误判（「需要添加」→location、「岗�
 - 真库 dry-run（2026-12-23）：3,898 行 → 可归 **2,863（73.4%）**、未归 1,035（26.6%）；
   改写 2,855 行；唯一索引冲突 1 组（删 1 行）；单值多活值 25 组（superseded 30 行）。
 - 原 tools-ops 手工工具 `migrate_fact_predicates` 已删（逻辑搬入 core）。
+
+### 2026-12-23：词表外谓词候选池（v0 第四批）
+
+- 新表 `fact_predicate_candidates`（`core/src/db/sqlite_db.rs` SCHEMA_SQL）：
+  `predicate` PK / `attempts` / `first_seen` / `last_seen` / `sample`。
+- `core/src/memory/candidate.rs`：`record_predicate_candidate`（upsert：attempts+1、
+  last_seen 刷新、sample 非空覆盖）、`list_predicate_candidates`（top-N，attempts 降序）、
+  `clear_predicate_candidate`。
+- 记录点：`remember` 的词表外拒收（先记候选再 `invalid_input`）；演化任务 `facts`
+  词表外跳过（改记候选池，不再只 `warn!`）。
+- 演化材料：`collect_ontology_candidates` 把候选池 top-20 附在【知识状态】之后
+  （【本体候选·词表外谓词】）。
+- 尚未：候选池的**消费**（演化任务把候选归到 16 关系 / 提案新关系 → 写回词表）。

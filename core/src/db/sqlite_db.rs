@@ -583,6 +583,17 @@ const SCHEMA_SQL: &str = "
     CREATE INDEX IF NOT EXISTS idx_vfs_facts_source ON vfs_facts(source_uri);
     CREATE INDEX IF NOT EXISTS idx_vfs_facts_subject ON vfs_facts(subject, predicate);
 
+    -- 词表外谓词候选池（记忆本体 v0 第四批）：写入侧拒收的 predicate 留在这里
+    -- （attempts 计数 + 最近样例），供每日演化任务审阅（归到现有 16 个关系 / 提案新关系）。
+    -- 幂等 upsert：同 predicate 只一条；`sample` 取最近一次非空样例。
+    CREATE TABLE IF NOT EXISTS fact_predicate_candidates (
+        predicate  TEXT PRIMARY KEY,
+        attempts   INTEGER NOT NULL DEFAULT 0,
+        first_seen TEXT NOT NULL DEFAULT (datetime('now')),
+        last_seen  TEXT NOT NULL DEFAULT (datetime('now')),
+        sample     TEXT
+    );
+
     -- 后台任务状态（ADR-013：任务实体化——状态脱离调用栈持久化，
     -- 重启可查询可恢复；Running/Pending 任务重启后标记为 Failed）
     CREATE TABLE IF NOT EXISTS background_tasks (

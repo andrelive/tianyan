@@ -84,6 +84,17 @@ impl ToolContext {
                 )));
             }
             let Some(relation) = MemoryRelation::resolve(predicate) else {
+                // 词表外谓词 → 候选池（记忆本体 v0 第四批）：不丢，留给每日演化审阅
+                // （归到现有 16 个关系之一 / 提案新关系）。记录 best-effort，不改变拒收。
+                if let Some(db) = self.database.as_ref() {
+                    let sample = format!("{subject}｜{object}");
+                    if let Err(e) =
+                        crate::memory::record_predicate_candidate(db, predicate, Some(&sample))
+                            .await
+                    {
+                        tracing::warn!(error = %e, "remember: 谓词候选池记录失败（不影响拒收）");
+                    }
+                }
                 return Err(TianyanError::invalid_input(format!(
                     "remember: facts[{i}] 的 predicate `{predicate}` 不在关系词表里；\
                      可用：{}",

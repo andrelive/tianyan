@@ -309,7 +309,12 @@ impl EvolutionTask {
         let digest = self.collect_recent_digest(ctx, &last_run_at).await;
         let skill_usage = self.collect_skill_usage().await;
         let tool_health = self.collect_tool_health(ctx).await;
-        let structure = self.collect_structure(ctx).await;
+        let mut structure = self.collect_structure(ctx).await;
+        // 候选池（记忆本体 v0 第四批）：词表外谓词的尝试记录（写入侧拒收时留下）。
+        let candidates = self.collect_ontology_candidates(ctx).await;
+        if !candidates.is_empty() {
+            structure.push_str(&candidates);
+        }
         // 阶段 0c：候选合并组的**原文**。放在 `structure` 之后：结构层给「谁和谁像」，
         // 原文给「到底是不是同一件事」——后者才是合并与否的判据。
         let merge_sources = self.collect_merge_sources(ctx, reorg_plan.as_ref()).await;
@@ -853,6 +858,35 @@ impl EvolutionTask {
         out
     }
 
+    /// 词表外谓词候选池（记忆本体 v0 第四批）：写入侧拒收的 predicate 在这里，
+    /// 附 attempts 计数与最近样例——供综述员判断「归到现有 16 个关系之一 / 丢弃」。
+    async fn collect_ontology_candidates(&self, ctx: &TaskContext) -> String {
+        let Some(db) = ctx.db.as_ref() else {
+            return String::new();
+        };
+        match tianyan::memory::list_predicate_candidates(db, 20).await {
+            Ok(list) if !list.is_empty() => {
+                let mut out = String::from(
+                    "\n【本体候选·词表外谓词】（写入侧因不在 16 个受控关系里被拒收，attempts = 次数）\n",
+                );
+                for c in &list {
+                    out.push_str(&format!(
+                        "- {}（{} 次；例：{}）\n",
+                        c.predicate,
+                        c.attempts,
+                        c.sample.as_deref().unwrap_or("—")
+                    ));
+                }
+                out
+            }
+            Ok(_) => String::new(),
+            Err(e) => {
+                tracing::warn!(error = %e, "演化：读取谓词候选池失败");
+                String::new()
+            }
+        }
+    }
+
     // 七段材料各自独立成节，合成结构体只会把「哪一段没传」变成更难查的错；
     // 与 `ExecutionRepo::record` 同一处理（形参收敛记入债务，等材料段稳定后再收）。
     #[allow(clippy::too_many_arguments)]
@@ -1116,27 +1150,43 @@ impl EvolutionTask {
                 content,
                 abstract_text: first_line_truncated(&entry.content),
                 // 记忆本体 v0：谓词必须命中关系词表（id 或中文别名）→ 归一为规范 id；
-                // 词表外的谓词跳过（`warn!`）——它们属于候选池，不进断言层。
-                facts: m
-                    .facts
-                    .iter()
-                    .filter_map(|f| {
-                        match tianyan::common::types::MemoryRelation::resolve(&f.predicate) {
-                            Some(rel) => Some(tianyan::memory::NewFact {
-                                subject: f.subject.clone(),
-                                predicate: rel.id().to_string(),
-                                object: f.object.clone(),
-                            }),
-                            None => {
-                                tracing::warn!(
-                                    predicate = %f.predicate,
-                                    "演化事实谓词不在关系词表，已跳过（候选池）"
-                                );
-                                None
+                // 词表外的谓词跳过（`warn!`）并记入候选池（第四批），不进断言层。
+                facts: {
+                    let mut skipped: Vec<(String, String)> = Vec::new();
+                    let mapped: Vec<tianyan::memory::NewFact> = m
+                        .facts
+                        .iter()
+                        .filter_map(|f| {
+                            match tianyan::common::types::MemoryRelation::resolve(&f.predicate) {
+                                Some(rel) => Some(tianyan::memory::NewFact {
+                                    subject: f.subject.clone(),
+                                    predicate: rel.id().to_string(),
+                                    object: f.object.clone(),
+                                }),
+                                None => {
+                                    tracing::warn!(
+                                        predicate = %f.predicate,
+                                        "演化事实谓词不在关系词表，已跳过（进候选池）"
+                                    );
+                                    skipped
+                                        .push((f.predicate.clone(), format!("{}｜{}", f.subject, f.object)));
+                                    None
+                                }
+                            }
+                        })
+                        .collect();
+                    if let Some(db) = ctx.db.as_ref() {
+                        for (predicate, sample) in &skipped {
+                            if let Err(e) =
+                                tianyan::memory::record_predicate_candidate(db, predicate, Some(sample))
+                                    .await
+                            {
+                                tracing::warn!(error = %e, "演化：谓词候选池记录失败（不影响写入）");
                             }
                         }
-                    })
-                    .collect(),
+                    }
+                    mapped
+                },
                 // 演化推断的置信度：低于用户口述（1.0），高于模型自述（0.4）。
                 confidence: EVOLUTION_CONFIDENCE,
                 importance: entry.importance,
