@@ -87,6 +87,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   只能一份）；`cx.open_window(...)` 返回 `Task<Result<…>>` → `.await.expect(…)`。
   验证：`cargo check --all-targets`、gui-native 测试、`scroll-probe` 13 条、
   `.\scripts\test.ps1 lint` 全绿。
+
+### Fixed
+- **定时任务触发消息缺任务名与触发时间**：`ScheduledAgentTaskHandler` 此前把任务指令原文
+  直接作为用户消息（`Message::user(&self.prompt)`）——模型看不到「今天几号」，只能顺着
+  上文猜日期（实测「认知拓展」第 011 篇标成 2026-12-20，实际触发 2026-12-23 09:00；
+  顺着时间戳核对另有 4 篇日期同错）。现在新增 `fire_message(name, prompt, now)`：消息头
+  一行 `【定时任务「<任务名>」触发 · 2026-12-23 09:00（周三，+08:00）】` + 空行 + 指令原文；
+  `ensure_session` 与 `run_agent` 都走它（handler 新增 `name` 字段，`register` 传入）。
 ## [1.3.5] - 2026-12-15
 
 ### Changed

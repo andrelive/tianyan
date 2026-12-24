@@ -172,18 +172,38 @@ pub struct ScheduledAgentTaskHandler {
     /// 会话工作集注册表（ADR-035 §3：任务会话重建后失效缓存）。
     working_sets: Arc<tianyan::agent::working_set::WorkingSetRegistry>,
     task_id: String,
+    /// 任务名（写进触发消息的头行：模型据此知道「这是哪个任务」）。
+    name: String,
     workspace: String,
     prompt: String,
     /// 结果回写接口（不依赖 manager 具体类型——分层；桥实持 Weak 打破循环）。
     result_sink: Arc<dyn TaskResultSink>,
 }
 
+/// 定时任务触发的用户消息：**任务信息头 + 指令原文**。
+///
+/// 指令原文不含时间——模型此前只能顺着上文猜日期（实测「认知扁展」第 011 篇被
+/// 标成 2026-12-20，实际触发 2026-12-23 09:00；顺着时间戳核对还有 4 篇同错）。
+/// 头行把任务名与本次触发时刻（含星期、时区）交给模型，「今天是几号」不再需要猜。
+fn fire_message(name: &str, prompt: &str, now: chrono::DateTime<chrono::Local>) -> String {
+    use chrono::Datelike;
+    const WEEKDAYS: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+    let weekday = WEEKDAYS[now.weekday().num_days_from_monday() as usize];
+    format!(
+        "【定时任务「{name}」触发 · {}（{weekday}，{}）】\n\n{prompt}",
+        now.format("%Y-%m-%d %H:%M"),
+        now.format("%:z"),
+    )
+}
+
 impl ScheduledAgentTaskHandler {
+    #[allow(clippy::too_many_arguments)] // 构造注入的共享句柄（7 → 8：+ name）；为它套结构体只是多一层壳
     fn new(
         agent_lock: Arc<RwLock<Arc<dyn AgentCoordinator>>>,
         session_manager: Arc<dyn SessionManager>,
         working_sets: Arc<tianyan::agent::working_set::WorkingSetRegistry>,
         task_id: String,
+        name: String,
         workspace: String,
         prompt: String,
         result_sink: Arc<dyn TaskResultSink>,
@@ -193,6 +213,7 @@ impl ScheduledAgentTaskHandler {
             session_manager,
             working_sets,
             task_id,
+            name,
             workspace,
             prompt,
             result_sink,
@@ -261,7 +282,11 @@ impl ScheduledAgentTaskHandler {
         }
         if self
             .session_manager
-            .create_session_with_header(&sid, Message::user(&self.prompt), header)
+            .create_session_with_header(
+                &sid,
+                Message::user(fire_message(&self.name, &self.prompt, chrono::Local::now())),
+                header,
+            )
             .await
             .is_ok()
         {
@@ -282,7 +307,7 @@ impl ScheduledAgentTaskHandler {
     /// 永远显示成功（T0-11：模型调用全挂时用户看不到失败信号）。
     async fn run_agent(&self) -> Result<String, String> {
         let sid = self.ensure_session().await;
-        let msg = Message::user(&self.prompt);
+        let msg = Message::user(fire_message(&self.name, &self.prompt, chrono::Local::now()));
         let agent = self.agent_lock.read().await.clone();
         match agent.process_message(&sid, &msg, None, None, None).await {
             Ok(resp) => {
@@ -695,6 +720,7 @@ impl ScheduledAgentTaskManager {
             self.session_manager.clone(),
             self.working_sets.clone(),
             task.id.clone(),
+            task.name.clone(),
             task.workspace.clone(),
             task.prompt.clone(),
             self.result_sink(),
@@ -742,6 +768,21 @@ mod tests {
         assert_eq!(result.processed_count, 1);
         assert_eq!(text, "任务完成摘要");
         assert!(result.error.is_none());
+    }
+
+    /// 定时任务触发消息：任务信息头（任务名 + 触发时刻 + 星期 + 时区）+ 指令原文。
+    #[test]
+    fn fire_message_has_name_time_and_prompt() {
+        use chrono::TimeZone;
+        let now = chrono::Local
+            .with_ymd_and_hms(2026, 12, 23, 9, 0, 0)
+            .single()
+            .expect("本地时间");
+        let msg = fire_message("认知拓展", "写第 012 篇笔记", now);
+        assert!(msg.contains("定时任务「认知拓展」触发"), "{msg}");
+        assert!(msg.contains("2026-12-23 09:00"), "{msg}");
+        assert!(msg.contains("周三"), "{msg}");
+        assert!(msg.ends_with("写第 012 篇笔记"), "{msg}");
     }
 
     /// 会话 ID 生成幂等：task_id 已带 `sched-task-` 前缀时不再叠加
