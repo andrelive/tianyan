@@ -70,7 +70,7 @@
 2. **主语必须是实体 id**（`vfs_entities.id`：写入时压空白 + 小写并确保实体存在；
    存量由 `normalize_fact_subjects` 兜底，见 §7 第七批）。
 3. **基数事先声明**：单值关系下同一 `(subject, relation)` 只能有一条 `state='active'`。
-4. **必须带 `source_uri`**；断言可带 `valid_from`。
+4. **必须带 `source_uri`**；断言带 `valid_from`（何时起成立；第八批）。
 5. **词表有预算**：数量上限；新增需理由 + 最小引用数（候选词攒够引用才固化）。
 
 ---
@@ -250,3 +250,12 @@ embed-only 命中抽样有明显误判（「需要添加」→location、「岗�
 - 真库摸底（2026-12-23，只读）：3,938 行 active facts 中 subject 直接匹配
   `vfs_entities.id` 28.0%；小写/压空白后 +17.1%（→ 45.1%）；再用实体 aliases +1.3%；
   其余 53.6% 多为旧碎片（其中 1,859 个 distinct 只出现 1 次）。
+
+### 2026-12-23：`valid_from` 时间（v0 第八批）
+
+- 迁移 10：`ALTER TABLE vfs_facts ADD COLUMN valid_from TEXT`；迁移 11：存量回填
+  （`valid_from = updated_at`——用最后一次写入时刻近似「何时起成立」）。
+- `Fact` 加 `valid_from: Option<String>`；`facts_of` / `conflicts` 的 SELECT 加该列
+  （`row_to_fact` 第 9 列）。
+- `FactsRepo::put` 的两条 INSERT 均置 `valid_from = datetime('now')`（默认 = 写入时刻；
+  同值刷新不动它）。

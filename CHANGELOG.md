@@ -8,6 +8,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **`valid_from`：断言何时起成立（记忆本体 v0 第八批）**：迁移 10 加列
+  `vfs_facts.valid_from TEXT` + 迁移 11 存量回填（`= updated_at`）；`Fact` 加
+  `valid_from: Option<String>`（`facts_of` / `conflicts` 读取）；`FactsRepo::put` 的两条
+  INSERT 均置 `datetime('now')`（默认 = 写入时刻；同值刷新不动它）。
 - **实体 id 约束（记忆本体 v0 第七批）**：`core/src/memory/entity.rs`——
   `normalize_entity_id`（压空白 + 小写；storage-sqlite 的 `replace_entities` 改为引用
   core 这一份）+ `ensure_entity_on`（upsert 不覆盖已有实体的 kind / name / aliases）。

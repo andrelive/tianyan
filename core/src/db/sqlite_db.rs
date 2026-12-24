@@ -365,6 +365,16 @@ const MIGRATIONS: &[(u32, &str)] = &[
         9,
         "ALTER TABLE session_meta ADD COLUMN notice_cursor INTEGER",
     ),
+    // v10：事实的「何时起成立」（记忆本体 v0 第八批）。
+    //
+    // 之前只有 `updated_at`（最后一次写入时刻）——「这条结论从什么时候开始成立」不可见。
+    // `valid_from` 在插入时置 `datetime('now')`（默认 = 写入时刻）；存量行 NULL。
+    (10, "ALTER TABLE vfs_facts ADD COLUMN valid_from TEXT"),
+    // v11：存量回填——用 `updated_at`（最后一次写入时刻）近似「何时起成立」。
+    (
+        11,
+        "UPDATE vfs_facts SET valid_from = updated_at WHERE valid_from IS NULL",
+    ),
 ];
 
 /// 应用 `MIGRATIONS` 里尚未执行的迁移，并记录版本。

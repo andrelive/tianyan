@@ -71,6 +71,11 @@ pub struct Fact {
     pub state: FactState,
     /// 取代它的那条事实（仅 `Superseded` 有值）。
     pub superseded_by: Option<i64>,
+    /// 何时起成立（记忆本体 v0 第八批）。
+    ///
+    /// 写入时置 `datetime('now')`（默认 = 写入时刻）；存量行按 `updated_at` 回填
+    /// （迁移 11）。`None` = 未回填 / 未知。
+    pub valid_from: Option<String>,
 }
 
 /// [`FactsRepo::put`] 的落库结果。
@@ -185,8 +190,8 @@ impl FactsRepo {
                 return Ok(PutOutcome::Refreshed);
             }
             tx.execute(
-                "INSERT INTO vfs_facts (subject, predicate, object, source_uri, confidence, state)
-                 VALUES (?1,?2,?3,?4,?5,'active')",
+                "INSERT INTO vfs_facts (subject, predicate, object, source_uri, confidence, state, valid_from)
+                 VALUES (?1,?2,?3,?4,?5,'active',datetime('now'))",
                 params![subject, predicate, object, source_uri, confidence],
             )
             .map_err(|e| TianyanError::Custom(format!("db: 多值事实插入失败：{e}")))?;
@@ -233,8 +238,8 @@ impl FactsRepo {
 
         // ③ 插入新行（先插入再回填 superseded_by：新 id 由数据库给出）。
         tx.execute(
-            "INSERT INTO vfs_facts (subject, predicate, object, source_uri, confidence, state)
-             VALUES (?1,?2,?3,?4,?5,?6)",
+            "INSERT INTO vfs_facts (subject, predicate, object, source_uri, confidence, state, valid_from)
+             VALUES (?1,?2,?3,?4,?5,?6,datetime('now'))",
             params![
                 subject,
                 predicate,
@@ -320,7 +325,7 @@ impl FactsRepo {
         let conn = self.db.lock().await;
         let mut stmt = conn
             .prepare(
-                "SELECT id, subject, predicate, object, source_uri, confidence, state, superseded_by
+                "SELECT id, subject, predicate, object, source_uri, confidence, state, superseded_by, valid_from
                    FROM vfs_facts WHERE source_uri=?1 ORDER BY confidence DESC",
             )
             .map_err(|e| TianyanError::Custom(format!("db: 条目事实查询准备失败：{e}")))?;
@@ -336,7 +341,7 @@ impl FactsRepo {
         let conn = self.db.lock().await;
         let mut stmt = conn
             .prepare(
-                "SELECT id, subject, predicate, object, source_uri, confidence, state, superseded_by
+                "SELECT id, subject, predicate, object, source_uri, confidence, state, superseded_by, valid_from
                    FROM vfs_facts WHERE state='conflict' ORDER BY updated_at DESC LIMIT ?1",
             )
             .map_err(|e| TianyanError::Custom(format!("db: 冲突查询准备失败：{e}")))?;
@@ -384,6 +389,7 @@ fn row_to_fact(r: &rusqlite::Row<'_>) -> rusqlite::Result<Fact> {
         confidence: r.get::<_, f64>(5)? as f32,
         state: FactState::from_db(&state),
         superseded_by: r.get(7)?,
+        valid_from: r.get(8)?,
     })
 }
 
@@ -395,6 +401,19 @@ mod tests {
         let db = Database::open_in_memory().expect("内存库");
         db.init_schemas().await.expect("schema 初始化");
         FactsRepo::new(db)
+    }
+
+    /// 记忆本体 v0 第八批：新写入的事实带 `valid_from`（默认 = 写入时刻）。
+    #[tokio::test]
+    async fn test_put_sets_valid_from() {
+        let repo = repo().await;
+        repo.put("用户", "偏好语言", "中文", 0.6, "tianyan://m/a")
+            .await
+            .unwrap();
+        let facts = repo.facts_of("tianyan://m/a").await.unwrap();
+        assert_eq!(facts.len(), 1);
+        let vf = facts[0].valid_from.as_deref().unwrap_or("");
+        assert!(!vf.is_empty(), "新写入的事实必须有 valid_from");
     }
 
     /// 主题首次出现：插入为活值，可被主题归属查询看到。
@@ -706,6 +725,10 @@ mod tests {
         let facts = columns("vfs_facts");
         assert!(facts.contains(&"state".to_string()), "{facts:?}");
         assert!(facts.contains(&"superseded_by".to_string()), "{facts:?}");
+        assert!(
+            facts.contains(&"valid_from".to_string()),
+            "valid_from 列必须由迁移加上：{facts:?}"
+        );
         let executions = columns("executions");
         assert!(
             executions.contains(&"injected_uris".to_string()),
@@ -717,12 +740,15 @@ mod tests {
             "主题键列必须由迁移加上（ADR-063 B 路）：{entries:?}"
         );
 
-        // 迁移台账：基线 1 + v2..v8。
+        // 迁移台账：基线 1 + v2..v11。
         let max_version: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
                 r.get(0)
             })
             .expect("读迁移台账");
-        assert!(max_version >= 8, "迁移版本号应推进到 8，实际 {max_version}");
+        assert!(
+            max_version >= 11,
+            "迁移版本号应推进到 11，实际 {max_version}"
+        );
     }
 }
