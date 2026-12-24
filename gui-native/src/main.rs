@@ -1294,6 +1294,9 @@ fn main() {
                     cx.new(|cx| Root::new(view, window, cx))
                 },
             )
+            // gpui 0.3.0：`AsyncApp::open_window` 返回 `Task<Result<WindowHandle<_>>>`
+            // （此前是 `Result`）—— 在 `cx.spawn(async move |cx| …)` 里 await 即可。
+            .await
             .expect("failed to open window");
         })
         .detach();

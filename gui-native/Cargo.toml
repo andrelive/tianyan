@@ -19,11 +19,11 @@ tianyan-assembly = { path = "../assembly" }
 # 端口探测只避免端口冲突，不能避免「两个 server 同写一个数据目录」。
 tianyan-desktop = { path = "../desktop" }
 
-# GPUI 门面（绑 gpui-pre 快照）。
+# GPUI 门面（gpui-kit 1.x：默认后端 = 官方独立仓库的 gpui 0.3.0）。
 # tree-sitter* 必须显式开启，否则 Editor 静默无高亮。
-# 与天演共用同一个 tree-sitter 0.26（带 `links` 属性，同一二进制只能一个版本）；
-# 天演侧已从 0.25 升到 0.26（代码零改动，32 个 tools-code 测试全过）。
-gpui-kit = { version = "0.12", features = ["tree-sitter", "tree-sitter-rust"] }
+# 与天演共用同一个 tree-sitter 0.27（带 `links` 属性，同一二进制只能一个版本）；
+# 1.3.5 随 gpui-component 1.1（要求 ^0.27.2）从 0.26 升到 0.27，主 workspace 同版。
+gpui-kit = { version = "1.1", features = ["tree-sitter", "tree-sitter-rust"] }
 
 # 与后端同进程通信（HTTP/SSE）
 tokio = { version = "1.35", features = ["full"] }
@@ -90,27 +90,24 @@ strip = "symbols"
 
 # 开发构建下让 GPUI / 组件库 / 文本栈走 release 级优化
 [profile.dev.package]
-gpui-pre = { opt-level = 3 }
+gpui = { opt-level = 3 }
+gpui-base = { opt-level = 3 }
 gpui-component = { opt-level = 3 }
 gpui-kit = { opt-level = 3 }
 gpui-kit-assets = { opt-level = 3 }
+gpui-macros = { opt-level = 3 }
+# gpui-component 1.1 仍依赖 crates.io 的 `gpui-pre-macros 0.3.16`（宏 crate，沿用
+# gpui-pre 时代的包名）——不是旧 gpui-pre 引擎，删掉会让 dev 构建丢这项优化。
 gpui-pre-macros = { opt-level = 3 }
-gpui-pre-platform = { opt-level = 3 }
+gpui_platform = { opt-level = 3 }
 taffy = { opt-level = 3 }
 ttf-parser = { opt-level = 3 }
 
 
-# ── 本地 patch 的 gpui-pre ──────────────────────────────────────────────
+# ── 本地 patch 的 gpui（升级到官方 gpui 0.3.0 后重新 vendor + 平移 patch） ──
 #
-# 这是一份**维护中的分叉**，不是可随手 `cargo update` 的依赖：
-# `vendor/gpui-pre/src/elements/list.rs` 里有 4 个 `[天演 patch]` 标记
-# （3 处行为修改 + 1 处 `#[allow(dead_code)]`）：`scroll()` 先把位置钳到
-# `scroll_max` 再减 delta、跟随只由**用户滚动**驱动且只有「下滚到内容末尾」
-# 才重新跟随、`layout_items()` 删掉「位置回到末尾 ⇒ 重新跟随」判据。
-#
-# 修改清单、每处理由与**升级流程**见 `vendor/gpui-pre/PATCHES.md`。
-# 升级 gpui-pre 时必须逐条平移这 4 个标记，并用 `gui-native/scroll-probe`
-# 判定能否退役（删掉某处 patch 后 7 条仍全绿才允许删）；否则「上滚被拽回 /
-# 切回会话跳变」会静默复活（编译照过、单测照绿，只有用户上滚或切回时才表现为「又跳了」）。
+# 0.12 → 1.1 后后端是官方独立仓库的 gpui 0.3.0（`gpui-pre` 那个 crate 名不再存在）。
+# `vendor/gpui/src/elements/list.rs` 里是平移过来的 `[天演 patch]` 标记；
+# 修改清单与升级流程见 `vendor/gpui/PATCHES.md`。
 [patch.crates-io]
-gpui-pre = { path = "vendor/gpui-pre" }
+gpui = { path = "vendor/gpui" }

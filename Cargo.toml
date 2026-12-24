@@ -127,7 +127,9 @@ cargo_metadata = "0.23"
 # 注意：runtime 需 ≥0.25 —— 最新 grammar 补丁（tree-sitter-rust 0.24.x、
 # tree-sitter-python 0.23.6 等）由 tree-sitter 0.25 生成器重新生成（grammar ABI 15），
 # 0.24.x runtime（最高 ABI 14）无法加载（Incompatible language version 15）。
-tree-sitter = "0.26"
+# 0.27：gpui-kit 1.1（gpui-component 1.1）要求 `tree-sitter ^0.27.2`；同一二进制只能
+# 有一个 `links = "tree-sitter"`，故主 workspace 的 runtime 随之对齐到 0.27。
+tree-sitter = "0.27"
 tree-sitter-rust = "0.24"
 tree-sitter-typescript = "0.23"
 tree-sitter-javascript = "0.23"

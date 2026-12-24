@@ -1,11 +1,11 @@
 # scroll-probe — 消息列表滚动语义的回归回路
 
-给 `gui-native/vendor/gpui-pre`（`list.rs` 的 21 处 `[天演 patch]`）提供一条**能跑**的
+给 `gui-native/vendor/gpui`（`list.rs` 的 8 处 `[天演 patch]`）提供一条**能跑**的
 自动化验证。GUI 层面测不到这些：引擎的滚动/跟随/测量状态在 `ListState` 内部，
 人肉点界面无法判定「1px 的上滚到底有没有被吞掉」「位置是不是被某帧悄悄挪了」。
 
 ```powershell
-# 首次会完整编译一次 gpui-pre（含 test-support），之后是增量
+# 首次会完整编译一次 gpui（含 test-support），之后是增量
 cargo test --manifest-path gui-native\scroll-probe\Cargo.toml
 ```
 

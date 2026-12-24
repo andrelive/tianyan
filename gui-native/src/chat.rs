@@ -2443,7 +2443,7 @@ fn render_artifact_chip(f: ArtifactRow, workdir: std::rc::Rc<Option<String>>) ->
     let p_open = f.path.clone();
     let p_reveal = f.path.clone();
 
-    // 文件名：删除项加删除线并淡化。`Styled::line_through()` 是 gpui-pre 自带的
+    // 文件名：删除项加删除线并淡化。`Styled::line_through()` 是 gpui 自带的
     // （`src/styled.rs`，给 `text_style().strikethrough` 设 1px 厚度），会级联到该元素内的文字。
     let mut name_el = div()
         .max_w(px(220.))

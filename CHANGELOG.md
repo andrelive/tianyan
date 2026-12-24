@@ -75,6 +75,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   （definition / purpose / location / source）照旧按置信度取代；`violating_topics()`
   只统计单值关系。词表与能力问题见 `docs/architecture/memory-ontology.md`。
 
+- **GPUI 栈升级：`gpui-kit 0.12` → `1.1`（默认后端切到官方独立仓库的 `gpui 0.3.0`）**：
+  Zed 于 2026-12-09 把 GPUI 拆到 `zed-industries/gpui` 并发布 `gpui 0.3.0`，
+  `gpui-pre` 引擎快照包不再存在（gpui-kit 1.1 的默认 feature 仍叫 `gpui-pre`，
+  但它指向官方 `gpui 0.3.0`；另有一个可选后端 feature `gpui-fast`，本仓库未启用，
+  宏 crate `gpui-pre-macros 0.3.16` 仍被 gpui-component 依赖）。改动：
+  `gpui-kit = "1.1"`；`profile.dev.package` 的 `gpui-pre` → `gpui` / `gpui_platform`，
+  并补 `gpui-base` / `gpui-macros`；`[patch.crates-io] gpui = { path = "vendor/gpui" }`（`vendor/gpui-pre`
+  已删，8 个 `[天演 patch]` 逐条平移到 gpui 0.3.0 的 `list.rs`）；`tree-sitter`
+  0.26 → 0.27（gpui-component 1.1 要求 `^0.27.2`，同一二进制 `links = "tree-sitter"`
+  只能一份）；`cx.open_window(...)` 返回 `Task<Result<…>>` → `.await.expect(…)`。
+  验证：`cargo check --all-targets`、gui-native 测试、`scroll-probe` 13 条、
+  `.\scripts\test.ps1 lint` 全绿。
 ## [1.3.5] - 2026-12-15
 
 ### Changed

@@ -1400,7 +1400,7 @@ impl ClientApp {
     /// 已完成项只做置灰：置灰 + 勾选图标已经足够区分，不再叠删除线。
     ///
     /// （订正：早先这里写的是「GPUI 的 `Styled` 没有对应笔画修饰」，那是错的。`Styled`
-    /// 有 `line_through()` / `underline()` / `text_decoration_color()`，见 gpui-pre
+    /// 有 `line_through()` / `underline()` / `text_decoration_color()`，见 gpui
     /// `src/styled.rs`，产出物 chip 的删除项就在用它。）
     pub(crate) fn render_todo_bar(&self, cx: &mut Context<Self>) -> AnyElement {
         if self.data().todos.is_empty() && self.data().goals.is_empty() {
