@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.6] - 2026-12-23
+
 ### Added
 - **`valid_from`：断言何时起成立（记忆本体 v0 第八批）**：迁移 10 加列
   `vfs_facts.valid_from TEXT` + 迁移 11 存量回填（`= updated_at`）；`Fact` 加
