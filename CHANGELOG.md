@@ -104,6 +104,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **存储**：`move_entry_structure` 一并迁移 `vfs_entries.topic`（此前 `write_entry`
   列清单不含 topic → 搬家后主题键丢失）；迁移 v5 在建 `uq_facts_value` 前先按
   (confidence 高, id 小) 去重（存量重复不再导致启动失败）。
+- **演化删除通道可能删掉唯一归档副本**：`task-evolution` 的 `find_entry` 跳过
+  `is_archive_path` 归档子树——删除通道拿它找「活条目」，命中
+  `memory/archive/{id}` 会让 `archive == original`（同一个 URI），写回后
+  `delete(&original)` 把唯一的归档副本自己删掉（内容不可恢复）。补回归用例。
+- **`get_task_log` `limit=0` 翻页打转**：`limit` 钳到 `[1, 1MB]`（旧实现只有上限
+  → `limit=0` 读出 0 字节、`next_offset == offset`，按游标循环的客户端会原地打转）；
+  `offset` 越界钳到文件尾（不再原样回显）。
+- **`scheduled_agent_tasks.json` 落盘不原子**：改同目录 temp + rename
+  （`write_file_atomic`），失败 `error!` 不再 `let _ =` 吞掉；读取解析失败时把坏
+  文件隔离为 `.corrupt-<ts>` + `warn!`（旧实现直接 `return`，一次半写就让全部
+  用户定时任务无声消失且无据可查）。补隔离回归用例。
+- **死配置清理**：删 `EvolutionConfig.mechanism` / `idle_episode_hours`、
+  `CompressionConfig.preserve_recent_messages` / `min_messages_to_compress`
+  （核实无任何生产读取点；默认 `Hybrid` 策略走全量摘要）。
+- **GUI 诊断与偏好落点**：`scroll_diag` 改默认关闭（`TIANYAN_GUI_SCROLL_DIAG=1`
+  才开）、开启时缓冲批量落盘（8 KB / 2 s，不再每行 3 次同步系统调用）、产物路径
+  跟 `storage.data_dir` 走（`{data_dir}/logs/gui-scroll.log`，原写死
+  `%LOCALAPPDATA%\tianyan\logs`）；客户端 `gui-prefs.json` 从数据目录（服务端
+  独占写域）移到配置目录侧（与 `tianyan.toml` 同级）+ 原子写 + 旧位置兼容读。
+- **已知限制**：`docs/known-limits.md` 补第 16 条（`executions.injected_uris` 写侧
+  零生产者，恒 NULL）。
 
 ## [1.3.6] - 2026-12-23
 

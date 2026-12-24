@@ -2647,6 +2647,10 @@ async fn collect_memory_inventory(
 /// 而规则/技能/记忆条目在 VFS 中均为文件——演化删除通道自上线起从未命中过
 /// 任何目标（"删除目标不存在，跳过"被静默吞掉），三个软删归档目录恒为空。
 /// 旧测试以目录形态的 mock 条目掩盖了该缺陷（与生产数据形态不一致）。
+///
+/// **跳过归档子树**（`is_archive_path`）：删除通道拿它找「活条目」——命中
+/// `memory/archive/{id}` 会让 `archive == original`（同一个 URI），写回后
+/// `delete(&original)` 把唯一的归档副本自己删掉（内容不可恢复）。清单递归同理。
 async fn find_entry(
     ctx: &TaskContext,
     uri: &TianyanUri,
@@ -2661,6 +2665,9 @@ async fn find_entry(
         Err(_) => return Ok(None),
     };
     for entry in entries {
+        if is_archive_path(entry.uri()) {
+            continue;
+        }
         let entry_name = entry.uri().path().last().cloned().unwrap_or_default();
         if entry_name == name {
             return Ok(Some(entry.uri().clone()));
@@ -3121,6 +3128,49 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(archived, "旧案例内容", "归档副本应保留内容（真实后端）");
+    }
+
+    /// 审查回归：删除通道的查找不得命中归档子树本身。
+    ///
+    /// 判别力：`find_entry` 不做 `is_archive_path` 过滤时，只剩归档副本的
+    /// `memory/archive/{id}` 会被当成「活条目」→ `archive == original`（同一个
+    /// URI）→ 写回后 `delete(&original)` 把唯一的归档副本自己删掉（不可恢复）。
+    #[tokio::test]
+    async fn test_apply_deletion_does_not_touch_archive_copy() {
+        let vfs = real_vfs().await;
+        let ctx = make_context_with_config(vfs.clone(), tianyan::config::TianyanConfig::default());
+        let task = EvolutionTask::new(
+            Arc::new(FakeExecutor {
+                response: "{}".to_string(),
+            }),
+            10,
+        );
+        // 活跃位置已不存在，只剩归档副本
+        let archive = TianyanUri::new(
+            ContextNamespace::Memory,
+            vec!["archive".to_string(), "old-case".to_string()],
+        );
+        vfs.write_content(&archive, "归档内容").await.unwrap();
+        vfs.write_abstract(&archive, "[已归档] 旧摘要")
+            .await
+            .unwrap();
+
+        let d = DeletionPlan {
+            kind: "memory".to_string(),
+            id: "old-case".to_string(),
+            reason: "已过时".to_string(),
+        };
+        task.apply_deletion(&ctx, &d).await.unwrap();
+
+        assert!(
+            vfs.exists(&archive).await.unwrap(),
+            "只剩归档副本时，删除通道不得把归档副本删掉"
+        );
+        let content = vfs
+            .read_content(&archive, ContentLevel::Detail)
+            .await
+            .unwrap();
+        assert_eq!(content, "归档内容");
     }
 
     // ── id 归一化与消歧（2026-10-17 数据审计：23 条畸形路径的防复发）─────

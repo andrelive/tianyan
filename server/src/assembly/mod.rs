@@ -216,7 +216,7 @@ pub type ApprovalGateFactory = Arc<
 /// 模型名 + 模型规格），返回值是内核唯一认识的上下文端口。
 ///
 /// 为什么把「怎么配」放进工厂而不是留在本库：
-/// - `context_window` 与模型规格的联动、`preserve_recent_messages = 6`、
+/// - `context_window` 与模型规格的联动、
 ///   `summary_model` 的取值、`default_top_k` / `learned_rules_top_k` 的读取，迁移前
 ///   散在 `AgentBuilder::build`（core）与 `server/src/agent_builder.rs`（本库）；
 /// - 现在它们是**压缩/检索策略**（B 级，随插件自由演进），因此映射集中在

@@ -297,9 +297,79 @@ pub async fn cancel_task(
     })))
 }
 
+/// 分页 `limit` 下限（字节）。
+///
+/// `limit=0` 必须钳到 1：旧实现只 `min(1MB)` 没有下限，`vec![0u8; 0]` 读出 `n = 0` →
+/// `next = offset + 0 = offset` 且 `offset < total` → 返回 `next_offset == offset`，
+/// 按 `next_offset` 循环翻页的客户端会**原地打转**（无限重复同一段）。
+const MIN_LOG_SLICE_BYTES: usize = 1;
+
+/// 分页 `limit` 上限（字节）：单次响应体不超过 1MB。
+const MAX_LOG_SLICE_BYTES: usize = 1024 * 1024;
+
+/// 分页 `limit` 缺省（字节）。
+const DEFAULT_LOG_SLICE_BYTES: usize = 64 * 1024;
+
+/// 一次日志分页读取的结果（把「读哪一段」与「HTTP 响应怎么拼」分开，钳制可单测）。
+struct LogSlice {
+    /// 本段文本（UTF-8 有损解码）。
+    content: String,
+    /// 本次实际起始偏移（已钳到 `0..=total`）。
+    offset: u64,
+    /// 下次起始偏移；已到文件尾时为 `None`。
+    next_offset: Option<u64>,
+    /// 文件总字节数。
+    total: u64,
+}
+
+/// `offset` 钳制：越界（大于文件长度）时收敛到文件尾（读取返回空段、`next_offset = None`），
+/// 不再把 `u64::MAX` 之类的值原样回显给客户端。
+fn clamp_log_offset(offset: u64, total: u64) -> u64 {
+    offset.min(total)
+}
+
+/// 读取日志文件的一段（分页窗口）：`limit` 钳到 `[1, 1MB]`，`offset` 钳到 `[0, total]`。
+async fn read_log_slice(
+    path: &std::path::Path,
+    offset: u64,
+    limit: usize,
+) -> Result<LogSlice, ApiError> {
+    use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| ApiError::Internal(format!("打开日志失败：{e}")))?;
+    let total = file
+        .metadata()
+        .await
+        .map_err(|e| ApiError::Internal(format!("读取日志元数据失败：{e}")))?
+        .len();
+    let offset = clamp_log_offset(offset, total);
+    let limit = limit.clamp(MIN_LOG_SLICE_BYTES, MAX_LOG_SLICE_BYTES);
+    file.seek(std::io::SeekFrom::Start(offset))
+        .await
+        .map_err(|e| ApiError::Internal(format!("定位日志失败：{e}")))?;
+    let mut buf = vec![0u8; limit];
+    let n = file
+        .read(&mut buf)
+        .await
+        .map_err(|e| ApiError::Internal(format!("读取日志失败：{e}")))?;
+    buf.truncate(n);
+    let content = String::from_utf8_lossy(&buf).into_owned();
+    let next = offset + n as u64;
+    Ok(LogSlice {
+        content,
+        offset,
+        // next == total 即文件尾（含空文件 offset=total=0 的情形）→ 没有下一页
+        next_offset: (next < total).then_some(next),
+        total,
+    })
+}
+
 /// 后台命令日志分页读取（ADR-028：精确回看——滚动查看器按需加载）。
 ///
-/// 参数：offset（字节偏移，默认 0）、limit（最大字节数，默认 64KB）。
+/// 参数：offset（字节偏移，默认 0；越界钳到文件尾）、limit（最大字节数，默认
+/// 64KB，钳到 1 字节 ～ 1MB——`limit=0` 不再让翻页游标原地打转）。
 /// 返回：content（该段文本）、offset（本次起始）、next_offset（下次起始，
 /// 文件尾时为 None）、total（文件总字节数）。
 pub async fn get_task_log(
@@ -307,8 +377,6 @@ pub async fn get_task_log(
     Path(task_id): Path<String>,
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    use tokio::io::{AsyncReadExt, AsyncSeekExt};
-
     let agent = state.agent().await;
     let task = agent
         .background_tasks()
@@ -326,33 +394,67 @@ pub async fn get_task_log(
     let limit: usize = params
         .get("limit")
         .and_then(|v| v.parse().ok())
-        .unwrap_or(64 * 1024)
-        .min(1024 * 1024);
-
-    let mut file = tokio::fs::File::open(&path)
-        .await
-        .map_err(|e| ApiError::Internal(format!("打开日志失败：{e}")))?;
-    let total = file
-        .metadata()
-        .await
-        .map_err(|e| ApiError::Internal(format!("读取日志元数据失败：{e}")))?
-        .len();
-    file.seek(std::io::SeekFrom::Start(offset))
-        .await
-        .map_err(|e| ApiError::Internal(format!("定位日志失败：{e}")))?;
-    let mut buf = vec![0u8; limit];
-    let n = file
-        .read(&mut buf)
-        .await
-        .map_err(|e| ApiError::Internal(format!("读取日志失败：{e}")))?;
-    buf.truncate(n);
-    let content = String::from_utf8_lossy(&buf).into_owned();
-    let next = offset + n as u64;
+        .unwrap_or(DEFAULT_LOG_SLICE_BYTES);
+    let slice = read_log_slice(std::path::Path::new(&path), offset, limit).await?;
     Ok(Json(serde_json::json!({
         "task_id": task_id,
-        "content": content,
-        "offset": offset,
-        "next_offset": if next >= total { serde_json::Value::Null } else { serde_json::json!(next) },
-        "total": total,
+        "content": slice.content,
+        "offset": slice.offset,
+        "next_offset": match slice.next_offset {
+            Some(next) => serde_json::json!(next),
+            None => serde_json::Value::Null,
+        },
+        "total": slice.total,
     })))
+}
+
+#[cfg(test)]
+mod log_paging_tests {
+    use super::*;
+
+    /// 审查 Q1-1：`limit=0` 不得让翻页游标原地打转。
+    ///
+    /// 判别力：旧实现 `limit` 只 `min(1MB)`、无下限 → `limit=0` 时 `n = 0` →
+    /// `next_offset == offset`（且非 None），按它循环拉取会无限重复同一段。
+    #[tokio::test]
+    async fn zero_limit_still_advances_cursor() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let path = dir.path().join("cmd_1.log");
+        std::fs::write(&path, "hello world").expect("写测试日志");
+
+        let slice = read_log_slice(&path, 0, 0).await.expect("limit=0 应可读");
+        assert_eq!(slice.offset, 0);
+        assert_eq!(
+            slice.content.len(),
+            MIN_LOG_SLICE_BYTES,
+            "limit=0 必须钳到至少 1 字节（否则 content 为空 → 游标不动）"
+        );
+        assert_eq!(
+            slice.next_offset,
+            Some(MIN_LOG_SLICE_BYTES as u64),
+            "next_offset 必须严格大于 offset（翻页才前进）"
+        );
+        assert_eq!(slice.total, 11);
+    }
+
+    /// 上限不变、默认值不变；`offset` 越界钳到文件尾（不给客户端回显离谱偏移）。
+    #[tokio::test]
+    async fn limit_upper_bound_and_offset_clamp() {
+        let dir = tempfile::tempdir().expect("临时目录");
+        let path = dir.path().join("cmd_2.log");
+        std::fs::write(&path, "abc").expect("写测试日志");
+
+        let slice = read_log_slice(&path, 0, usize::MAX)
+            .await
+            .expect("读取应成功");
+        assert_eq!(slice.content, "abc", "一次读完");
+        assert_eq!(slice.next_offset, None, "文件尾 → 没有下一页");
+
+        let slice = read_log_slice(&path, u64::MAX, DEFAULT_LOG_SLICE_BYTES)
+            .await
+            .expect("越界 offset 应可读");
+        assert_eq!(slice.offset, 3, "offset 钳到文件尾（= total）");
+        assert_eq!(slice.content, "");
+        assert_eq!(slice.next_offset, None, "越界不得回显 next_offset");
+    }
 }

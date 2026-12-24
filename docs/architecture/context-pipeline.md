@@ -139,17 +139,16 @@
 | `DEFAULT_CONTEXT_WINDOW` | `128000` | 默认上下文窗口（token） |
 | `DEFAULT_COMPRESSION_THRESHOLD` | `0.6` | **触发线**：占用 > 窗口 × 0.6 时压缩 |
 | `CRITICAL_THRESHOLD_RATIO` | `0.8` | **仅标记**临界（用于 `CompressionStatus.is_critical`，不额外动作） |
-| `DEFAULT_PRESERVE_RECENT` | `10` | 保留最近消息数（配置字段） |
-| `DEFAULT_MIN_MESSAGES_TO_COMPRESS` | `6` | 最小压缩消息数（配置字段） |
 | `MIN_MESSAGES_BEFORE_COMPRESSION` | `6` | **压缩点之后**至少积累的消息数，硬门槛（定义于 `core/src/agent/agent_core.rs:33`） |
 
 > **注**：触发线在 2026-09 从 0.5 上调到 0.6（在仍有余量时保留原文，减少压缩频次与摘要损耗）。
 > `CRITICAL_THRESHOLD_RATIO` 只影响 `get_status`（`mod.rs:397-…`）的状态展示，不触发动作。
 >
-> `preserve_recent_messages` / `min_messages_to_compress` 是 `CompressionConfig` 的配置字段，
-> 但**当前默认策略 `Hybrid` 走全量摘要**（`compress_hybrid`，`mod.rs:371-392`：所有消息进一条摘要，
-> 不保留原文），并未实际使用这两个字段；`Select` 策略（`compress_by_selection`）也不按它们保留。
-> 消息数下限实际由 `MIN_MESSAGES_BEFORE_COMPRESSION` 在 `agent_core` 侧把关。**（待核实是否有意保留）**
+> `CompressionConfig` 只保留真正生效的字段（`context_window` / `compression_threshold` / `strategy` /
+> `summary_model` / `max_summary_tokens`）：曾经的 `preserve_recent_messages` /
+> `min_messages_to_compress` 无任何生产读取点（默认策略 `Hybrid` 走全量摘要，`compress_hybrid`
+> 把全部消息压成一条摘要、不保留原文），已于 1.3.6 审查第 4 波删除。
+> 消息数下限由 `MIN_MESSAGES_BEFORE_COMPRESSION` 在 `agent_core` 侧把关。
 
 ### 4.2 触发时机：只在一轮收尾检查一次
 

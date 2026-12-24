@@ -1314,8 +1314,6 @@ mod tests {
             // 用例固定 0.5 阈值（触发线 50：真实 usage 60 > 50 必触发），
             // 不随默认阈值调整而漂移（默认值语义由 compression 模块测试覆盖）。
             compression_threshold: 0.5,
-            min_messages_to_compress: 3,
-            preserve_recent_messages: 2,
             ..Default::default()
         };
         let compressor = ContextCompressor::new(mock_chat("Summarized conversation."), config);
@@ -1354,8 +1352,6 @@ mod tests {
         // 模拟大窗口：100 万 × 0.5 = 触发线 50 万，小 token 数远低于阈值
         let config = CompressionConfig {
             context_window: 1_000_000,
-            min_messages_to_compress: 3,
-            preserve_recent_messages: 2,
             ..Default::default()
         };
         let compressor = ContextCompressor::new(mock_chat("Summarized."), config);
@@ -1407,8 +1403,6 @@ mod tests {
         };
         let config = CompressionConfig {
             context_window: 100,
-            min_messages_to_compress: 3,
-            preserve_recent_messages: 2,
             ..Default::default()
         };
         let compressor =
@@ -1455,8 +1449,6 @@ mod tests {
         );
         let config = CompressionConfig {
             context_window: 100,
-            min_messages_to_compress: 3,
-            preserve_recent_messages: 2,
             ..Default::default()
         };
         // 模型恒返回空内容（偶发空响应在单次重试后仍空的最坏情况）

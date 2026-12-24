@@ -998,7 +998,8 @@ impl Render for ClientApp {
         if vh > px(0.) {
             self.last_viewport_h = vh;
         }
-        // 逐帧探针（默认开启，`TIANYAN_GUI_SCROLL_DIAG=0` 关闭）。
+        // 逐帧探针（**默认关闭**，`TIANYAN_GUI_SCROLL_DIAG=1` 开启；开启后也是先缓
+        // 冲再批量落盘，不再每行做 3 次同步系统调用）。
         //
         // 位置 / 条数 / 视口高 / 上滚标志**任一变化**才落一行 —— 滚动缺陷的现场就是
         // 「用户没动手、位置却变了」的那一帧，前后两行即是现场。字段判读口径见
@@ -1411,13 +1412,15 @@ mod send_slot_tests {
 
     fn slots_with_draft() -> HashMap<String, SessionData> {
         let mut slots: HashMap<String, SessionData> = HashMap::new();
-        let mut draft = SessionData::default();
-        draft.session_model = Some(("ollama".to_string(), "deepseek:1017".to_string()));
-        draft.thinking = Some("max".to_string());
-        draft.thinking_loaded = true;
-        // 会话事实（**不能**跟着搬）
-        draft.message_total = 42;
-        draft.current_title = "旧标题".to_string();
+        let draft = SessionData {
+            session_model: Some(("ollama".to_string(), "deepseek:1017".to_string())),
+            thinking: Some("max".to_string()),
+            thinking_loaded: true,
+            // 会话事实（**不能**跟着搬）
+            message_total: 42,
+            current_title: "旧标题".to_string(),
+            ..SessionData::default()
+        };
         slots.insert(String::new(), draft);
         slots
     }

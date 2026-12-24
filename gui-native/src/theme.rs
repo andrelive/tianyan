@@ -445,13 +445,36 @@ pub(crate) fn sync_component_theme(palette: Palette, cx: &mut gpui_kit::App) {
     Theme::change(mode, None, cx);
 }
 
-/// 客户端偏好文件（外观这类 GUI 侧选择）。
+/// 客户端偏好文件名（配置目录侧，与 `tianyan.toml` 同级）。
+const PREFS_FILE_NAME: &str = "gui-prefs.json";
+
+/// 客户端偏好文件路径：**配置目录侧**（与 `tianyan.toml` 同级，`~/.tianyan/gui-prefs.json`）。
 ///
 /// 不进 `tianyan.toml`：那是**服务端配置**，改它要走 `PUT /config` 热更新
 /// （整个 agent 会被重建）—— 为切个主题重建 agent 显然不对。也不进 VFS：
-/// 这是本机 UI 偏好，与 `todos.json` / `scheduled_agent_tasks.json` 同类，
-/// 属运行期状态文件。
-pub(crate) fn gui_prefs_path() -> std::path::PathBuf {
+/// 这是本机 UI 偏好，属运行期状态文件。
+///
+/// 为什么**不**放数据目录（1.3.6 审查 Q4）：`{data_dir}` 是**服务端独占**的写域
+/// （ADR-023 §4：整体搬迁是唯一的跨目录写通道）。客户端进程往里写自己的文件有
+/// 两个后果：① 数据目录整体搬迁时把 UI 偏好一起搬走 —— 而它是「本机这份安装」
+/// 的选择，换盘/换机器不该跟着跑；② 两个客户端指同一个数据目录时，读-改-写无锁，
+/// 后写者覆盖先写者的整个文件（两个偏好维度一起丢）。配置目录（`~/.tianyan/`，
+/// `find_config_file()` / `default_config_path()` 给的位置）本来就属于本机这份
+/// 安装，才是对的地方。
+///
+/// 取不到配置目录（没有 home 目录这类极端情况）返回 `None`：调用方保持 best
+/// effort —— 读走旧位置兼容，写直接放弃（丢了只是回默认主题），不 panic。
+pub(crate) fn gui_prefs_path() -> Option<std::path::PathBuf> {
+    let cfg = tianyan_service_config::find_config_file()
+        .or_else(tianyan_service_config::default_config_path)?;
+    Some(cfg.parent()?.join(PREFS_FILE_NAME))
+}
+
+/// 旧位置（1.3.6 之前）：`{data_dir}/gui_prefs.json`。
+///
+/// **只读**兼容：新位置没有文件时把旧值读出来（用户不会因为升级丢掉配色/块体风格），
+/// 但不再往数据目录写 —— 下一次保存就落到新位置。
+fn legacy_prefs_path() -> std::path::PathBuf {
     tianyan::config::get_config()
         .storage
         .data_dir
@@ -465,9 +488,10 @@ pub(crate) fn gui_prefs_path() -> std::path::PathBuf {
 /// `{"theme": ...}` 整份覆盖，加了第二个键之后就会把另一个维度抹掉
 /// （用户切配色 → 块体风格回默认，反之亦然）。
 fn load_prefs() -> serde_json::Value {
-    std::fs::read_to_string(gui_prefs_path())
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+    let raw = gui_prefs_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .or_else(|| std::fs::read_to_string(legacy_prefs_path()).ok());
+    raw.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
         .filter(|v| v.is_object())
         .unwrap_or_else(|| serde_json::json!({}))
 }
@@ -497,8 +521,26 @@ fn merge_pref(mut v: serde_json::Value, key: &str, value: &str) -> serde_json::V
 /// 合并写一个字符串偏好，保留其它键（失败静默：丢了只是回默认值）。
 fn save_pref(key: &str, value: &str) {
     let merged = merge_pref(load_prefs(), key, value);
-    if let Ok(text) = serde_json::to_string_pretty(&merged) {
-        let _ = std::fs::write(gui_prefs_path(), text);
+    let Ok(text) = serde_json::to_string_pretty(&merged) else {
+        return;
+    };
+    // 取不到配置目录就放弃（见 [`gui_prefs_path`]）：偏好丢了只是回默认值，
+    // 不值得为它落回数据目录或打扰用户。
+    let Some(path) = gui_prefs_path() else {
+        return;
+    };
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    // 原子写（同目录临时文件 → rename）：偏好是「读-改-写」，直接 `write` 中途被
+    // 打断会留下半截 JSON，下次读把两个维度一起丢回默认值。
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, text).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return;
+    }
+    if std::fs::rename(&tmp, &path).is_err() {
+        let _ = std::fs::remove_file(&tmp);
     }
 }
 

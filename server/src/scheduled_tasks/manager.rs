@@ -577,6 +577,139 @@ pub struct ScheduledAgentTaskManager {
     registrar: Arc<dyn TaskRegistrar>,
 }
 
+/// 临时文件序号（同进程并发保存时不撞名，避免互相删掉对方正在写的临时文件）。
+static TMP_FILE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 目标文件同目录下的临时文件名：`{filename}.tmp.{pid}.{nanos}.{seq}`。
+///
+/// 与目标同目录 → `rename` 不跨卷（失败也不会留下「写了一半的正式文件」）。
+fn tmp_sibling_path(path: &Path) -> PathBuf {
+    let base = sibling_base_name(path);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_FILE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = format!("{base}.tmp.{}.{nanos}.{seq}", std::process::id());
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+/// 坏文件隔离副本路径：同目录 `{filename}.corrupt-{unix_secs}`。
+fn corrupt_backup_path(path: &Path) -> PathBuf {
+    let base = sibling_base_name(path);
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let name = format!("{base}.corrupt-{secs}");
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(name),
+        _ => PathBuf::from(name),
+    }
+}
+
+/// 目标文件的文件名部分（派生同目录临时 / 备份文件名用）。
+fn sibling_base_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "scheduled_agent_tasks.json".to_string())
+}
+
+/// 原子写入：同目录临时文件 → `rename` 覆盖目标。
+///
+/// 形态与 `tianyan-service-config::loader::write_atomic` 一致：写或 `rename` 失败
+/// 都会清理临时文件并把 IO 错误包装成 `TianyanError` 上抛（调用方只 `warn!/error!`，
+/// 不静默吞掉）。目标已存在时 `rename` 直接覆盖（POSIX `rename` /
+/// Windows `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`）。
+fn write_file_atomic(path: &Path, content: &str) -> Result<(), TianyanError> {
+    let tmp_path = tmp_sibling_path(path);
+
+    if let Err(e) = std::fs::write(&tmp_path, content) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(TianyanError::Custom(format!(
+            "server: scheduled_tasks: 写临时文件失败（{}）：{e}",
+            tmp_path.display()
+        )));
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(TianyanError::Custom(format!(
+            "server: scheduled_tasks: 替换任务文件失败（{}）：{e}",
+            path.display()
+        )));
+    }
+
+    Ok(())
+}
+
+/// 坏文件隔离（best effort）：同目录 `{filename}.corrupt-{unix_secs}`。
+///
+/// 先试改名（原路径清空 → 下次保存直接写新文件、下次启动不再重复隔离同一份坏
+/// 文件）；改名失败退回复制；两者都失败仅 `warn`，不阻断启动。
+fn quarantine_corrupt_file(path: &Path) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+    let backup = corrupt_backup_path(path);
+    if std::fs::rename(path, &backup).is_ok() {
+        return Some(backup);
+    }
+    match std::fs::copy(path, &backup) {
+        Ok(_) => Some(backup),
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                backup = %backup.display(),
+                error = %e,
+                "定时任务文件损坏，且未能隔离坏文件（忽略，按空表继续）"
+            );
+            None
+        }
+    }
+}
+
+/// 读取并解析任务定义文件；`None` = 按空表继续。
+///
+/// 三种情形：文件缺失（首次运行，静默）；读取失败（`warn`）；解析失败则隔离坏
+/// 文件并 `warn!`。旧实现在后两种失败上都直接 `return`——一次半写（非原子写
+/// 留下的半截 JSON）就让**全部**用户定时任务无声消失，且现场无据可查。对照
+/// `core/src/scheduler/task_scheduler.rs` 的 `scheduler_state.json` 做法
+/// （另存 `.corrupt` 并 `warn!`）。
+fn read_tasks_file(path: &Path) -> Option<Vec<ScheduledAgentTask>> {
+    let content = match std::fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None, // 首次运行
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %e,
+                "定时任务文件读取失败（按空表继续；下次创建/编辑会重写该文件）"
+            );
+            return None;
+        }
+    };
+    match serde_json::from_str::<Vec<ScheduledAgentTask>>(&content) {
+        Ok(list) => Some(list),
+        Err(e) => {
+            let backup = quarantine_corrupt_file(path);
+            tracing::warn!(
+                path = %path.display(),
+                backup = %backup
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "（隔离失败）".to_string()),
+                error = %e,
+                "定时任务文件损坏（已隔离为 .corrupt-<ts> 副本；本次按空表继续——请据副本恢复或重新创建）"
+            );
+            None
+        }
+    }
+}
+
 impl ScheduledAgentTaskManager {
     /// 创建管理器（data_dir 用于持久化任务定义；agent_lock 随热重载更新）。
     pub fn new(
@@ -598,13 +731,9 @@ impl ScheduledAgentTaskManager {
 
     /// 从磁盘加载任务定义（含 ADR-024 迁移：旧 cron → interval_secs，回写迁移结果）。
     async fn load(&self) {
-        let content = match std::fs::read_to_string(&self.file_path) {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-        let list: Vec<ScheduledAgentTask> = match serde_json::from_str(&content) {
-            Ok(v) => v,
-            Err(_) => return,
+        // 文件缺失（首次运行）或损坏（已隔离 + warn，见 read_tasks_file）→ 按空表继续
+        let Some(list) = read_tasks_file(&self.file_path) else {
+            return;
         };
         let mut tasks = HashMap::new();
         let mut migrated = false;
@@ -644,7 +773,16 @@ impl ScheduledAgentTaskManager {
         let list: Vec<&ScheduledAgentTask> = tasks.values().collect();
         match serde_json::to_string_pretty(&list) {
             Ok(json) => {
-                let _ = std::fs::write(&self.file_path, json);
+                // 原子写（同目录 temp → rename）：旧实现是裸 `std::fs::write` 且
+                // `let _ =` 全吞 Err——截断 / 断电 / 磁盘满会留下半截 JSON，
+                // 下次启动 `load()` 反序列化失败 → 全部用户定时任务无声消失。
+                if let Err(e) = write_file_atomic(&self.file_path, &json) {
+                    tracing::error!(
+                        path = %self.file_path.display(),
+                        error = %e,
+                        "定时任务持久化失败（内存态仍有效；下次保存会重试落盘）"
+                    );
+                }
             }
             Err(e) => tracing::error!(error = %e, "定时任务持久化失败"),
         }
@@ -1215,5 +1353,105 @@ mod tests {
             "（当前没有任何定时任务）",
             "空清单也要有可读提示"
         );
+    }
+
+    /// 审查 Q1-2：**坏 JSON 必须被隔离留证**，不能再静默吞掉。
+    ///
+    /// 判别力：旧 `load()` 解析失败直接 `return`——坏文件既不备份也不告警，
+    /// 下一次成功保存还会把它覆盖掉，现场彻底无据可查。这里直接打
+    /// `read_tasks_file`（`load()` 的解析/隔离那一半）：返回 `None`（按空表继续、
+    /// 不 panic），且同目录留下 `.corrupt-<ts>` 副本，内容与坏文件逐字一致。
+    #[test]
+    fn read_tasks_file_quarantines_corrupt_json() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("scheduled_agent_tasks.json");
+        let broken = r#"[{"id":"sched-task-x","name":"半截的""#;
+        std::fs::write(&path, broken).expect("写入坏文件");
+
+        assert!(
+            read_tasks_file(&path).is_none(),
+            "解析失败必须按空表继续（不得 panic，也不得把坏数据当空任务塞进去）"
+        );
+
+        let backups: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .expect("列目录")
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().contains(".corrupt-"))
+                    .unwrap_or(false)
+            })
+            .collect();
+        assert_eq!(
+            backups.len(),
+            1,
+            "坏文件必须隔离出恰好一份副本：{backups:?}"
+        );
+        assert!(
+            backups[0]
+                .file_name()
+                .expect("文件名")
+                .to_string_lossy()
+                .starts_with("scheduled_agent_tasks.json.corrupt-"),
+            "副本命名应为 <name>.corrupt-<ts>：{:?}",
+            backups[0]
+        );
+        assert_eq!(
+            std::fs::read_to_string(&backups[0]).expect("读副本"),
+            broken,
+            "副本内容必须逐字保留（否则无从排查）"
+        );
+        assert!(!path.exists(), "坏文件应被改名隔离（原路径清空）");
+    }
+
+    /// 审查 Q1-2：缺失文件 = 首次运行，静默返回空表（不产生 `.corrupt` 噪音）。
+    #[test]
+    fn read_tasks_file_missing_is_silent() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("scheduled_agent_tasks.json");
+        assert!(read_tasks_file(&path).is_none());
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("列目录").count(),
+            0,
+            "缺失文件不该留下任何副产物"
+        );
+    }
+
+    /// 审查 Q1-2：**原子写**——`save()` 的落盘那一步必须写出合法 JSON、内容完整，
+    /// 且不留下 `.tmp` 残骸（旧实现是裸 `std::fs::write` + `let _ =` 全吞 Err）。
+    #[test]
+    fn write_file_atomic_leaves_valid_json_and_no_tmp() {
+        let dir = tempfile::tempdir().expect("创建临时目录");
+        let path = dir.path().join("scheduled_agent_tasks.json");
+        let sample = sched_sample();
+        let tasks = vec![sample.clone()];
+        let json = serde_json::to_string_pretty(&tasks).expect("序列化任务");
+
+        write_file_atomic(&path, &json).expect("原子写应成功");
+
+        let raw = std::fs::read_to_string(&path).expect("读回任务文件");
+        assert_eq!(raw, json, "落盘内容应与序列化结果一致（无截断）");
+        let round: Vec<ScheduledAgentTask> =
+            serde_json::from_str(&raw).expect("落盘文件必须是合法 JSON");
+        assert_eq!(round.len(), 1);
+        assert_eq!(round[0].id, sample.id, "id 必须原样回读");
+        assert_eq!(round[0].prompt, sample.prompt, "指令必须原样回读");
+
+        let names: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("列目录")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["scheduled_agent_tasks.json".to_string()],
+            "不得残留 .tmp 临时文件：{names:?}"
+        );
+
+        // 覆盖写（rename 覆目标）同样成立：第二次写更短的内容不该残留旧尾巴
+        let empty = "[]";
+        write_file_atomic(&path, empty).expect("覆盖写应成功");
+        assert_eq!(std::fs::read_to_string(&path).expect("读回"), empty);
     }
 }

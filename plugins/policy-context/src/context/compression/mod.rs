@@ -48,10 +48,6 @@ const DEFAULT_CONTEXT_WINDOW: usize = 128000;
 /// 默认压缩阈值（窗口的百分比）——60% 触发（2026-09 从 50% 上调：
 /// 在上下文仍有余量时尽量保留原文，减少压缩频次与摘要信息损耗）。
 const DEFAULT_COMPRESSION_THRESHOLD: f32 = 0.6;
-/// 默认保留最近消息数。
-const DEFAULT_PRESERVE_RECENT: usize = 10;
-/// 默认最小压缩消息数。
-const DEFAULT_MIN_MESSAGES_TO_COMPRESS: usize = 6;
 /// 临界阈值（窗口的百分比）。
 const CRITICAL_THRESHOLD_RATIO: f32 = 0.8;
 
@@ -64,12 +60,8 @@ pub struct CompressionConfig {
     pub compression_threshold: f32,
     /// 压缩策略。
     pub strategy: CompressionStrategy,
-    /// 保留的最近消息数量（不压缩）。
-    pub preserve_recent_messages: usize,
     /// 摘要模型。
     pub summary_model: String,
-    /// 最小压缩消息数。
-    pub min_messages_to_compress: usize,
     /// 最大摘要长度（token 数）。
     pub max_summary_tokens: usize,
 }
@@ -80,9 +72,7 @@ impl Default for CompressionConfig {
             context_window: DEFAULT_CONTEXT_WINDOW,
             compression_threshold: DEFAULT_COMPRESSION_THRESHOLD,
             strategy: CompressionStrategy::Hybrid,
-            preserve_recent_messages: DEFAULT_PRESERVE_RECENT,
             summary_model: String::new(),
-            min_messages_to_compress: DEFAULT_MIN_MESSAGES_TO_COMPRESS,
             max_summary_tokens: 4000,
         }
     }
@@ -540,7 +530,6 @@ mod tests {
         let config = CompressionConfig::default();
         assert_eq!(config.context_window, 128000);
         assert_eq!(config.compression_threshold, 0.6);
-        assert_eq!(config.preserve_recent_messages, 10);
     }
 
     #[test]
@@ -575,8 +564,6 @@ mod tests {
     fn make_compressor(strategy: CompressionStrategy) -> ContextCompressor {
         let config = CompressionConfig {
             strategy,
-            preserve_recent_messages: 3,
-            min_messages_to_compress: 3,
             ..CompressionConfig::default()
         };
         let mock = mock_chat("ok");
@@ -587,12 +574,9 @@ mod tests {
         strategy: CompressionStrategy,
         context_window: usize,
         compression_threshold: f32,
-        min_msgs: usize,
     ) -> ContextCompressor {
         let config = CompressionConfig {
             strategy,
-            preserve_recent_messages: 3,
-            min_messages_to_compress: min_msgs,
             context_window,
             compression_threshold,
             ..CompressionConfig::default()
@@ -612,12 +596,6 @@ mod tests {
     // ── should_compress ─────────────────────────────────────────────
 
     #[test]
-    fn test_should_compress_below_min_messages() {
-        let compressor = make_compressor(CompressionStrategy::Select);
-        assert!(!compressor.should_compress(0));
-    }
-
-    #[test]
     fn test_should_compress_below_threshold() {
         let compressor = make_compressor(CompressionStrategy::Select);
         assert!(!compressor.should_compress(0));
@@ -626,7 +604,7 @@ mod tests {
     #[test]
     fn test_should_compress_above_threshold() {
         // Use very low threshold so even a few messages trigger compression
-        let compressor = make_compressor_with_threshold(CompressionStrategy::Select, 100, 0.05, 3);
+        let compressor = make_compressor_with_threshold(CompressionStrategy::Select, 100, 0.05);
         assert!(compressor.should_compress(10000));
     }
 
@@ -678,8 +656,6 @@ mod tests {
     async fn test_compress_with_few_messages() {
         let config = CompressionConfig {
             strategy: CompressionStrategy::Select,
-            preserve_recent_messages: 5,
-            min_messages_to_compress: 3,
             ..CompressionConfig::default()
         };
         let mock = mock_chat("ok");
@@ -694,8 +670,6 @@ mod tests {
     async fn test_compress_with_selection_strategy() {
         let config = CompressionConfig {
             strategy: CompressionStrategy::Select,
-            preserve_recent_messages: 1,
-            min_messages_to_compress: 2,
             ..CompressionConfig::default()
         };
         let mock = mock_chat("ok");
@@ -715,7 +689,7 @@ mod tests {
     #[test]
     fn test_get_status_reflects_real_usage() {
         // 窗口 100 × 阈值 0.5 → 触发线 50；临界 100 × 0.8 = 80
-        let compressor = make_compressor_with_threshold(CompressionStrategy::Select, 100, 0.5, 3);
+        let compressor = make_compressor_with_threshold(CompressionStrategy::Select, 100, 0.5);
         let status = compressor.get_status(30);
         assert_eq!(status.estimated_tokens, 30);
         assert!(!status.should_compress);

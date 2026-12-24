@@ -12,7 +12,7 @@
 //!
 //! - 改一句摘要提示词（`DEFAULT_SUMMARY_PROMPT`）→ 重编 `tianyan-core`（42.4K 生产行）
 //!   + `tianyan-server`（13.4K）+ 全部下游 crate；
-//! - 调一个压缩阈值（`compression_threshold`）或 `preserve_recent_messages` → 同上；
+//! - 调一个压缩阈值（`compression_threshold`）或 `max_summary_tokens` → 同上；
 //! - 加一个意图分类关键词（`category_keywords`）→ 同上；
 //! - 改 RRF 的 `memory_bias` / 新鲜度权重 → 同上。
 //!
@@ -121,8 +121,8 @@ pub use context::{
 /// 1. **检索器**：`DualLayerRetriever::new(vfs).with_usage_stats(usage_stats)`——
 ///    文档命中 / 检索 / 加载写统计（迁移前在 `server/src/agent_builder.rs` 里建）；
 /// 2. **压缩器**：`context_window` **联动聊天模型规格**（`chat_spec.context_length`；
-///    无 spec 时保持默认 128_000）、`preserve_recent_messages = 6`、
-///    `summary_model = chat_model`（迁移前在 `AgentBuilder::build` 里建）；
+///    无 spec 时保持默认 128_000）、`summary_model = chat_model`
+///    （迁移前在 `AgentBuilder::build` 里建）；
 /// 3. **管线**：`default_top_k` / `learned_rules_top_k` 取自配置（同上）。
 ///
 /// 三处装配（`app` / `gui-native` / 集成测试的 `test_assembly()`）因此各写一行包装
@@ -151,7 +151,6 @@ fn build_pipeline(services: &ContextServices) -> Arc<ContextPipeline> {
                 .chat_spec
                 .map(|s| s.context_length)
                 .unwrap_or(128_000),
-            preserve_recent_messages: 6,
             summary_model: services.chat_model.clone(),
             ..CompressionConfig::default()
         },
