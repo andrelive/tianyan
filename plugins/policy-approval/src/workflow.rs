@@ -205,9 +205,135 @@ fn is_dangerous_skill(skill_id: &str) -> bool {
         .any(|k| lower.split(|c: char| !c.is_alphanumeric()).any(|w| w == *k))
 }
 
+/// 判定用命令名（剥壳后的内层命令名）。
+///
+/// 唯一事实源是 core 的 `tianyan::executor::command::judged_command_name`
+/// （黑名单 / 风险分级 / 白名单 / 审批"总是询问"四处共用）：`sudo rm -rf /`
+/// → `rm`。插件侧**不复制**包装器清单，避免两份口径同时漂移。
+fn judged_name(command: &str) -> String {
+    tianyan::executor::command::judged_command_name(command)
+}
+
+/// 命令名是否命中单词模式：精确相等，或"扩展名后缀"匹配。
+///
+/// 入参 `name` 必须是剥壳后的判定命令名（`judged_name` 的返回值）——原命令的
+/// 首词在 `sudo rm …` 这类包装形态下是 `sudo`，直接比对会被绕过。
+fn command_word_matches(name: &str, pat: &str) -> bool {
+    name == pat || name.ends_with(&format!(".{}", pat))
+}
+
+/// 剥壳后的"判定用命令文本"（多词 `CommandPattern` 判参数前缀的输入）。
+///
+/// 剥壳结论取自 core 的 [`judged_name`]；插件侧只做"定位内层命令起点"：
+/// 在按词切分的**尾部**里取"首词剥壳结果等于整条命令判定命令名"的最短尾部
+/// （`sudo rm -rf /` → `rm -rf /`；`bash -c "rm -rf /"` → `"rm -rf /"`）。
+/// 定位不到（剥不出内层，如 `bash script.sh`）时回退原命令——保持既有行为，
+/// 且此时判定命令名仍是回退口径的首词，不会凭空多匹配。
+fn judged_command_text(command: &str) -> String {
+    let name = judged_name(command);
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    for i in 0..tokens.len() {
+        let first = tokens[i].trim_matches(|c| c == '"' || c == '\'');
+        if first.is_empty() {
+            continue;
+        }
+        if judged_name(first) != name {
+            continue;
+        }
+        return tokens[i..].join(" ");
+    }
+    command.trim().to_string()
+}
+
+/// 多词模式（如 `rm -rf /`）判剥壳后命令的**前缀**（大小写不敏感，兼容 Windows）。
+///
+/// 与 [`Self::matches_prompt_command`] 同形：先由判定命令名确认"真正执行的是什么
+/// 命令"，再比参数前缀——否则 `echo rm -rf /` 这类把危险串当参数的命令会误命中。
+fn command_prefix_matches(inner: &str, pat: &str) -> bool {
+    let strip = |s: &str| -> String {
+        s.chars()
+            .filter(|c| *c != '"' && *c != '\'')
+            .collect::<String>()
+            .to_lowercase()
+    };
+    strip(inner)
+        .trim_start()
+        .starts_with(strip(pat).trim_start())
+}
+
+/// 归一路径用于前缀匹配：小写 + `\` → `/` + 去尾部斜杠（Windows 大小写不敏感）。
+fn normalize_match_path(path: &str) -> String {
+    path.trim()
+        .to_lowercase()
+        .replace('\\', "/")
+        .trim_end_matches('/')
+        .to_string()
+}
+
+/// 路径前缀匹配（**按段边界**：`/etc` 不匹配 `/etc2/x`）。
+///
+/// 与关键路径判定（[`is_critical_write_path`]）同口径：段边界比较，避免子串巧合。
+/// 空前缀不匹配任何路径（fail-closed：空模式不应变成"放行一切"）。
+fn path_matches_pattern(path: &str, pat: &str) -> bool {
+    let p = normalize_match_path(path);
+    let pat = normalize_match_path(pat);
+    if pat.is_empty() || p.is_empty() {
+        return false;
+    }
+    p == pat || p.starts_with(&format!("{}/", pat))
+}
+
+/// 取 Action 携带的路径（`ApprovalCondition::PathMatch` 的判定输入）。
+///
+/// 覆盖所有带路径字段的 Action：`ReadFile` / `WriteFile` / `ApplyEdit` 取 `path`；
+/// `ApplyPatch` 取 `path` 与补丁内所有 `*** Update/Add/Delete File:` 目标；
+/// `SearchCode` 取 `scope`；`ExecuteCommand` 取 `cwd`；`CallSkill` 无路径。
+fn action_paths(action: &Action) -> Vec<String> {
+    match action {
+        Action::ReadFile { path } | Action::WriteFile { path, .. } => vec![path.clone()],
+        Action::ApplyEdit { path, .. } => vec![path.clone()],
+        Action::ApplyPatch { path, patch } => {
+            let mut paths = vec![path.clone()];
+            paths.extend(patch_file_paths(patch));
+            paths
+        }
+        Action::SearchCode { scope, .. } => scope.iter().cloned().collect(),
+        Action::ExecuteCommand { cwd, .. } => cwd.iter().cloned().collect(),
+        Action::CallSkill { .. } => Vec::new(),
+    }
+}
+
+/// 加载期告警：规则使用暂未实现的条件（`ArgsMatch`）时提示"规则不会生效"。
+///
+/// `ApprovalCondition::ArgsMatch` 在 core 的类型文档里即标注"匹配逻辑当前未启用，
+/// 保留扩展位"——若配置了它，规则将永不匹配（此前静默 `false` 无日志）。构造期
+/// 即告警，避免"配了黑名单规则却从未生效"的静默失效（`All`/`Any` 组合递归检查）。
+fn warn_unsupported_conditions(config: &ApprovalWorkflowConfig) {
+    fn walk(rule: &str, condition: &ApprovalCondition) {
+        match condition {
+            ApprovalCondition::ArgsMatch(pattern) => tracing::warn!(
+                rule = %rule,
+                pattern = %pattern,
+                "自动审批规则使用暂未实现的条件 ApprovalCondition::ArgsMatch：\
+                 该条件不会匹配（规则不会生效），请改用 PathMatch / RiskBelow 等条件"
+            ),
+            ApprovalCondition::All(conditions) | ApprovalCondition::Any(conditions) => {
+                for c in conditions {
+                    walk(rule, c);
+                }
+            }
+            _ => {}
+        }
+    }
+    for rule in &config.auto_approval_rules {
+        walk(&rule.name, &rule.condition);
+    }
+}
+
 impl ApprovalWorkflow {
     /// 创建新的审批工作流。
     pub fn new(config: ApprovalWorkflowConfig) -> Self {
+        warn_unsupported_conditions(&config);
         Self {
             config,
             pending_approvals: Arc::new(RwLock::new(HashMap::new())),
@@ -430,7 +556,13 @@ impl ApprovalWorkflow {
         }
 
         // 确认/交互模式（ADR-033）：检查用户是否已通过"询问用户"链路确认过该操作
-        if self.is_action_confirmed(action).await {
+        //
+        // 「总是询问」命令**不受**已确认集合放行：`confirmed_actions` 是进程级
+        // HashSet（无 TTL），用户点过一次「允许」后同一命令在本进程内永不再问——
+        // 若这里放行 `forced_prompt` 命令，`prompt_commands` 的"每次都问"语义就被
+        // 一次确认永久绕过（与上方自动规则/Autonomous/Safe 三处 `!forced_prompt`
+        // 守卫口径不一致）。故此处同样加守卫，让命中命令继续走人工挂起/拒绝分支。
+        if !forced_prompt && self.is_action_confirmed(action).await {
             return Ok(ApprovalResponse {
                 request_id: uuid::Uuid::new_v4().to_string(),
                 decision: ApprovalDecision::Approve,
@@ -659,33 +791,41 @@ impl ApprovalWorkflow {
         };
         // 取词口径与黑名单/风险分级一致（剥壳后的内层命令）：否则 `sudo git push`
         // 这类包装形态会绕过"总是询问"（`prompt_commands = ["git"]`）。
-        let cmd = tianyan::executor::command::judged_command_name(command);
+        // 与 `matches_pattern` 的 `CommandPattern` 共用 `judged_name` +
+        // `command_word_matches`（同一口径、同一实现）。
+        let cmd = judged_name(command);
         self.config
             .prompt_commands
             .iter()
-            .any(|p| cmd == *p || cmd.ends_with(&format!(".{}", p)))
+            .any(|p| command_word_matches(&cmd, p))
     }
 
     /// 检查操作是否匹配模式。
+    ///
+    /// `CommandPattern` 的取词口径与风险分级 / 黑名单 / [`Self::matches_prompt_command`]
+    /// **同一剥壳口径**（[`judged_name`]）：此前对**原命令**取首词/前缀，`sudo rm -rf /`
+    /// 的首词是 `sudo`，于是 `Deny + CommandPattern("rm")`（或 `CommandPattern("rm -rf /")`）
+    /// 整体失配——护栏可被一个 `sudo` 前缀绕过。
     fn matches_pattern(&self, action: &Action, pattern: &ActionPattern) -> bool {
         match (action, pattern) {
             (_, ActionPattern::Any) => true,
             (Action::ExecuteCommand { command, .. }, ActionPattern::CommandPattern(pat)) => {
-                // 多词模式（如 `rm -rf /`）按整条命令前缀匹配（大小写不敏感，
-                // 兼容 Windows 命令），使全目录删除类黑名单生效；
-                // 单词模式保持首词精确匹配（兼容既有行为）。
-                if pat.contains(' ') {
-                    command
-                        .to_lowercase()
-                        .trim_start()
-                        .starts_with(&pat.to_lowercase())
-                } else {
-                    command
-                        .split_whitespace()
-                        .next()
-                        .map(|cmd| cmd == pat || cmd.ends_with(&format!(".{}", pat)))
-                        .unwrap_or(false)
+                let pat = pat.trim();
+                let Some(first_pat) = pat.split_whitespace().next() else {
+                    return false;
+                };
+                // 第一步（两种模式共用）：判定命令名是否命中模式首词。
+                // 剥壳后的内层命令名 → `sudo rm …` 命中 `CommandPattern("rm")`。
+                if !command_word_matches(&judged_name(command), first_pat) {
+                    return false;
                 }
+                // 单词模式到此即可（兼容既有行为）；多词模式（如 `rm -rf /`）
+                // 再按**剥壳后的整条命令**判前缀（`sudo rm -rf /` → `rm -rf /` 命中，
+                // 大小写不敏感，兼容 Windows 命令）。
+                if pat.split_whitespace().count() == 1 {
+                    return true;
+                }
+                command_prefix_matches(&judged_command_text(command), pat)
             }
             (Action::WriteFile { path, .. }, ActionPattern::WriteFilePattern(pat)) => {
                 path.starts_with(pat)
@@ -698,22 +838,39 @@ impl ApprovalWorkflow {
     }
 
     /// 检查条件是否满足。
+    ///
+    /// 无 `_ => false` 兜底：`ApprovalCondition` 的每个变体都必须显式表态（core 新增
+    /// 变体时此处编译失败，而不是静默"永不匹配"）。`ArgsMatch` 语义仍是 core 文档
+    /// 标注的"保留扩展位"，故显式返回 `false` **并告警**。
     fn matches_condition(
         &self,
-        _action: &Action,
+        action: &Action,
         risk_level: RiskLevel,
         condition: &ApprovalCondition,
     ) -> bool {
         match condition {
             ApprovalCondition::Always => true,
             ApprovalCondition::RiskBelow(threshold) => risk_level < *threshold,
+            // 路径前缀匹配（按段边界、大小写归一）：`WriteFile`/`ReadFile`/`ApplyEdit`
+            // 的 `path`、`ApplyPatch` 的 path + 补丁内目标、`SearchCode` 的 `scope`、
+            // `ExecuteCommand` 的 `cwd`。
+            ApprovalCondition::PathMatch(pat) => action_paths(action)
+                .iter()
+                .any(|p| path_matches_pattern(p, pat)),
+            ApprovalCondition::ArgsMatch(pat) => {
+                tracing::warn!(
+                    action = ?action,
+                    pattern = %pat,
+                    "ApprovalCondition::ArgsMatch 暂未实现：该条件不会匹配（规则不会生效）"
+                );
+                false
+            }
             ApprovalCondition::All(conditions) => conditions
                 .iter()
-                .all(|c| self.matches_condition(_action, risk_level, c)),
+                .all(|c| self.matches_condition(action, risk_level, c)),
             ApprovalCondition::Any(conditions) => conditions
                 .iter()
-                .any(|c| self.matches_condition(_action, risk_level, c)),
-            _ => false,
+                .any(|c| self.matches_condition(action, risk_level, c)),
         }
     }
 

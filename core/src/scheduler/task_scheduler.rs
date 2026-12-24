@@ -316,7 +316,21 @@ pub struct TaskScheduler {
     /// 单任务执行超时（秒；默认 [`TASK_TIMEOUT_SECS`]，测试/运维可覆盖）。
     task_timeout_secs: u64,
     /// 当前正在执行的任务 ID（顺序执行，至多一个；None = 空闲）。
+    ///
+    /// **展示字段**（`snapshot` / HTTP / `run_now` 的拒绝原因用）；真正的并发
+    /// 互斥由 `exec_busy` 承担——两者不可互相替代。
     executing: RwLock<Option<String>>,
+    /// 执行互斥：`false` = 空闲，`true` = 已有任务在执行。
+    ///
+    /// **与 `executing` 分工**：`executing` 是展示字段（给 `snapshot` / HTTP 看），
+    /// 真正挡住并发的是这个 flag（审查 M2）。修复前 `execute_task` 只在扫描循环里
+    /// 被串行调用，互斥靠「单循环」这个隐含前提维持；而 `run_now`（HTTP 运维入口）
+    /// 直接 await `execute_task`，于是同一个任务能被两份并行执行——`last_run` /
+    /// `run_count` 与任务自身的写盘（LanceDB / SQLite / 状态文件）互相踩。
+    ///
+    /// 语义是**撞上即跳过**（compare_exchange 抢占，不阻塞等待）：若改成阻塞等待，
+    /// `run_now` 打进来的瞬间串行扫描循环就被卡死，后面的定时任务全部延后。
+    exec_busy: std::sync::atomic::AtomicBool,
     /// 启动时注入的任务上下文（`run_now` 复用；未启动时 None）。
     ///
     /// 为什么存下来：`run_now` 是运维入口（服务内立即跑一次 `snapshot_gc` 之类），
@@ -331,6 +345,19 @@ pub struct TaskScheduler {
     /// rename 的便得到「系统找不到指定的文件」；而「读全量快照 → 写」的并发还会让
     /// 后写覆盖先写，静默丢一次 `run_count` / `last_error`。
     state_write: tokio::sync::Mutex<()>,
+}
+
+/// 执行权守卫：`Drop` 时释放 `TaskScheduler::exec_busy`。
+///
+/// 为什么用守卫而不是手工 `store(false)`：`execute_task` 里存在早退（任务不存在）
+/// 与 panic 路径，漏释放会让 flag 永久卡在 `true`——调度器从此「永远忙」，所有
+/// 定时任务静默停摆，比并发执行更糟。
+struct ExecGuard<'a>(&'a std::sync::atomic::AtomicBool);
+
+impl Drop for ExecGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 /// 计算下次到期时刻（epoch 秒）：last_run + interval；从未执行 = 立即到期。
@@ -425,6 +452,7 @@ impl TaskScheduler {
             tick_secs: DEFAULT_TICK_SECS,
             task_timeout_secs: TASK_TIMEOUT_SECS,
             executing: RwLock::new(None),
+            exec_busy: std::sync::atomic::AtomicBool::new(false),
             ctx: RwLock::new(None),
             state_write: tokio::sync::Mutex::new(()),
         }
@@ -645,6 +673,9 @@ impl TaskScheduler {
     ///
     /// **必须在执行之前调用**：任务执行期间进程被重启时，下次启动不该重跑同一个
     /// 时刻点（这正是旧模型「重启就立刻补跑」的另一面）。
+    ///
+    /// **只改内存**：调用方必须在执行任务**之前**紧接着 `persist_state()`，否则
+    /// 「执行前结算」只是内存里的承诺，重启后照样重跑（见 `run_scanner`）。
     async fn settle_fire(&self, task_id: &str, anchor: i64) {
         let mut tasks = self.tasks.write().await;
         if let Some(t) = tasks.iter_mut().find(|t| t.definition.id == task_id) {
@@ -670,10 +701,27 @@ impl TaskScheduler {
                 if !scheduler.is_running() {
                     break;
                 }
+                // `run_now` 与扫描循环共用执行互斥：运维入口正在跑任务时本轮直接
+                // 结束——**不结算游标**（否则「时刻点已结算却没跑」白丢一次），
+                // 下一 tick 重新判定即可。不阻塞等待：串行循环不能被 run_now 卡死。
+                if scheduler.is_exec_busy() {
+                    tracing::debug!(
+                        "已有任务在执行（run_now），本轮扫描跳过（下个 tick 重新判定）"
+                    );
+                    break;
+                }
                 // **先结算游标、后执行**（绝对时刻点）：任务跑起来就算「处理过」，
                 // 执行期间进程被重启也不会重跑同一个时刻点。
+                //
+                // **结算即落盘**（审查 M3）：游标只在内存里等 `execute_task` 之后的
+                // `persist_state` 落盘，等于注释承诺的「执行前结算」在磁盘上没有——
+                // 任务本体是分钟级管线，这期间进程被重启，下次启动仍会重跑同一时刻点。
+                // （`Skip` 分支不在这里写：它处理完立刻就会走下面的统一持久化。）
                 if due.absolute {
                     scheduler.settle_fire(&due.id, due.anchor).await;
+                    if matches!(due.decision, FireDecision::Fire { .. }) {
+                        scheduler.persist_state().await;
+                    }
                 }
                 match due.decision {
                     FireDecision::Fire { delay } => {
@@ -958,14 +1006,25 @@ impl TaskScheduler {
         statuses
     }
 
-    /// 执行指定任务。
+    /// 抢占执行权（**无阻塞**）：返回 `None` = 已有任务在执行（`run_now` / 扫描循环）。
     ///
-    /// # 参数
-    /// - `task_id`: 任务 ID
-    /// - `ctx`: 任务上下文
-    ///
-    /// # 返回
-    /// 任务执行结果
+    /// 用 `compare_exchange` 而不是 `Mutex::lock`：串行语义下「撞上」的正确处置是
+    /// 跳过本次（下一 tick / 下次运维请求再来），阻塞等待会把调用方（尤其是扫描
+    /// 循环）卡在长任务后面。
+    fn try_acquire_exec(&self) -> Option<ExecGuard<'_>> {
+        use std::sync::atomic::Ordering;
+
+        self.exec_busy
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| ExecGuard(&self.exec_busy))
+    }
+
+    /// 是否已有任务在执行（扫描循环用：忙则本轮跳过，且**不结算时刻点游标**）。
+    fn is_exec_busy(&self) -> bool {
+        self.exec_busy.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     /// 立即执行指定任务一次（运维入口：不必等调度到期）。
     ///
     /// 语义与定时触发**完全一致**：复用 [`Self::execute_task`]（超时、`run_count`、
@@ -976,13 +1035,34 @@ impl TaskScheduler {
     /// 孤儿对象只能干等；跨进程跑运维工具又会与运行中的捕获有竞态（标记-清扫期间
     /// 新写入的对象会被判孤儿）。**由服务自己跑**既即时又没有跨进程竞态。
     ///
-    /// 返回 `Ok(None)` = 没有该 id 的任务，或调度器尚未启动（没有 ctx）。
+    /// **与扫描循环共用同一把执行互斥**（审查 M2）：并发下同一个任务可能有两份
+    /// 在跑（各写各的 `last_run` / 任务数据）。撞上正在执行时不等待、不并发。
+    ///
+    /// 返回：
+    /// - `Ok(None)` = 没有该 id 的任务，或调度器尚未启动（没有 ctx）；
+    /// - `Ok(Some(TaskResult::skipped(_)))` = 调度器此刻已有任务在执行（互斥拒绝，
+    ///   本次**未执行**）——与「任务不存在」区分开，避免 HTTP handler 把它误报成
+    ///   404「任务不存在或调度器尚未启动」；
+    /// - `Ok(Some(result))` = 真的执行了一次。
     pub async fn run_now(&self, task_id: &str) -> crate::common::error::Result<Option<TaskResult>> {
         let ctx = { self.ctx.read().await.clone() };
         let Some(ctx) = ctx else {
             return Ok(None);
         };
-        let result = self.execute_task(task_id, &ctx).await;
+        // 抢占执行权（与 `execute_task` 同一把互斥，故此处调 inner 而不是再抢一次）
+        let Some(_guard) = self.try_acquire_exec() else {
+            let busy = self.executing_task_id().await;
+            tracing::warn!(
+                task = %task_id,
+                busy = busy.as_deref().unwrap_or("未知"),
+                "调度器正在执行其它任务，run_now 跳过本次（不与扫描循环并发）"
+            );
+            return Ok(Some(TaskResult::skipped(format!(
+                "调度器正在执行任务 {}，跳过本次立即执行（稍后重试）",
+                busy.as_deref().unwrap_or("（未知）")
+            ))));
+        };
+        let result = self.execute_task_inner(task_id, &ctx).await;
         if result.is_some() {
             self.persist_state().await;
         }
@@ -991,10 +1071,29 @@ impl TaskScheduler {
 
     /// 执行一次指定任务（扫描循环的正常执行路径；`run_now` 复用同一实现）。
     ///
+    /// **入口即执行互斥**：已有任务在执行（`run_now` 或扫描循环）→ 直接返回 `None`
+    /// （跳过本次，不阻塞等待，见 `exec_busy` 字段文档）。
+    ///
+    /// 返回 `None` = 任务不存在，**或**本次因互斥被跳过（`run_now` 会区分这两者）。
+    pub async fn execute_task(&self, task_id: &str, ctx: &TaskContext) -> Option<TaskResult> {
+        let Some(_guard) = self.try_acquire_exec() else {
+            let busy = self.executing_task_id().await;
+            tracing::warn!(
+                task = %task_id,
+                busy = busy.as_deref().unwrap_or("未知"),
+                "已有任务在执行（执行互斥），跳过本次调度"
+            );
+            return None;
+        };
+        self.execute_task_inner(task_id, ctx).await
+    }
+
+    /// `execute_task` 的本体（**调用方必须已持有执行权**）。
+    ///
     /// 先取 handler 再释放写锁（长任务执行期间不阻塞 `snapshot()` 等读路径），
     /// 执行后更新 `last_run` / `run_count` / `last_error` / `last_skipped`。
     /// 任务级超时见 [`TASK_TIMEOUT_SECS`]（串行扫描下防单个任务 hang 拖死全部任务）。
-    pub async fn execute_task(&self, task_id: &str, ctx: &TaskContext) -> Option<TaskResult> {
+    async fn execute_task_inner(&self, task_id: &str, ctx: &TaskContext) -> Option<TaskResult> {
         // 先取 handler 即释放写锁：长任务（如演化综述的 LLM 调用）执行期间
         // 不得阻塞 snapshot()/get_task_ids() 等读路径。
         let (name, handler) = {
@@ -1651,5 +1750,214 @@ mod tests {
         );
         // 未知任务同样返回 None（而不是 Err）
         assert!(scheduler.run_now("no-such-task").await.unwrap().is_none());
+    }
+
+    /// 审查 M2 回归：`run_now` 必须**参与执行互斥**——与扫描循环并发时不得有两份
+    /// 并行跑同一个任务（此前 `run_now` 直接 await `execute_task`，两份各写各的
+    /// `last_run` / `run_count` 与任务自身数据）。
+    ///
+    /// 判别力：去掉 `exec_busy` 互斥，`overlaps` 会 > 0，且 `run_now` 不会返回
+    /// 「跳过」而是又跑一份（`runs` 变 2）。
+    #[tokio::test]
+    async fn test_run_now_does_not_overlap_with_scanner_execution() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        /// 慢任务：记录执行次数与「同时在跑几份」（>1 = 并发踩数据）。
+        struct SlowTask {
+            runs: Arc<AtomicUsize>,
+            in_flight: Arc<AtomicUsize>,
+            overlaps: Arc<AtomicUsize>,
+        }
+
+        #[async_trait::async_trait]
+        impl TaskHandler for SlowTask {
+            async fn execute(&self, _ctx: &TaskContext) -> TaskResult {
+                if self.in_flight.fetch_add(1, Ordering::SeqCst) > 0 {
+                    self.overlaps.fetch_add(1, Ordering::SeqCst);
+                }
+                self.runs.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
+                self.in_flight.fetch_sub(1, Ordering::SeqCst);
+                TaskResult::success(1)
+            }
+
+            fn name(&self) -> &str {
+                "slow"
+            }
+        }
+
+        let runs = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let overlaps = Arc::new(AtomicUsize::new(0));
+
+        // 扫描循环 tick 1s；任务间隔 1 小时（首个 tick 跑一次，之后不再到期）
+        let scheduler = Arc::new(TaskScheduler::new().with_tick_secs(1));
+        scheduler
+            .register_task(TaskDefinition::new(
+                "slow",
+                "慢任务",
+                3600,
+                Arc::new(SlowTask {
+                    runs: runs.clone(),
+                    in_flight: in_flight.clone(),
+                    overlaps: overlaps.clone(),
+                }),
+            ))
+            .await
+            .unwrap();
+        let ctx = Arc::new(make_context());
+        TaskScheduler::start_with_scheduler(scheduler.clone(), ctx)
+            .await
+            .unwrap();
+
+        // 等扫描循环真的把它跑起来（本体 sleep 1.5s，窗口足够宽）
+        let mut started = false;
+        for _ in 0..100 {
+            if scheduler.executing_task_id().await.as_deref() == Some("slow") {
+                started = true;
+                break;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+        }
+        assert!(started, "扫描循环应在首个 tick 起执行 slow 任务");
+
+        // 撞上正在执行：不并发、不阻塞，返回**可区分**的「跳过」结果
+        let busy = scheduler
+            .run_now("slow")
+            .await
+            .unwrap()
+            .expect("互斥拒绝时应返回 skipped 结果（而非 None = 任务不存在）");
+        assert!(
+            busy.skipped.is_some(),
+            "应标记为「调度器忙，跳过本次」: {:?}",
+            busy.skipped
+        );
+        assert_eq!(runs.load(Ordering::SeqCst), 1, "互斥期间不得出现第二份执行");
+        assert_eq!(
+            overlaps.load(Ordering::SeqCst),
+            0,
+            "不得有两份并行执行同一个任务"
+        );
+
+        // 等执行结束 → 互斥释放 → run_now 又能真的跑一次（不是永久拒绝）
+        for _ in 0..200 {
+            if in_flight.load(Ordering::SeqCst) == 0
+                && scheduler.executing_task_id().await.is_none()
+            {
+                break;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+        }
+        let ran = scheduler
+            .run_now("slow")
+            .await
+            .unwrap()
+            .expect("互斥释放后 run_now 应真的执行一次");
+        assert!(ran.skipped.is_none(), "不应再是跳过: {:?}", ran.skipped);
+        assert_eq!(
+            runs.load(Ordering::SeqCst),
+            2,
+            "互斥释放后 run_now 应执行第二次"
+        );
+        assert_eq!(
+            overlaps.load(Ordering::SeqCst),
+            0,
+            "全程都不得并发执行同一任务"
+        );
+
+        scheduler.shutdown().await.unwrap();
+    }
+
+    /// 审查 M3 回归：时刻点任务「结算游标」必须在**执行之前落盘**——否则任务执行
+    /// 期间进程被重启，下次启动会重跑同一个时刻点（`settle_fire` 的承诺）。
+    ///
+    /// 判别力：删掉 `settle_fire` 之后那次 `persist_state()`（只留执行之后的统一
+    /// 持久化），handler 执行时读到的 state 文件里没有 `last_fire`。
+    #[tokio::test]
+    async fn test_settle_fire_persisted_before_task_executes() {
+        /// 执行时立刻读 state 文件，把「此刻磁盘上有没有 last_fire」记下来。
+        struct ProbeTask {
+            state_path: PathBuf,
+            seen: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl TaskHandler for ProbeTask {
+            async fn execute(&self, _ctx: &TaskContext) -> TaskResult {
+                let raw = tokio::fs::read_to_string(&self.state_path)
+                    .await
+                    .unwrap_or_default();
+                self.seen
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(raw);
+                TaskResult::success(1)
+            }
+
+            fn name(&self) -> &str {
+                "probe"
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state_path = dir.path().join("scheduler_state.json");
+        let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let scheduler = Arc::new(
+            TaskScheduler::new()
+                .with_tick_secs(1)
+                .with_state_path(state_path.clone()),
+        );
+        // 日历类 + RunOnce（时刻点已过也补跑）→ 首个 tick 即 Fire
+        scheduler
+            .register_task(
+                TaskDefinition::new(
+                    "probe",
+                    "探针任务",
+                    86400,
+                    Arc::new(ProbeTask {
+                        state_path: state_path.clone(),
+                        seen: seen.clone(),
+                    }),
+                )
+                .with_schedule(
+                    Schedule::Daily { at: "00:00".into() },
+                    MissedPolicy::RunOnce,
+                ),
+            )
+            .await
+            .unwrap();
+        let ctx = Arc::new(make_context());
+        TaskScheduler::start_with_scheduler(scheduler.clone(), ctx)
+            .await
+            .unwrap();
+
+        // 等探针跑完（读一次文件即返回）
+        for _ in 0..200 {
+            if !seen.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+                break;
+            }
+            tokio::time::sleep(tokio::time::Duration::from_millis(20)).await;
+        }
+        scheduler.shutdown().await.unwrap();
+
+        let observed = seen.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let during = observed.first().expect("探针任务应已执行一次").clone();
+        assert!(
+            during.contains("last_fire"),
+            "任务执行期间 state 文件里就该有 last_fire（结算即落盘，重启不重跑）: {during}"
+        );
+        let parsed: HashMap<String, PersistedTaskState> =
+            serde_json::from_str(&during).expect("执行期间读到的状态文件应可解析");
+        let entry = parsed.get("probe").expect("应有 probe 条目");
+        assert!(
+            entry.last_fire.is_some(),
+            "执行期间 last_fire 必须已落盘: {entry:?}"
+        );
+        assert_eq!(
+            entry.last_fire,
+            Some(entry.last_run),
+            "执行尚未结束 → 持久化的 last_run 仍是结算时的兜底值（真实执行时间还没写）: {entry:?}"
+        );
     }
 }

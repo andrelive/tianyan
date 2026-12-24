@@ -7,12 +7,16 @@
 //!   自托管端点 / DeepSeek 官方搜索（`/v1/tools/search`，需 API Key）。
 //! - `web_fetch` 抓取单 URL 并提取可读正文（标题 + 主文本 + 链接列表），
 //!   替代 http_request 的裸 HTML 输出。
-//! - 安全：仅 http/https；SSRF 防护（拒绝本地/内网地址，与 http_request
-//!   技能同策略）；响应大小上限 + 超时；结果缓存（TTL 防重复抓取）。
+//! - 安全：仅 http/https；SSRF 防护（按 IP 地址语义判断 loopback / RFC1918 /
+//!   链路本地 169.254/16 / 未指定 / 组播 / CGNAT 100.64/10 / IPv4-mapped IPv6 /
+//!   IPv6 ULA·link-local，且对域名做 **DNS 解析后逐一校验**——见
+//!   [`validate_public_url_resolved`]）；响应大小上限 + 读空闲超时 + **整次
+//!   抓取的总超时预算**（慢速滴流兜底）；结果缓存（TTL 防重复抓取）。
 //! - 防注入：工具描述提示 LLM 搜索结果来自外部、不可信（Codex cached
 //!   索引模式的本地等价——用"摘要优先 + 可信度提示"替代索引白名单）。
 
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -111,11 +115,25 @@ struct CachedWeb {
 /// T2：此前缓存无上限，长驻进程内随访问条目单调增长（仅 TTL 过期才回收）。
 const MAX_CACHE_ENTRIES: usize = 256;
 
+/// 总超时预算相对 `timeout_secs` 的倍数（读空闲 × 2 = 整次抓取的总时长上限）。
+const TOTAL_TIMEOUT_FACTOR: u64 = 2;
+
+/// 总超时预算：`timeout_secs * 2`（`timeout_secs` 下限按 1 秒计 → 预算至少 2 秒）。
+///
+/// `WebConfig::timeout_secs` 落到 HTTP 客户端是 **read_timeout（读空闲）**——
+/// 只约束「两次字节之间的最长间隔」，慢速滴流（每几百毫秒吐 1 字节）可以让
+/// 一次抓取无限期挂住工具（`core::common::http` 的 read_timeout 语义）。
+/// 故整次抓取另设**总时长预算**兜底：预算与读空闲分开，前者掐总时长、
+/// 后者掐停滞。
+fn total_timeout_budget(timeout_secs: u64) -> Duration {
+    Duration::from_secs(timeout_secs.max(1).saturating_mul(TOTAL_TIMEOUT_FACTOR))
+}
+
 /// Web 搜索与抓取客户端。
 ///
 /// 说明：`fetch` 不做 SSRF 检查——搜索引擎端点是可信配置；
-/// **安全边界在工具执行层**（[`validate_public_url`]），由
-/// `execute_web_fetch` 对用户提供的 URL 先校验再调用。
+/// **安全边界在工具执行层**（[`validate_public_url_resolved`]），由
+/// `execute_web_fetch` 对用户提供的 URL 先校验（含 DNS 解析后校验）再调用。
 #[derive(Debug, Clone)]
 pub struct WebSearchClient {
     http: reqwest::Client,
@@ -123,6 +141,8 @@ pub struct WebSearchClient {
     cache: Arc<DashMap<String, CachedWeb>>,
     cache_ttl: Duration,
     max_fetch_bytes: usize,
+    /// 整次搜索/抓取的总时长预算（与 HTTP 客户端的读空闲超时分开）。
+    total_timeout: Duration,
 }
 
 impl WebSearchClient {
@@ -141,9 +161,12 @@ impl WebSearchClient {
                     )
                     .to_string(),
                 ),
-                // 逐跳 SSRF 校验（T0-3）：初始 URL 由调用方 validate_public_url
-                // 校验，重定向目标在每一跳发出前再校验——否则公网 URL 可以 302
-                // 到内网绕过防护（reqwest 默认静默跟随，最多 10 跳）。
+                // 逐跳 SSRF 校验（T0-3）：初始 URL 由调用方
+                // validate_public_url_resolved 校验（含 DNS 解析），重定向目标
+                // 在每一跳发出前再校验——否则公网 URL 可以 302 到内网绕过防护
+                // （reqwest 默认静默跟随，最多 10 跳）。
+                // 注：本回调是同步的（无法 await），故逐跳只能用字面校验
+                // （validate_public_url）——见该函数与 resolved 版的说明。
                 redirect_policy: Some(reqwest::redirect::Policy::custom(|attempt| {
                     if validate_public_url(attempt.url().as_str()).is_err() {
                         attempt.error("禁止访问本地或内网地址")
@@ -159,6 +182,7 @@ impl WebSearchClient {
             cache: Arc::new(DashMap::new()),
             cache_ttl: Duration::from_secs(config.cache_ttl_secs),
             max_fetch_bytes: config.max_fetch_bytes.max(1024),
+            total_timeout: total_timeout_budget(config.timeout_secs),
         })
     }
 
@@ -182,6 +206,36 @@ impl WebSearchClient {
                 .map_err(|e| TianyanError::Custom(format!("tool: 缓存解析失败: {e}")));
         }
 
+        // 总超时预算：读空闲超时管不住慢速滴流，整次搜索必须有自己的上限。
+        let (url, results) =
+            match tokio::time::timeout(self.total_timeout, self.search_backend(query, limit)).await
+            {
+                Ok(res) => res?,
+                Err(_) => {
+                    return Err(TianyanError::timeout(format!(
+                        "tool: web_search 超过总超时预算 {} 秒（目标响应过慢）",
+                        self.total_timeout.as_secs()
+                    )))
+                }
+            };
+
+        let results = results.into_iter().take(limit).collect::<Vec<_>>();
+        if results.is_empty() {
+            tracing::warn!(query, "web_search 无结果: {url}");
+        }
+
+        let json = serde_json::to_string(&results)
+            .map_err(|e| TianyanError::Custom(format!("tool: 结果序列化失败: {e}")))?;
+        self.cache_put(cache_key, json);
+        Ok(results)
+    }
+
+    /// 按后端执行一次搜索（不含缓存 / 限额截断；总超时由调用方包裹）。
+    async fn search_backend(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<(String, Vec<SearchResult>)> {
         let (url, results) = match &self.backend {
             SearchBackend::DuckDuckGo => {
                 let url = ddg_search_url(query);
@@ -207,16 +261,7 @@ impl WebSearchClient {
                 (url, results)
             }
         };
-
-        let results = results.into_iter().take(limit).collect::<Vec<_>>();
-        if results.is_empty() {
-            tracing::warn!(query, "web_search 无结果: {url}");
-        }
-
-        let json = serde_json::to_string(&results)
-            .map_err(|e| TianyanError::Custom(format!("tool: 结果序列化失败: {e}")))?;
-        self.cache_put(cache_key, json);
-        Ok(results)
+        Ok((url, results))
     }
 
     /// DeepSeek 官方搜索接口（POST JSON；Bearer 鉴权）。
@@ -266,7 +311,8 @@ impl WebSearchClient {
 
     /// 抓取 URL 并提取可读文本（缓存命中直接返回）。
     ///
-    /// 调用方必须先执行 [`validate_public_url`]（SSRF 安全边界）。
+    /// 调用方必须先执行 [`validate_public_url_resolved`]（SSRF 安全边界）。
+    /// 整次抓取受 `total_timeout` 总预算约束（超时 → [`TianyanError::timeout`]）。
     /// - `url` — 目标 URL（http/https）
     /// - `max_chars` — 输出字符上限（默认 50_000）
     pub async fn fetch(&self, url: &str, max_chars: Option<usize>) -> Result<String> {
@@ -277,7 +323,17 @@ impl WebSearchClient {
             return Ok(hit);
         }
 
-        let text = self.fetch_text(url).await?;
+        // 总超时预算：HTTP 客户端的 read_timeout 只是「读空闲」，慢速滴流
+        // （每几百毫秒 1 字节）可无限期挂住工具——这里用整次抓取的总预算兜底。
+        let text = match tokio::time::timeout(self.total_timeout, self.fetch_text(url)).await {
+            Ok(res) => res?,
+            Err(_) => {
+                return Err(TianyanError::timeout(format!(
+                    "tool: web_fetch 超过总超时预算 {} 秒（目标响应过慢）: {url}",
+                    self.total_timeout.as_secs()
+                )))
+            }
+        };
         let extracted = extract_readable(&text);
         let truncated = truncate_output(&extracted, limit);
         self.cache_put(cache_key, truncated.clone());
@@ -388,8 +444,8 @@ impl WebSearchClient {
 
 // ─── SSRF 防护（与 http_request 技能同策略） ─────────────────────────────
 
-/// 校验 URL 可被 WebFetch 访问：仅 http/https，且非本地/内网地址。
-pub fn validate_public_url(url: &str) -> Result<()> {
+/// 解析 http/https URL（协议白名单；其它协议一律拒绝）。
+fn parse_http_url(url: &str) -> Result<reqwest::Url> {
     let parsed = url
         .parse::<reqwest::Url>()
         .map_err(|_| TianyanError::Custom("tool: 无效的 URL 格式".to_string()))?;
@@ -400,34 +456,156 @@ pub fn validate_public_url(url: &str) -> Result<()> {
             "操作不被允许：不支持的 URL 协议: {scheme}"
         )));
     }
+    Ok(parsed)
+}
+
+/// 「禁止访问本地或内网地址」的统一错误。
+fn blocked_target_err() -> TianyanError {
+    TianyanError::Custom("操作不被允许：禁止访问本地或内网地址".to_string())
+}
+
+/// 本机域名早退判断（`localhost` / `*.localhost`，容忍尾部点）。
+fn is_localhost_name(host: &str) -> bool {
+    let lower = host.trim_end_matches('.').to_lowercase();
+    lower == "localhost" || lower.ends_with(".localhost")
+}
+
+/// host 是否 IP 字面量（IPv6 字面量带方括号，需去掉）；是则返回解析结果。
+///
+/// 用 `url` crate 归一后的 host 串（`http://0x7f.1/`、`http://2130706433/`
+/// 等十进制/十六进制/八进制写法会被归一成点分 IPv4），因此 `parse` 成功即
+/// 等价于「这是一个字面 IP 地址」。
+fn parse_ip_literal(host: &str) -> Option<IpAddr> {
+    host.trim_start_matches('[')
+        .trim_end_matches(']')
+        .parse::<IpAddr>()
+        .ok()
+}
+
+/// CGNAT（100.64.0.0/10，RFC 6598）——标准库无谓词，按首两字节判断。
+fn is_cgnat(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 100 && (64..128).contains(&o[1])
+}
+
+/// IPv6 ULA（fc00::/7）或 link-local（fe80::/10）。
+///
+/// 标准库的 `is_unique_local` / `is_unicast_link_local` 仍是 nightly-only，
+/// 故按首段位掩码判断。
+fn is_ipv6_ula_or_link_local(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80
+}
+
+/// 判断 IPv4 是否属于禁止访问的地址范围。
+fn is_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    ip.is_loopback() // 127.0.0.0/8
+        || ip.is_private() // 10/8、172.16/12、192.168/16
+        || ip.is_link_local() // 169.254/16（云元数据 169.254.169.254）
+        || ip.is_unspecified() // 0.0.0.0
+        || ip.is_multicast() // 224/4
+        || ip.is_broadcast() // 255.255.255.255
+        || ip.octets()[0] == 0 // 0.0.0.0/8「本网络」
+        || is_cgnat(ip) // 100.64/10
+}
+
+/// 判断 IP 是否属于禁止访问的地址范围（本地 / 内网 / 保留）。
+///
+/// IPv4-mapped IPv6（`::ffff:169.254.169.254`、`::ffff:127.0.0.1`）先归一为
+/// IPv4 再判——否则 `::ffff:127.0.0.1` 这类写法可绕过纯 IPv6 谓词。
+fn is_blocked_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_blocked_ipv4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(mapped) => is_blocked_ipv4(mapped),
+            None => {
+                v6.is_loopback() // ::1
+                    || v6.is_unspecified() // ::
+                    || v6.is_multicast() // ff00::/8
+                    || is_ipv6_ula_or_link_local(v6) // fc00::/7、fe80::/10
+            }
+        },
+    }
+}
+
+/// 校验 URL 可被 WebFetch 访问：仅 http/https，且 host 不是本地/内网地址。
+///
+/// **同步、仅字面校验**（不做 DNS 解析）——reqwest 的重定向策略回调是同步
+/// 的（无法 await），故逐跳校验只能用本函数；**域名解析后校验**由
+/// [`validate_public_url_resolved`] 在工具入口完成（见该函数说明）。
+pub fn validate_public_url(url: &str) -> Result<()> {
+    let parsed = parse_http_url(url)?;
 
     if let Some(host) = parsed.host_str() {
-        let lower = host
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_lowercase();
-        let is_ipv6_loopback = lower == "::1";
-        let is_ipv6_unspecified = lower == "::";
-        let is_ipv6_private =
-            lower.contains(':') && (lower.starts_with("fc") || lower.starts_with("fd"));
-        let is_ipv6_link_local = lower.starts_with("fe80:");
-        if lower == "localhost"
-            || lower.starts_with("127.")
-            || lower.starts_with("192.168.")
-            || lower.starts_with("10.")
-            || lower.starts_with("172.")
-            || lower.starts_with("0.")
-            || is_ipv6_loopback
-            || is_ipv6_unspecified
-            || is_ipv6_private
-            || is_ipv6_link_local
-        {
-            return Err(TianyanError::Custom(
-                "操作不被允许：禁止访问本地或内网地址".to_string(),
-            ));
+        // 1) IP 字面量：按地址语义判断（不再用字符串前缀——`172.`/`0.` 前缀
+        //    会把公网 172.15/172.32、0.x 误杀，且漏掉 169.254/16、100.64/10）。
+        if let Some(ip) = parse_ip_literal(host) {
+            if is_blocked_ip(ip) {
+                return Err(blocked_target_err());
+            }
+            return Ok(());
+        }
+        // 2) 本机域名早退。
+        if is_localhost_name(host) {
+            return Err(blocked_target_err());
         }
     }
 
+    Ok(())
+}
+
+/// 校验 URL 可被 WebFetch 访问（**含 DNS 解析后校验**——工具入口用本函数）。
+///
+/// 比 [`validate_public_url`] 多一步：host 是**域名**时用
+/// `tokio::net::lookup_host` 解析出全部地址，逐一用 [`is_blocked_ip`] 校验
+/// （任一命中内网即拒绝）——防「公网域名解析到内网」与 DNS rebinding 的字面
+/// 绕过（旧实现只看 host 串，`http://evil.example` 解析到 127.0.0.1 可直通）。
+///
+/// 解析失败（NXDOMAIN / 无 DNS）按**不可解析**拒绝（fail-closed）：拿不到地址
+/// 就无法确认目标是公网，且这类请求本身也不会成功。
+///
+/// ⚠️ 残余面：reqwest 的重定向策略回调是**同步**的，逐跳校验只能用
+/// [`validate_public_url`]（字面校验）；「公网 URL 302 到某个解析到内网的域名」
+/// 仍只在字面层被拦（纯字面内网地址则照旧被拦）。要彻底闭合需自行处理重定向
+/// 循环（关闭 reqwest 自动跟随），不在本次修复范围内。
+pub async fn validate_public_url_resolved(url: &str) -> Result<()> {
+    validate_public_url(url)?;
+
+    let parsed = parse_http_url(url)?;
+    let Some(host) = parsed.host_str() else {
+        return Ok(());
+    };
+    if parse_ip_literal(host).is_some() {
+        // 字面 IP 已在同步校验中判完
+        return Ok(());
+    }
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    check_host_resolution(host, port).await
+}
+
+/// 解析域名并逐一校验解析结果（任一为内网地址即拒绝）。
+async fn check_host_resolution(host: &str, port: u16) -> Result<()> {
+    let addrs = tokio::net::lookup_host((host, port)).await.map_err(|e| {
+        TianyanError::Custom(format!(
+            "操作不被允许：域名无法解析，不能确认目标为公网地址（{host}）：{e}"
+        ))
+    })?;
+
+    let mut resolved_any = false;
+    for addr in addrs {
+        resolved_any = true;
+        if is_blocked_ip(addr.ip()) {
+            return Err(TianyanError::Custom(format!(
+                "操作不被允许：禁止访问本地或内网地址（{host} 解析为 {}）",
+                addr.ip()
+            )));
+        }
+    }
+    if !resolved_any {
+        return Err(TianyanError::Custom(format!(
+            "操作不被允许：域名未解析出任何地址（{host}）"
+        )));
+    }
     Ok(())
 }
 
@@ -833,7 +1011,8 @@ pub async fn execute_web_fetch(
         .map_err(|e| TianyanError::Custom(format!("tool: 参数无效：{e}")))?;
 
     // SSRF 安全边界：先校验再抓取
-    validate_public_url(&params.url)?;
+    // （字面校验 + 域名 DNS 解析后逐一校验——防「域名解析到内网」）
+    validate_public_url_resolved(&params.url).await?;
 
     let text = client.fetch(&params.url, params.max_chars).await?;
     let mut map = HashMap::new();
@@ -887,6 +1066,163 @@ mod tests {
             "https://sub.domain.co.uk/path?q=1",
         ] {
             validate_public_url(url).expect("公网 URL 应通过");
+        }
+    }
+    /// SSRF 修复回归（中危）：字符串前缀黑名单漏掉的地址必须被拒，且不得
+    /// 误杀公网地址。
+    ///
+    /// 修复前：`169.254.169.254`（云元数据，AWS/GCP 凭据端点）、
+    /// `100.64.1.1`（CGNAT）、`::ffff:127.0.0.1` / `::ffff:169.254.169.254`
+    /// （IPv4-mapped IPv6）全部放行；同时 `172.` / `0.` 前缀把公网
+    /// 172.15.x / 172.32.x 误杀。
+    #[test]
+    fn test_validate_public_url_ip_literal_coverage() {
+        // 必须被拒
+        for url in [
+            "http://169.254.169.254/latest/meta-data/", // 云元数据（link-local）
+            "http://100.64.1.1/x",                      // CGNAT 100.64.0.0/10
+            "http://[::ffff:127.0.0.1]/x",              // IPv4-mapped loopback
+            "http://[::ffff:169.254.169.254]/x",        // IPv4-mapped link-local
+            "http://[fc00::1]/x",                       // IPv6 ULA
+            "http://[fd12:3456::1]/x",                  // IPv6 ULA
+            "http://[fe80::1]/x",                       // IPv6 link-local
+            "http://[::]/x",                            // unspecified
+            "http://0.0.0.0/x",                         // unspecified
+            "http://[ff02::1]/x",                       // IPv6 multicast
+            "http://224.0.0.1/x",                       // IPv4 multicast
+            "http://255.255.255.255/x",                 // broadcast
+            "http://172.16.0.1/x",                      // RFC1918 下界
+            "http://172.31.255.254/x",                  // RFC1918 上界
+            "http://192.168.1.1/x",
+            "http://10.255.255.254/x",
+            "http://127.0.0.1/x",
+            "http://localhost/x",
+            "http://sub.localhost/x",
+            // url crate 会把十进制/十六进制 IPv4 归一成点分形式
+            "http://2130706433/x", // = 127.0.0.1
+        ] {
+            let err = validate_public_url(url).unwrap_err();
+            assert!(
+                err.to_string().contains("禁止访问本地或内网地址"),
+                "{url} 应被 SSRF 校验拒绝: {err}"
+            );
+        }
+
+        // 必须放行（修复前 172./0. 前缀会误杀 172.15.x / 172.32.x）
+        for url in [
+            "http://8.8.8.8/x",
+            "http://172.32.0.1/x",             // 紧邻 RFC1918 上界的公网地址
+            "http://172.15.0.1/x",             // 紧邻 RFC1918 下界的公网地址
+            "http://100.63.0.1/x",             // 紧邻 CGNAT 下界的公网地址
+            "http://100.128.0.1/x",            // 紧邻 CGNAT 上界的公网地址
+            "http://[2606:4700:4700::1111]/x", // 公网 IPv6
+        ] {
+            validate_public_url(url).unwrap_or_else(|e| panic!("公网地址 {url} 不应被拒: {e}"));
+        }
+    }
+
+    /// IP 判定谓词单测（纯函数，不触网）。
+    #[test]
+    fn test_is_blocked_ip_predicates() {
+        use std::net::IpAddr as A;
+
+        let blocked = [
+            "169.254.169.254",
+            "127.0.0.1",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.255",
+            "192.168.0.1",
+            "0.0.0.0",
+            "0.1.2.3",
+            "100.64.0.1",
+            "100.127.255.255",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::1",
+            "::",
+            "fc00::1",
+            "fdff::1",
+            "fe80::1",
+            "ff02::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+            "::ffff:10.0.0.1",
+        ];
+        for ip in blocked {
+            let addr: A = ip.parse().unwrap_or_else(|e| panic!("{ip} 解析失败: {e}"));
+            assert!(is_blocked_ip(addr), "{ip} 应判定为禁止访问");
+        }
+
+        let allowed = [
+            "8.8.8.8",
+            "1.1.1.1",
+            "172.15.0.1",
+            "172.32.0.1",
+            "100.63.255.255",
+            "100.128.0.1",
+            "2606:4700:4700::1111",
+            "::ffff:8.8.8.8",
+        ];
+        for ip in allowed {
+            let addr: A = ip.parse().unwrap_or_else(|e| panic!("{ip} 解析失败: {e}"));
+            assert!(!is_blocked_ip(addr), "{ip} 不应判定为禁止访问");
+        }
+    }
+
+    /// SSRF 修复回归（域名解析后校验）：`validate_public_url`（同步字面校验）
+    /// 放行域名，`validate_public_url_resolved` 解析后必须拒绝解析到回环的域名。
+    ///
+    /// `localhost` 由 hosts 保证解析为 127.0.0.1/::1（不依赖外网 DNS）；
+    /// 这里直接走 [`check_host_resolution`]——字面 `localhost` 会在同步层
+    /// 早退，绕过了「解析后逐地址校验」这条新路径，故必须单独覆盖。
+    #[tokio::test]
+    async fn test_check_host_resolution_rejects_loopback_domain() {
+        let err = check_host_resolution("localhost", 80)
+            .await
+            .expect_err("解析到回环的域名必须被拒");
+        assert!(
+            err.to_string().contains("禁止访问本地或内网地址"),
+            "应为 SSRF 拒绝: {err}"
+        );
+    }
+
+    /// 字面 IP 走同步校验即可，resolved 版不重复解析（不触 DNS）。
+    #[tokio::test]
+    async fn test_validate_public_url_resolved_literal_and_localhost() {
+        for url in ["http://169.254.169.254/x", "http://[::ffff:127.0.0.1]/x"] {
+            assert!(
+                validate_public_url_resolved(url).await.is_err(),
+                "{url} 应被拒绝"
+            );
+        }
+        assert!(
+            validate_public_url_resolved("http://8.8.8.8/x")
+                .await
+                .is_ok(),
+            "公网字面地址应通过（无需 DNS）"
+        );
+        // 本机域名在字面层即被拒
+        assert!(validate_public_url_resolved("http://localhost:8080/x")
+            .await
+            .is_err());
+    }
+
+    // ── 总超时预算（慢速滴流兜底） ────────────────────────────────────
+
+    /// 预算换算单测：`timeout_secs * 2`，下限钳到 1 秒（预算 ≥ 2 秒）。
+    #[test]
+    fn test_total_timeout_budget_conversion() {
+        assert_eq!(total_timeout_budget(15), Duration::from_secs(30));
+        assert_eq!(total_timeout_budget(1), Duration::from_secs(2));
+        assert_eq!(
+            total_timeout_budget(0),
+            Duration::from_secs(2),
+            "0 秒配置不得使预算退化为 0"
+        );
+        // 预算须宽于读空闲（否则正常但偏慢的抓取会被总预算误杀）
+        for secs in [1u64, 5, 15, 60] {
+            assert!(total_timeout_budget(secs) > Duration::from_secs(secs));
         }
     }
 
@@ -1380,6 +1716,72 @@ mod tests {
         assert!(
             !msg.contains("禁止访问本地或内网地址"),
             "公网重定向不应被策略拦截（应为网络层失败）: {msg}"
+        );
+    }
+
+    // ── 总超时预算：慢速滴流回归 ────────────────────────────────────
+
+    /// 起一个「慢速滴流」mock server：响应头正常返回，随后每 250ms 滴 1 字节，
+    /// Content-Length 声明 100000 字节——字节间隔（250ms）远小于读空闲超时，
+    /// 故读空闲永不触发，只有**总超时预算**能把它掐断。
+    async fn spawn_slow_drip() -> String {
+        use tokio::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = [0u8; 2048];
+                    let _ = socket.read(&mut buf).await;
+                    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 100000\r\n\r\n";
+                    if socket.write_all(head.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    // 滴流 1000 × 250ms = 250s（远超任何测试超时）
+                    for _ in 0..1000 {
+                        tokio::time::sleep(Duration::from_millis(250)).await;
+                        if socket.write_all(b"x").await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// 回归（中危）：`web_fetch` 此前只有读空闲超时，慢速滴流可无限期挂住工具。
+    /// 现整次抓取受 `timeout_secs * 2` 的总预算约束（配置 1s → 预算 2s）。
+    #[tokio::test]
+    async fn test_fetch_total_timeout_on_slow_drip() {
+        let endpoint = spawn_slow_drip().await;
+        let mut config = test_config();
+        config.timeout_secs = 1; // 读空闲 1s，总预算 2s
+        let client = WebSearchClient::new(&config).unwrap();
+
+        let started = Instant::now();
+        let err = client
+            .fetch(&format!("{endpoint}/slow"), None)
+            .await
+            .expect_err("慢速滴流必须被总超时掐断");
+        let elapsed = started.elapsed();
+
+        assert!(err.is_timeout(), "应为超时错误（操作超时前缀）: {err}");
+        assert!(
+            err.to_string().contains("总超时预算"),
+            "错误信息应说明总超时预算: {err}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(1500),
+            "不应过早掐断（预算 2s，实际 {elapsed:?}）"
+        );
+        assert!(
+            elapsed < Duration::from_secs(15),
+            "应在总预算附近返回（实际 {elapsed:?}）"
         );
     }
 }

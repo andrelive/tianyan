@@ -18,13 +18,47 @@ pub(crate) fn runtime() -> &'static Runtime {
 pub(crate) async fn fetch_json(url: String) -> Result<serde_json::Value, String> {
     runtime()
         .spawn(async move {
-            let resp = reqwest::get(&url).await.map_err(|e| e.to_string())?;
+            let client = http_client()?;
+            let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
             resp.json::<serde_json::Value>()
                 .await
                 .map_err(|e| e.to_string())
         })
         .await
         .unwrap_or_else(|e| Err(format!("join: {e}")))
+}
+
+/// 普通请求（JSON 读写 / 删除）的**总**超时：从发出到读完响应体的上限。
+///
+/// 为什么必须设：客户端与内嵌 server 都在本机，正常一次往返是毫秒级；一旦服务端
+/// 挂起（线程卡死 / 等锁 / 等外部模型），`reqwest` 的默认是**无超时**，请求就永久
+/// `Pending`，界面卡在「正在加载…」且用户无从判断。30s 的选法：比本机任何正常
+/// 请求大两个数量级（不会误伤慢请求），又足够短到用户能感知「这次不行了」。
+const HTTP_TIMEOUT_SECS: u64 = 30;
+
+/// TCP 建连超时：服务端进程没起、或端口没人听时，建连不会立即失败（Windows 上
+/// SYN 重试要十几秒）。5s 足够本机完成握手，又能明显快过 [`HTTP_TIMEOUT_SECS`]，
+/// 让「服务端没起」与「服务端挂了但还听着」这两种故障能被区分开。
+const HTTP_CONNECT_TIMEOUT_SECS: u64 = 5;
+
+/// 上传（知识导入）的总超时，比 [`HTTP_TIMEOUT_SECS`] 宽松得多。
+///
+/// 与服务端语义对齐：`ingest_handler` 是**同步**处理——先把文件收完再解析/切片/
+/// 入库，大文档耗时以十秒到分钟计；给 30s 会把「正在导入」误报成失败。
+/// 10 分钟只是「不至于永久挂死」的兵底，正常导入远用不到。
+const UPLOAD_TIMEOUT_SECS: u64 = 600;
+
+/// 构造带超时的 HTTP client。
+///
+/// 拆成函数是为了让四个小工具（`fetch_json` / `post_json` / `put_json` /
+/// `delete_json`）**共用同一份超时口径**（一处改动全局生效），且不引入
+/// `.unwrap()`：构造失败以 `Err` 返回，由调用方冒泡。
+fn http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(HTTP_TIMEOUT_SECS))
+        .connect_timeout(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
+        .build()
+        .map_err(|e| format!("构造 HTTP 客户端失败：{e}"))
 }
 
 /// POST 一段 JSON 并取回 JSON（同样跑在 tokio runtime 上，跨 runtime await 安全）。
@@ -34,7 +68,7 @@ pub(crate) async fn post_json(
 ) -> Result<serde_json::Value, String> {
     runtime()
         .spawn(async move {
-            let resp = reqwest::Client::new()
+            let resp = http_client()?
                 .post(&url)
                 .json(&body)
                 .send()
@@ -63,7 +97,13 @@ pub(crate) async fn post_multipart(
 ) -> Result<serde_json::Value, String> {
     runtime()
         .spawn(async move {
-            let resp = reqwest::Client::new()
+            // 上传用更宽松的总超时（见 [`UPLOAD_TIMEOUT_SECS`]），建连仍是 5s
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(UPLOAD_TIMEOUT_SECS))
+                .connect_timeout(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
+                .build()
+                .map_err(|e| format!("构造 HTTP 客户端失败：{e}"))?;
+            let resp = client
                 .post(&url)
                 .multipart(form)
                 .send()
@@ -84,7 +124,7 @@ pub(crate) async fn post_multipart(
 pub(crate) async fn delete_json(url: String) -> Result<(), String> {
     runtime()
         .spawn(async move {
-            let resp = reqwest::Client::new()
+            let resp = http_client()?
                 .delete(&url)
                 .send()
                 .await
@@ -115,7 +155,7 @@ pub(crate) async fn put_json(
 ) -> Result<serde_json::Value, String> {
     runtime()
         .spawn(async move {
-            let resp = reqwest::Client::new()
+            let resp = http_client()?
                 .put(&url)
                 .json(&body)
                 .send()
@@ -170,6 +210,17 @@ const RECONNECT_MAX_SECS: u64 = 30;
 /// 读超时，`timeout(...)` 必须自己加。）
 const IDLE_TIMEOUT_SECS: u64 = 50;
 
+/// SSE **建连 / 首包**超时：从发 `GET /api/v1/events` 到拿到响应头。
+///
+/// 为什么不能只靠 `connect_timeout`：TCP 可能早就握上手了（服务端 accept 了却不
+/// 写响应头），`send()` 就会永远 `Pending` —— 同样是「不重连、不报错、界面不动」。
+/// 15s 的选法：axum 的 SSE 路由几乎立即回头，本机 15s 已是极大宽限；又刚好等于
+/// 服务端心跳间隔（`SSE_KEEPALIVE_SECS`），语义上好记。
+///
+/// ⚠️ **只管建连/首包**：连接建立后读流块不加总超时（长连接本来就能开几十分钟）,
+/// 那里依旧只看 [`IDLE_TIMEOUT_SECS`] 心跳超时。
+const SSE_CONNECT_TIMEOUT_SECS: u64 = 15;
+
 /// 后台读统一事件流（`GET /api/v1/events`，ADR-028 常驻水管）。
 ///
 /// `POST /api/v1/chat/stream` 只是开关，流式输出全部经这条常驻 SSE 下发
@@ -190,16 +241,45 @@ pub(crate) fn spawn_event_reader(
     // 这里显式 `drop` 掉句柄（= detach），顺带说明为什么不是 `let _ =`：clippy 的
     // `let_underscore_future` 会把 `JoinHandle` 误判成「没 await 的 Future」。
     drop(runtime().spawn(async move {
-        let client = reqwest::Client::new();
+        // 常驻 SSE 的 client **不设** `timeout(..)`：那是整个请求（含读体）的总上限，
+        // 套在长连接上就是把流每 30s 砍一刀。只给 `connect_timeout`（服务端没起时
+        // 不要干等十几秒 SYN 重试），建连/首包那一层由下面的 `timeout` 单独把关。
+        let client = match reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(HTTP_CONNECT_TIMEOUT_SECS))
+            .build()
+        {
+            Ok(c) => c,
+            Err(e) => {
+                println!("[事件] 构造 HTTP 客户端失败（{e}），改用默认客户端");
+                reqwest::Client::new()
+            }
+        };
         let url = format!("http://{SERVER_HOST}:{port}/api/v1/events");
         let mut backoff = Duration::from_secs(1);
         loop {
             if tx.is_closed() {
                 return;
             }
-            let resp = match client.get(&url).send().await {
-                Ok(r) if r.status().is_success() => r,
-                Ok(r) => {
+            // 建连 + 首包超时（见 [`SSE_CONNECT_TIMEOUT_SECS`]）
+            let resp = match tokio::time::timeout(
+                Duration::from_secs(SSE_CONNECT_TIMEOUT_SECS),
+                client.get(&url).send(),
+            )
+            .await
+            {
+                Err(_) => {
+                    println!(
+                        "[事件] 建连/首包超时（{}s），{}s 后重试",
+                        SSE_CONNECT_TIMEOUT_SECS,
+                        backoff.as_secs()
+                    );
+                    let _ = tx.send(EventStreamMsg::Disconnected);
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(RECONNECT_MAX_SECS));
+                    continue;
+                }
+                Ok(Ok(r)) if r.status().is_success() => r,
+                Ok(Ok(r)) => {
                     println!(
                         "[事件] 订阅被拒（HTTP {}），{}s 后重试",
                         r.status(),
@@ -210,7 +290,7 @@ pub(crate) fn spawn_event_reader(
                     backoff = (backoff * 2).min(Duration::from_secs(RECONNECT_MAX_SECS));
                     continue;
                 }
-                Err(e) => {
+                Ok(Err(e)) => {
                     println!("[事件] 订阅失败（{}s 后重试）：{e}", backoff.as_secs());
                     let _ = tx.send(EventStreamMsg::Disconnected);
                     tokio::time::sleep(backoff).await;

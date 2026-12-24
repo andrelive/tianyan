@@ -211,7 +211,14 @@ impl ChatClient {
                         return;
                     }
                     None => {
-                        // 流结束：处理残留缓冲（无换行的最后一个 data 行）
+                        // 流结束：`drain_sse_lines` 只消费**以换行结尾的完整行**
+                        // （首句 `position(b'\n')` 无命中即返回）——若缓冲残留的是
+                        // 没有换行结尾的最后一个 data 行（最后一块内容 / usage
+                        // 块），直接调用会把它整块静默丢弃。故先补一个换行符把它
+                        // 变成完整行，再解析一次。
+                        if !buf.is_empty() && buf.last() != Some(&b'\n') {
+                            buf.push(b'\n');
+                        }
                         drain_sse_lines(&mut buf, &tx, dialect).await;
                         return;
                     }
@@ -1624,6 +1631,40 @@ mod stream_robustness_tests {
         assert_eq!(usage.prompt_tokens, 123);
         assert_eq!(usage.completion_tokens, 45);
         assert_eq!(usage.total_tokens, 168);
+    }
+
+    /// 流末尾行**无换行**：最后一块（此处为 usage 尾块）不得被静默丢弃。
+    ///
+    /// 判别力：旧实现 `drain_sse_lines` 首句为
+    /// `let Some(nl) = buf.iter().position(|&b| b == b'\n') else { return; };`，
+    /// 流结束时残留的、没有换行结尾的 data 行直接丢弃 → 本测试只收到 1 块。
+    #[tokio::test]
+    async fn test_tail_line_without_trailing_newline_is_not_dropped() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        // 第一块带正常换行；尾块（usage-only）**故意不写结尾换行**。
+        let body = "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hi\"},\"finish_reason\":null}]}\n\ndata: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"created\":1,\"model\":\"m\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10}}".to_string();
+        let addr = spawn_mock_sse(listener, body, false);
+        let client = ChatClient::new("mock", format!("http://{}/v1", addr), "", 1, 300).unwrap();
+
+        let mut rx = client
+            .create_raw_stream(serde_json::json!({"model": "m", "stream": true}), None)
+            .await
+            .unwrap();
+
+        let first = rx
+            .recv()
+            .await
+            .expect("第一块应送达")
+            .expect("第一块应解析成功");
+        assert_eq!(first.choices.len(), 1);
+
+        let tail = rx
+            .recv()
+            .await
+            .expect("流末无换行的尾行也必须送达（旧实现在此静默丢弃）")
+            .expect("尾行应解析为 Ok");
+        let usage = tail.usage.expect("尾行（usage 块）的 usage 必须保留");
+        assert_eq!(usage.total_tokens, 10);
     }
 
     /// 纯 cost 块（兼容层 `{"choices":[],"cost":"..."}`，无 usage）：

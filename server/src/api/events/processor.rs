@@ -20,7 +20,8 @@ use tianyan::session::SessionManager;
 pub trait TaskTrigger: Send + Sync {
     /// 按任务 ID 或显示名触发调度器任务。
     ///
-    /// 返回是否找到并触发了任务（未注册的任务返回 `false`，不报错）。
+    /// 返回是否找到并触发了任务（未注册的任务返回 `false`，不报错；调度器此刻
+    /// 已有任务在执行时同样返回 `false` —— 执行互斥在 [`TaskScheduler`] 内）。
     async fn trigger_task(&self, task_id_or_name: &str) -> bool;
 }
 
@@ -111,7 +112,8 @@ impl EventProcessor {
     /// 启动事件消费循环（独立 task）。
     ///
     /// 订阅事件总线，对每个事件执行所有命中的规则动作：
-    /// - `task:<名>` → 经 [`TaskTrigger`] 触发调度器任务；
+    /// - `task:<名>` → 经 [`TaskTrigger`] **spawn 派发**调度器任务（不在消费
+    ///   循环里 await，见 [`EventProcessor::dispatch_task`]）；
     /// - `wake:<前缀>` → 唤醒会话 ID 以该前缀开头的所有会话。
     ///
     /// 订阅在调用方上下文完成（`start` 返回后发布的事件不丢失），
@@ -144,7 +146,7 @@ impl EventProcessor {
         tracing::info!(event = ?event, hit = matched.len(), "事件命中规则");
         for rule in matched {
             match &rule.action {
-                EventAction::Task { name } => Self::trigger_task(name, deps).await,
+                EventAction::Task { name } => Self::dispatch_task(name, deps),
                 EventAction::Wake { session_prefix } => {
                     Self::wake_sessions(session_prefix, deps).await
                 }
@@ -152,8 +154,17 @@ impl EventProcessor {
         }
     }
 
-    /// 触发调度器任务（未装配触发器或任务未注册时仅记日志）。
-    async fn trigger_task(name: &str, deps: &ProcessorDeps) {
+    /// 派发 `task:` 动作：**spawn 执行，不在消费循环里 await**。
+    ///
+    /// 为什么（审查 M1）：`SchedulerTaskTrigger::trigger_task` 内部是
+    /// `TaskScheduler::execute_task(..).await`，而任务本体是分钟级管线（演化综述
+    /// 一次 LLM 轮 + 工具调用，实测数分钟）。此前在这里 inline await 把**消费循环
+    /// 整个占住**：期间 webhook / 文件事件在有界通道（4096）里堆积并被丢弃
+    /// （`EventBus::dropped_events()`），`wake:` 动作也被推迟数分钟。
+    ///
+    /// 触发本身已被调度器串行化 + 执行互斥限流（同一时刻至多一个任务在跑，撞上
+    /// 即跳过），所以这里只做「匹配 → spawn → 立刻返回」，循环继续收下一条事件。
+    fn dispatch_task(name: &str, deps: &ProcessorDeps) {
         let Some(trigger) = &deps.task_trigger else {
             tracing::warn!(
                 task = %name,
@@ -161,11 +172,17 @@ impl EventProcessor {
             );
             return;
         };
-        if trigger.trigger_task(name).await {
-            tracing::info!(task = %name, "事件触发任务执行");
-        } else {
-            tracing::warn!(task = %name, "事件触发任务未找到（未注册）");
-        }
+        // spawn 的 future 必须 `'static`：`Arc<dyn TaskTrigger>` 克隆进闭包
+        // （触发器本身已是 `Send + Sync`，`SchedulerTaskTrigger` 也实现了 Clone）。
+        let trigger = Arc::clone(trigger);
+        let name = name.to_string();
+        tokio::spawn(async move {
+            if trigger.trigger_task(&name).await {
+                tracing::info!(task = %name, "事件触发任务执行");
+            } else {
+                tracing::warn!(task = %name, "事件触发任务未命中（未注册或调度器正忙）");
+            }
+        });
     }
 
     /// 唤醒会话 ID 以指定前缀开头的所有会话。
@@ -316,6 +333,26 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .push(task_id_or_name.to_string());
             *self.found.lock().unwrap_or_else(|e| e.into_inner())
+        }
+    }
+
+    /// 慢触发器（模拟分钟级任务）：记录「已开始 / 已返回」两次计数。
+    #[derive(Clone)]
+    struct SlowTrigger {
+        started: Arc<std::sync::atomic::AtomicUsize>,
+        finished: Arc<std::sync::atomic::AtomicUsize>,
+        delay: Duration,
+    }
+
+    #[async_trait]
+    impl TaskTrigger for SlowTrigger {
+        async fn trigger_task(&self, _task_id_or_name: &str) -> bool {
+            self.started
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            tokio::time::sleep(self.delay).await;
+            self.finished
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            true
         }
     }
 
@@ -488,5 +525,66 @@ mod tests {
                 .is_empty(),
             "文件事件不应触发 wake 规则"
         );
+    }
+
+    /// 审查 M1 回归：`task:` 动作**不得在消费循环里 await**——慢任务期间循环必须
+    /// 还能收下一条事件（否则 webhook / 文件事件在 4096 有界通道里堆积并被丢弃，
+    /// `wake:` 动作被推迟数分钟）。
+    ///
+    /// 判别力：把 `dispatch_task` 换回 inline `trigger_task(..).await`，下面
+    /// `finished == 0` 那条断言变红（wake 只会在慢任务返回后才发生）。
+    #[tokio::test]
+    async fn test_task_action_does_not_block_event_loop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let bus = EventBus::new();
+        let agent = RecordingAgent::default();
+        let trigger = SlowTrigger {
+            started: Arc::new(AtomicUsize::new(0)),
+            finished: Arc::new(AtomicUsize::new(0)),
+            delay: Duration::from_millis(1500),
+        };
+        let deps = ProcessorDeps::new(
+            Arc::new(agent.clone()),
+            Arc::new(FakeSessionManager {
+                sessions: vec![Session::new("session_alpha"), Session::new("session_beta")],
+            }),
+        )
+        .with_task_trigger(Arc::new(trigger.clone()));
+        let handle = EventProcessor::start(bus.clone(), test_rules(), deps);
+
+        // 1. 命中 `*.rs => task:fmt` 的文件事件（慢触发器 1.5s 才返回）
+        bus.publish(Event::FileCreated {
+            path: PathBuf::from("src/main.rs"),
+        });
+        // 2. 紧接着的 webhook 事件不应被慢任务挡住
+        bus.publish(Event::Webhook {
+            name: "ping".to_string(),
+            payload: serde_json::json!({}),
+        });
+
+        let started = trigger.started.clone();
+        wait_until(move || started.load(Ordering::SeqCst) == 1).await;
+
+        let agent_clone = agent.clone();
+        wait_until(move || {
+            agent_clone
+                .woken
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .len()
+                == 2
+        })
+        .await;
+        assert_eq!(
+            trigger.finished.load(Ordering::SeqCst),
+            0,
+            "wake 动作必须在慢任务返回之前就完成（消费循环没被 await 占住）"
+        );
+
+        // 派发出去的触发最终会跑完（spawn 不是丢包）
+        let finished = trigger.finished.clone();
+        wait_until(move || finished.load(Ordering::SeqCst) == 1).await;
+        handle.abort();
     }
 }

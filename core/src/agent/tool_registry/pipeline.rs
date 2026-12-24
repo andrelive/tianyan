@@ -290,6 +290,34 @@ mod tests {
         assert_eq!(results[1].0, "fast");
     }
 
+    /// 审查 M1 回归：同批两个 call 复用同一 id 时，结果不得互相覆盖（两条都要有）。
+    ///
+    /// 判别力：旧的 `by_id: HashMap<String, _>` 回填按 id `remove`——同 id 的两条
+    /// 只能取到一条（结果集少一条 → assistant(tool_calls) 与 tool 消息不成对 →
+    /// 同一轮下一次请求 400）。按 calls 下标回填后两条都在。
+    #[tokio::test]
+    async fn test_execute_parallel_keeps_duplicate_call_ids() {
+        let registry = ToolRegistry::new(SecurityPolicy::default());
+        let make = |id: &str, path: &str| ToolCall {
+            id: id.into(),
+            call_type: ToolCallType::Function,
+            function: FunctionCall {
+                name: "read_file".into(),
+                arguments: format!(r#"{{"path":"{path}"}}"#),
+            },
+        };
+        let results = registry
+            .execute_parallel(
+                &[make("dup", "/nonexistent/a"), make("dup", "/nonexistent/b")],
+                "s",
+                false,
+            )
+            .await;
+        assert_eq!(results.len(), 2, "同 id 的两个调用结果都要保留");
+        assert_eq!(results[0].0, "dup");
+        assert_eq!(results[1].0, "dup");
+    }
+
     /// A1：pre-execute 监听器拒绝时，工具不执行、post-execute 不触发（fail-closed）。
     #[tokio::test]
     async fn test_pre_execute_deny_aborts_pipeline() {

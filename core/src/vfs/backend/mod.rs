@@ -180,6 +180,21 @@ pub trait StorageBackend: Send + Sync {
     async fn has_structure(&self, _uri: &str) -> Result<bool> {
         Ok(false)
     }
+
+    /// 「被访问」计数原子自增（`access_count += 1`、`last_accessed = now`）。
+    ///
+    /// 返回 `Ok(true)` = 已由后端原子处理（含「条目不存在 / 纯容器目录」这种无操作
+    /// 情形）；`Ok(false)` = 不支持，调用方回退到「read_entry → 改 → write_entry」。
+    ///
+    /// 为什么需要：`write_entry` 是 UPSERT **全列**回写（含 abstract / overview）——
+    /// 上下文注入阶段逐条 `touch_access` 与摘要任务并发时，read 到的旧摘要会在
+    /// write 时把刚写入的新摘要覆盖回去（`UPDATE` 只碰计数与时间两列，没这个窗口）。
+    ///
+    /// 判定口径与 `should_touch_access` 一致：只记「有内容」的条目——纯容器目录
+    /// 不计（`is_directory = 0 OR detail_content IS NOT NULL`）。
+    async fn touch_access_atomic(&self, _uri: &str) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// 共享 SQLite 连接（VFS 与 UsageStats 共用，ADR-005 单连接）。

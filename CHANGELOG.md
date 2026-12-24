@@ -37,6 +37,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `load_older_messages` 落地时先按**发起会话**清 `loading_older` 再判 stale
   （此前写的是当前会话槽 → A 的槽永远 true，切回后「加载更早」永久失效）；
   `load_messages_with` 失败分支补 `is_stale_for` 守卫。
+- **审批三条绕过**（`plugins/policy-approval/src/workflow.rs`）：① `confirmed_actions`
+  放行加 `!forced_prompt` 守卫（「总是询问」命令不再被一次确认永久放行）；
+  ② `CommandPattern` 改走 `judged_command_name` 剥壳口径（`sudo rm …` 不再绕过
+  `Deny + CommandPattern("rm")`；多词模式按剥壳后的命令判前缀）；
+  ③ `PathMatch` 真正实现（段边界路径前缀：Read/Write/ApplyEdit/ApplyPatch 含补丁目标
+  /SearchCode scope/ExecuteCommand cwd），`ArgsMatch` 显式 `warn!` + 构造期告警，
+  `matches_condition` 去掉 `_ => false` 兑底（新增变体编译即报错）。
+- **网络三处**（`plugins/tools-web/src/web.rs`、`mcp/src/client.rs`）：`validate_public_url`
+  改 `IpAddr` 谓词判定（补 `169.254.*` / `100.64/10` / IPv4-mapped IPv6 / 域名解析后校验，
+  不再误杀 `172.15` 等公网地址）；`web_fetch` 包总超时（`tokio::time::timeout`，读空闲
+  不等于总预算）；MCP `call_tool_detailed` 加超时。
+- **演化 merge 走 `MemoryWriter`**（`plugins/task-evolution/src/evolution_task.rs`）：
+  合并改经 `memory_writer(ctx).write(..)`（事实 / topic / importance / 向量一次做全）；
+  被合并成员的事实 `repoint_source` 在归档**之前**；`revive_from_archive` 拆为
+  `archived_copy` + `reclaim_archive`（新内容写成功后才删归档副本；memory/skill/rule
+  三处同步）。
+- **调度 / 事件**：`task_scheduler.rs` 新增 `exec_busy`（compare_exchange + Drop 守卫）——
+  `run_now` 与扫描循环共用执行互斥（忙时 run_now 返回 `skipped` 而非并发跑同一任务；
+  扫描循环忙则本轮跳过且不结算游标）；`settle_fire` 后、`execute_task` 前立即
+  `persist_state`（重启不重跑同一时刻点）；`server/src/api/events/processor.rs` 的
+  `task:` 动作改 `tokio::spawn`，消费循环不再被长任务阻塞。
+- **插件三条**：`provider-llm` SSE 流末无换行尾行补换行再解析（不再丢最后一块）；
+  `provider-embed` 发送路径补动态会话头（与 chat 同序：静态 → 动态 → bearer）；
+  `FailureKind::of(&TianyanError)` 派生（超时/取消 → Transient、invalid_input → Input，
+  其余 Logic）+ tool-pipeline 监听器改用派生（瞬态/输入错误不再落经验规则）。
+- **存储两条**：`delete_entry` 六段级联收进单事务；「无主实体」判据补上
+  `vfs_facts.subject`（`ensure_entity_on` 只建实体不建 entry 关联，旧判据会删掉
+  只被事实引用的实体）；新增 `StorageBackend::touch_access_atomic`（sqlite 一条
+  UPDATE 只碰计数/时间两列），`VirtualFileSystem::touch_access` 优先走原子路径
+  （不再用 UPSERT 全列回写覆盖并发写入的 L0/L1）。
+- **Agent 两条**：`execute_parallel` 按 calls 下标回填并用 `JoinError::id()` 将
+  panic/abort 的任务映射回原调用（合成失败结果，tool_call 不再缺结果；同批复用
+  同一 call id 也不再互相覆盖）；`sweep_idle` 删前二次确认（强引用计数仍为 1），
+  `is_idle` 改 `try_lock` 快照（不在注册表锁内 await）。
+- **GUI 两条**：`send_draft` / `send_text` 在 busy 时返回 `Err`（不再静默成功
+  并清空草稿）；客户端 HTTP client 加超时（普通 30s / 建连 5s / 上传 600s，
+  SSE 只对建连+首包 15s、长连接不设总超时）。
 
 ## [1.3.6] - 2026-12-23
 

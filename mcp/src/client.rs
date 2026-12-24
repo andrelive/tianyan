@@ -24,6 +24,36 @@ use tracing::instrument;
 use crate::error::{McpError, McpResult};
 use crate::types::McpServerConfig;
 
+/// 单次 MCP 工具调用的默认**总超时**。
+///
+/// 背景：`call_tool_detailed` 此前直接 `await` SDK 的 `request_tool_call`，
+/// **没有任何总时长约束**（对比 [`McpClient::probe`] 显式传了 timeout）——
+/// 对端子进程卡死 / 远端不回包时调用会无限期挂住上层工具调用。工具本身可能
+/// 较长（浏览器自动化、构建、截图等），故取 120 秒的宽预算。
+pub const MCP_TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// 在 `budget` 内等待一次工具调用完成；超时返回传输类错误 [`McpError::Transport`]。
+///
+/// 取 `Transport`（而非 `ConnectionFailed`）：超时是**传输层**没等到回包，
+/// 不代表连接建立失败——与 [`McpClient::disconnect`] 的 I/O 失败同为传输类。
+async fn call_with_timeout<F>(
+    server: &str,
+    tool: &str,
+    budget: Duration,
+    fut: F,
+) -> McpResult<F::Output>
+where
+    F: std::future::Future,
+{
+    match tokio::time::timeout(budget, fut).await {
+        Ok(out) => Ok(out),
+        Err(_) => Err(McpError::Transport(format!(
+            "工具调用超时（{}s）：server={server}, tool={tool}",
+            budget.as_secs()
+        ))),
+    }
+}
+
 /// Information about a tool provided by an MCP server.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ToolInfo {
@@ -397,7 +427,16 @@ impl McpClient {
         let params =
             CallToolRequestParams::new(tool_name).with_arguments(args_map.unwrap_or_default());
 
-        let result = self.client.request_tool_call(params).await.map_err(|e| {
+        // 总超时：SDK 的 request_tool_call 无时长约束，对端卡死会无限期挂住。
+        let call = call_with_timeout(
+            &self.server_name,
+            tool_name,
+            MCP_TOOL_CALL_TIMEOUT,
+            self.client.request_tool_call(params),
+        )
+        .await?;
+
+        let result = call.map_err(|e| {
             McpError::ConnectionFailed(self.server_name.clone(), format!("Tool call failed: {e}"))
         })?;
 
@@ -589,6 +628,67 @@ mod tests {
     fn test_mcp_error_transport() {
         let err = McpError::Transport("io error".to_string());
         assert_eq!(err.to_string(), "Transport error: io error");
+    }
+
+    /// 中危修复回归：`call_tool_detailed` 此前对 `request_tool_call` 无超时
+    /// （对端卡死即无限期挂住）。默认预算取 120s（配置无对应项，用常量）。
+    #[test]
+    fn test_tool_call_timeout_constant() {
+        assert_eq!(MCP_TOOL_CALL_TIMEOUT, Duration::from_secs(120));
+        assert!(
+            MCP_TOOL_CALL_TIMEOUT > Duration::from_secs(30),
+            "普通 MCP 工具调用可能耗时数十秒，预算不得过紧"
+        );
+    }
+
+    /// 超时 → `McpError::Transport`（传输类，不新增错误类型），消息含 server/tool。
+    #[tokio::test]
+    async fn test_call_with_timeout_returns_transport_error_on_stall() {
+        // 用永不完成的 future 模拟「服务器不回包」，不依赖真实 MCP 服务器。
+        let err = match call_with_timeout(
+            "srv-a",
+            "slow_tool",
+            Duration::from_millis(20),
+            std::future::pending::<()>(),
+        )
+        .await
+        {
+            Err(e) => e,
+            Ok(()) => panic!("超时应返回错误"),
+        };
+
+        assert!(
+            matches!(err, McpError::Transport(_)),
+            "应为传输类错误: {err}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("超时"), "应说明超时: {msg}");
+        assert!(msg.contains("srv-a"), "应含服务器名: {msg}");
+        assert!(msg.contains("slow_tool"), "应含工具名: {msg}");
+    }
+
+    /// 预算内完成时原样透传结果（不改变既有语义）。
+    #[tokio::test]
+    async fn test_call_with_timeout_passes_through_result() {
+        let out =
+            match call_with_timeout("srv-a", "fast_tool", MCP_TOOL_CALL_TIMEOUT, async { 42u32 })
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => panic!("未超时应返回结果：{e}"),
+            };
+        assert_eq!(out, 42);
+
+        // SDK 侧错误本身原样透传（由调用方映射为 ConnectionFailed）
+        let err = match call_with_timeout("srv-a", "bad_tool", MCP_TOOL_CALL_TIMEOUT, async {
+            Err::<(), &str>("sdk failure")
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => panic!("未超时不应被超时逻辑拦截：{e}"),
+        };
+        assert_eq!(err, Err("sdk failure"));
     }
 
     #[tokio::test]

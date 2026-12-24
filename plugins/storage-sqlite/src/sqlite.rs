@@ -214,12 +214,18 @@ impl StorageBackend for SqliteBackend {
     /// 长度用 SQL 侧 `length()`（按字符计）而非 Rust 的 `str::len()`（按字节）：
     /// 两者单位不同，URI 含非 ASCII 字符时字节数会大于字符数 → 前缀匹配失效。
     async fn delete_entry(&self, uri: &TianyanUri) -> Result<()> {
-        let conn = self.db.lock().await;
+        let mut conn = self.db.lock().await;
         let uri_str = uri.to_string();
         // 子条目前缀：URI + "/"，仅匹配直接或间接子条目。
         let dir_prefix = format!("{}/", uri_str);
 
-        let deleted = conn
+        // 全部级联在**同一事务**内：此前 6 段各自自动提交，删到一半失败/崩溃会留下
+        // 「内容删了、关系/事实还在」或反过来的中间态。`deleted == 0` 时直接 return
+        // Err，tx 未 commit 即 drop（自动回滚）。
+        let tx = conn
+            .transaction()
+            .map_err(|e| TianyanError::Custom(format!("存储后端错误：删除条目事务失败: {e}")))?;
+        let deleted = tx
             .execute(
                 "DELETE FROM vfs_entries WHERE uri = ?1 OR substr(uri, 1, length(?2)) = ?2",
                 rusqlite::params![&uri_str, &dir_prefix],
@@ -232,7 +238,7 @@ impl StorageBackend for SqliteBackend {
         // 关系派生索引级联清理（ADR-058）：不删会留下悬空边——`related` 会把已删除
         // 的条目当成邻居返回，模型据此 `vfs_read` 才撞 not_found。与内容删除同一把锁
         // 内完成，避免「内容删了、边还在」的中间态。
-        conn.execute(
+        tx.execute(
             "DELETE FROM vfs_relations
              WHERE from_uri = ?1 OR substr(from_uri, 1, length(?2)) = ?2
                 OR to_uri = ?1 OR substr(to_uri, 1, length(?2)) = ?2",
@@ -243,32 +249,56 @@ impl StorageBackend for SqliteBackend {
         // 到不存在的 URI。**不能删 `old_uri = ?1`**：移动流程里 `move_relations` 刚写入
         // 「旧 URI → 新 URI」，随后 `move_entry` 调 `delete_entry(source)` 清源条目，
         // 删掉它就等于把刚建立的别名抹掉（实测：入边回退成指向已删除的旧 URI）。
-        conn.execute(
+        tx.execute(
             "DELETE FROM vfs_aliases WHERE new_uri = ?1",
             rusqlite::params![&uri_str],
         )
         .map_err(|e| TianyanError::Custom(format!("存储后端错误：清理别名失败: {e}")))?;
         // 结构层级联（ADR-059）：条目-实体关联与事实按同一前缀清理；无主实体
-        // （已不被任何条目引用）一并删除，避免实体表只增不减。
-        conn.execute(
+        // （已不被任何条目/事实引用）一并删除，避免实体表只增不减。
+        tx.execute(
             "DELETE FROM vfs_entry_entities
              WHERE uri = ?1 OR substr(uri, 1, length(?2)) = ?2",
             rusqlite::params![&uri_str, &dir_prefix],
         )
         .map_err(|e| TianyanError::Custom(format!("存储后端错误：清理实体关联失败: {e}")))?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM vfs_facts
              WHERE source_uri = ?1 OR substr(source_uri, 1, length(?2)) = ?2",
             rusqlite::params![&uri_str, &dir_prefix],
         )
         .map_err(|e| TianyanError::Custom(format!("存储后端错误：清理事实失败: {e}")))?;
-        conn.execute(
+        // 「无主」判据必须**含事实侧引用**：`ensure_entity_on`（FactsRepo::put 同事务）
+        // 只建 `vfs_entities` 行、不建 `vfs_entry_entities` 关联——只查 entry_entities 会把
+        // 「只被事实引用」的实体连根删掉（kind/name/aliases 丢、subject 悬空）。
+        tx.execute(
             "DELETE FROM vfs_entities
-             WHERE id NOT IN (SELECT DISTINCT entity_id FROM vfs_entry_entities)",
+             WHERE id NOT IN (SELECT entity_id FROM vfs_entry_entities)
+               AND id NOT IN (SELECT DISTINCT subject FROM vfs_facts)",
             [],
         )
         .map_err(|e| TianyanError::Custom(format!("存储后端错误：清理无主实体失败: {e}")))?;
+        tx.commit()
+            .map_err(|e| TianyanError::Custom(format!("存储后端错误：提交删除事务失败: {e}")))?;
         Ok(())
+    }
+
+    /// 原子自增访问计数（见 trait 文档）。口径 = `should_touch_access`：
+    /// `is_directory = 0 OR detail_content IS NOT NULL`（纯容器目录不计）。
+    ///
+    /// `strftime` 产出 UTC 的 RFC3339（`2026-12-24T12:00:00Z`），读侧
+    /// `parse_stored_timestamp` 能直接解。
+    async fn touch_access_atomic(&self, uri: &str) -> Result<bool> {
+        let conn = self.db.lock().await;
+        conn.execute(
+            "UPDATE vfs_entries SET access_count = access_count + 1,
+                    last_accessed = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+              WHERE uri = ?1
+                AND (is_directory = 0 OR detail_content IS NOT NULL)",
+            rusqlite::params![uri],
+        )
+        .map_err(|e| TianyanError::Custom(format!("存储后端错误：访问计数自增失败: {e}")))?;
+        Ok(true)
     }
 
     /// 列出指定 URI 下的一级子条目（基于**主键范围**过滤）。
@@ -1386,6 +1416,83 @@ mod tests {
             .query_row("SELECT source_uri FROM vfs_facts", [], |r| r.get(0))
             .unwrap();
         assert_eq!(remaining, to, "保留的应是目标行");
+    }
+
+    /// 审查 M1：`delete_entry` 的「无主实体」清理不得删掉「只被事实引用」的实体。
+    ///
+    /// 判别力：`ensure_entity_on`（`FactsRepo::put` 同事务）只建 `vfs_entities` 行、
+    /// 不建 `vfs_entry_entities` 关联——旧判据只查 entry_entities，会把这个实体连根
+    /// 删掉（kind/name/aliases 丢、`vfs_facts.subject` 悬空）。
+    #[tokio::test]
+    async fn test_delete_entry_keeps_entities_referenced_by_facts() {
+        let be = setup().await;
+        {
+            let conn = be.db.lock().await;
+            conn.execute(
+                "INSERT INTO vfs_entities(id, kind, name, aliases)
+                 VALUES('用户', 'person', '用户', '[]')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO vfs_facts(subject, predicate, object, source_uri, confidence)
+                 VALUES('用户', 'preference', '简洁表格', 'tianyan://memory/facts/other', 0.6)",
+                [],
+            )
+            .unwrap();
+        }
+        // 删除另一个无关条目（触发无主实体清理）
+        let uri = knowledge_uri("doomed.md");
+        be.write_entry(&ContextEntry::new_file(uri.clone()))
+            .await
+            .unwrap();
+        be.delete_entry(&uri).await.unwrap();
+
+        let conn = be.db.lock().await;
+        let n: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM vfs_entities WHERE id = '用户'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 1, "只被事实引用的实体不得被无主实体清理删掉");
+    }
+
+    /// 审查 M4：`touch_access_atomic` 只碰计数/时间两列（不覆盖摘要），且纯容器目录不计。
+    #[tokio::test]
+    async fn test_touch_access_atomic_increments_and_skips_container() {
+        let be = setup().await;
+        let uri = knowledge_uri("touch.md");
+        let mut entry = ContextEntry::new_file(uri.clone());
+        entry.abstract_content = Some("摘要".into());
+        entry.overview_content = Some("概览".into());
+        entry.detail_content = Some("正文".into());
+        be.write_entry(&entry).await.unwrap();
+
+        assert!(be.touch_access_atomic(uri.as_str()).await.unwrap());
+        let after = be.read_entry(&uri).await.unwrap();
+        assert_eq!(
+            after.metadata.access_count, 1,
+            "原子路径应自增 access_count"
+        );
+        assert!(after.metadata.last_accessed.is_some(), "应写 last_accessed");
+        assert_eq!(
+            after.abstract_content.as_deref(),
+            Some("摘要"),
+            "摘要列不得被计数路径改动"
+        );
+
+        // 纯容器目录（is_directory=1 且无 detail）不计
+        let dir_uri = knowledge_uri("container");
+        let dir = ContextEntry::new_directory(dir_uri.clone());
+        be.write_entry(&dir).await.unwrap();
+        assert!(be.touch_access_atomic(dir_uri.as_str()).await.unwrap());
+        let dir_after = be.read_entry(&dir_uri).await.unwrap();
+        assert_eq!(
+            dir_after.metadata.access_count, 0,
+            "纯容器目录不计使用（与 should_touch_access 同口径）"
+        );
     }
 
     #[tokio::test]

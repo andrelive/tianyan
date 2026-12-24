@@ -43,6 +43,25 @@ pub enum FailureKind {
 }
 
 impl FailureKind {
+    /// 从错误对象派生失败类型（供记录方使用，替代硬编码 `Logic`）。
+    ///
+    /// 分类口径只在 `common::error` 的语义谓词上（ADR-014），此处只做映射：
+    /// - 超时 / 取消 → [`FailureKind::Transient`]（网络抖动、用户中止——不落规则）；
+    /// - 无效输入 → [`FailureKind::Input`]（参数缺失 / 格式错误——不是工具逻辑缺陷）；
+    /// - 其余 → [`FailureKind::Logic`]（值得沉淀为经验规则）。
+    ///
+    /// 判别力：硬编码 `Logic` 时 `should_record()` 恒为真，瞬态错误（网络超时）
+    /// 也会被落成「经验规则」，下游 RuleSuggester 会学到无效教训。
+    pub fn of(err: &TianyanError) -> Self {
+        if err.is_timeout() || err.is_cancelled() {
+            FailureKind::Transient
+        } else if err.is_invalid_input() {
+            FailureKind::Input
+        } else {
+            FailureKind::Logic
+        }
+    }
+
     /// 是否应该记录为 learned rule。
     pub fn should_record(&self) -> bool {
         matches!(self, FailureKind::Logic | FailureKind::System)
@@ -756,6 +775,35 @@ mod tests {
 
         assert_eq!(vfs.created_count(), 0);
         assert_eq!(vfs.written_count(), 0);
+    }
+
+    /// `FailureKind::of`：派生口径（语义谓词 → 失败类型 → 是否落规则）。
+    ///
+    /// 判别力：硬编码 `Logic` 的错误分类会让超时 / 取消也落规则；本测试锁住
+    /// 「瞬态 / 输入不落、逻辑落」这一判别。
+    #[test]
+    fn test_failure_kind_of_derives_from_error_semantics() {
+        let timeout = TianyanError::timeout("30s 超时");
+        assert_eq!(FailureKind::of(&timeout), FailureKind::Transient);
+        assert!(!FailureKind::of(&timeout).should_record(), "超时不落规则");
+
+        let cancelled = TianyanError::cancelled("用户停止");
+        assert_eq!(FailureKind::of(&cancelled), FailureKind::Transient);
+        assert!(!FailureKind::of(&cancelled).should_record());
+
+        let invalid = TianyanError::invalid_input("参数缺失");
+        assert_eq!(FailureKind::of(&invalid), FailureKind::Input);
+        assert!(
+            !FailureKind::of(&invalid).should_record(),
+            "输入错误不落规则"
+        );
+
+        let logic = TianyanError::Custom("工具执行失败：未知异常".to_string());
+        assert_eq!(FailureKind::of(&logic), FailureKind::Logic);
+        assert!(
+            FailureKind::of(&logic).should_record(),
+            "逻辑错误必须落规则"
+        );
     }
 
     // ── record_with_kind: Logic should write ────────────────────────

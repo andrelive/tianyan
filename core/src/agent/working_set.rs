@@ -270,6 +270,18 @@ impl SessionWorkingSet {
         self.last_activity.lock().await.elapsed() > ttl
     }
 
+    /// 空闲判定的**同步快照**（`try_lock`，不 await）。
+    ///
+    /// 供注册表清扫在持 `sets` 锁时调用：`is_idle().await` 会被一个正在 `touch`
+    /// 的会话卡住，连带阻塞全注册表的 `ensure` / `get` / `remove`。拿不到锁
+    /// （有人正在 touch）→ 视为「非空闲」。
+    fn idle_snapshot(&self, ttl: Duration, now: Instant) -> bool {
+        match self.last_activity.try_lock() {
+            Ok(guard) => now.saturating_duration_since(*guard) > ttl,
+            Err(_) => false,
+        }
+    }
+
     /// 从库重建工作集（缓存丢失/新鲜度不符时调用）。
     ///
     /// 语义：**重建即视为「已读到库尾」**（ADR-035 §4）——重启/卸载后首次组装
@@ -804,6 +816,7 @@ impl WorkingSetRegistry {
     /// **正在使用中的会话不卸载**：锁被持有（`strong_count > 1`）= 有 loop 在跑
     /// （长轮内可能久未 touch），卸载会导致该轮的状态与缓存分叉。
     pub async fn sweep_idle(&self, ttl: Duration) -> usize {
+        let now = Instant::now();
         let victims: Vec<String> = {
             let sets = self.sets.lock().await;
             let locks = self.locks.lock().await;
@@ -817,17 +830,32 @@ impl WorkingSetRegistry {
                     .map(|l| Arc::strong_count(l) > 1)
                     .unwrap_or(false);
                 let ws_shared = Arc::strong_count(ws) > 1;
-                if !lock_held && !ws_shared && ws.is_idle(ttl).await {
+                if !lock_held && !ws_shared && ws.idle_snapshot(ttl, now) {
                     out.push(sid.clone());
                 }
             }
             out
         };
+        // 二次确认（TOCTOU 收口，审计 M3）：算 victims 与删除之间可能有人 `ensure()`
+        // 取走工作集 / 拿到会话锁开始写（强引用变 >1）——此时不得卸载，
+        // 否则同一会话两份工作集（缓存/写收口分叉，正是 ADR-035 要消灭的形态）。
         let mut sets = self.sets.lock().await;
+        let locks = self.locks.lock().await;
+        let mut removed = 0;
         for sid in &victims {
-            sets.remove(sid);
+            let still_alone = sets
+                .get(sid)
+                .map(|ws| Arc::strong_count(ws) == 1)
+                .unwrap_or(false);
+            let lock_free = !locks
+                .get(sid)
+                .map(|l| Arc::strong_count(l) > 1)
+                .unwrap_or(false);
+            if still_alone && lock_free && sets.remove(sid).is_some() {
+                removed += 1;
+            }
         }
-        victims.len()
+        removed
     }
 
     /// 已加载的工作集数量（观测/测试用）。

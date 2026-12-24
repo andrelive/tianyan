@@ -881,3 +881,314 @@ async fn test_respond_deny_ignores_edited_command() {
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].edited_command, None, "deny 审计不记录编辑命令");
 }
+
+// ── 审查中危「审批三条」 ─────────────────────────────────────────
+
+#[tokio::test]
+async fn test_prompt_command_not_bypassed_by_confirmed_actions() {
+    // 「总是询问」命令不得被 `confirmed_actions` 放行：
+    // 已确认集合是进程级 HashSet（无 TTL）——用户点过一次「允许」后同一命令
+    // 永不再问，若确认分支不加 `!forced_prompt` 守卫，`prompt_commands` 的
+    // "每次都问"语义被一次确认永久绕过（与自动规则 / Autonomous / Safe
+    // 三处守卫口径不一致）。
+    let config = ApprovalWorkflowConfig {
+        mode: ApprovalMode::Autonomous,
+        prompt_commands: vec!["git".to_string()],
+        ..Default::default()
+    };
+    let workflow = Arc::new(ApprovalWorkflow::new(config));
+    let action = cmd_action("git status");
+
+    // 模拟用户此前已点过「允许」：同一命令指纹进入已确认集合
+    workflow.record_user_confirmation(&action).await;
+    assert!(
+        workflow.is_action_confirmed(&action).await,
+        "前置：已确认集合应包含该命令指纹"
+    );
+
+    let resp = workflow
+        .request_approval("session-1", &action)
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.decision,
+        ApprovalDecision::Deny,
+        "总是询问命令：已确认集合不得放行（必须重新询问）"
+    );
+    assert_ne!(
+        resp.approved_by, "user",
+        "不得以「用户已确认」为由放行总是询问命令"
+    );
+    assert!(resp.reason.unwrap().contains("需要用户确认"));
+}
+
+#[tokio::test]
+async fn test_prompt_command_confirmed_still_routes_to_human_queue() {
+    // 交互模式 + 总是询问 + 已确认：仍必须挂起等人（不得走确认放行捷径）；
+    // 人工在此次请求上重新批准后才放行。
+    let config = ApprovalWorkflowConfig {
+        mode: ApprovalMode::Interactive,
+        prompt_commands: vec!["echo".to_string()],
+        ..Default::default()
+    };
+    let workflow = Arc::new(ApprovalWorkflow::new(config));
+    let action = cmd_action("echo hi");
+    workflow.record_user_confirmation(&action).await;
+
+    let wf = workflow.clone();
+    let handle =
+        tokio::spawn(async move { wf.request_approval("session-1", &action).await.unwrap() });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let request_id = loop {
+        let pending = workflow.get_pending_approvals().await;
+        if pending.len() == 1 {
+            break pending[0].request_id.clone();
+        }
+        if tokio::time::Instant::now() > deadline {
+            panic!("已确认的总是询问命令未重新进入待处理队列（被 confirmed_actions 捷径放行）");
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+
+    workflow
+        .respond_to_approval(&request_id, ApprovalDecision::Approve, None, "human", None)
+        .await
+        .unwrap();
+    let resp = handle.await.unwrap();
+    assert_eq!(resp.decision, ApprovalDecision::Approve);
+    assert_eq!(resp.approved_by, "human", "放行必须来自本次人工批准");
+}
+
+#[test]
+fn test_command_pattern_deny_matches_sudo_wrapped_command() {
+    // `CommandPattern` 必须走与风险分级 / 黑名单 / 总是询问同一剥壳口径：
+    // 此前对**原命令**取首词，`sudo rm -rf /` 首词是 `sudo` → `Deny +
+    // CommandPattern("rm")` 整体失配，加个 `sudo` 前缀即可绕过黑名单。
+    let config = ApprovalWorkflowConfig {
+        auto_approval_rules: vec![AutoApprovalRule {
+            name: "security_blocked_rm".to_string(),
+            action_pattern: ActionPattern::CommandPattern("rm".to_string()),
+            condition: ApprovalCondition::Always,
+            decision: ApprovalDecision::Deny,
+            enabled: true,
+        }],
+        ..Default::default()
+    };
+    let workflow = ApprovalWorkflow::new(config);
+
+    assert_eq!(
+        workflow.check_auto_approval(&cmd_action("sudo rm file.txt"), RiskLevel::Medium),
+        Some(ApprovalDecision::Deny),
+        "`sudo rm …` 必须命中 CommandPattern(\"rm\") 的拒绝规则"
+    );
+    // 无包装形态保持命中
+    assert_eq!(
+        workflow.check_auto_approval(&cmd_action("rm file.txt"), RiskLevel::Medium),
+        Some(ApprovalDecision::Deny)
+    );
+    // 误命中方向：命令名不是 rm 的其他命令不得命中
+    assert_eq!(
+        workflow.check_auto_approval(&cmd_action("sudo ls -la"), RiskLevel::Medium),
+        None,
+        "`sudo ls` 不得误命中 CommandPattern(\"rm\")"
+    );
+    assert_eq!(
+        workflow.check_auto_approval(&cmd_action("echo rm"), RiskLevel::Medium),
+        None,
+        "把 rm 当参数的命令不得误命中（判定命令名是 echo）"
+    );
+}
+
+#[test]
+fn test_command_pattern_multitoken_deny_matches_sudo_wrapped_command() {
+    // 多词前缀模式同样剥壳：`sudo rm -rf /` 的内层命令文本是 `rm -rf /`，
+    // 必须命中 `Deny + CommandPattern("rm -rf /")`。
+    let config = ApprovalWorkflowConfig {
+        auto_approval_rules: vec![AutoApprovalRule {
+            name: "security_blocked_rm_rf_root".to_string(),
+            action_pattern: ActionPattern::CommandPattern("rm -rf /".to_string()),
+            condition: ApprovalCondition::Always,
+            decision: ApprovalDecision::Deny,
+            enabled: true,
+        }],
+        ..Default::default()
+    };
+    let workflow = ApprovalWorkflow::new(config);
+
+    for command in [
+        "rm -rf /",
+        "sudo rm -rf /",
+        "sudo rm -rf / --no-preserve-root",
+        "bash -c \"rm -rf /\"",
+    ] {
+        assert_eq!(
+            workflow.check_auto_approval(&cmd_action(command), RiskLevel::Critical),
+            Some(ApprovalDecision::Deny),
+            "多词前缀模式必须命中包装形态: {command}"
+        );
+    }
+
+    // 误命中方向：判定命令名不是 rm 的命令不得命中多词模式
+    assert_eq!(
+        workflow.check_auto_approval(&cmd_action("echo rm -rf /"), RiskLevel::Medium),
+        None,
+        "`echo rm -rf /` 只是打印字符串，不得命中多词前缀模式"
+    );
+    // 参数不同不得命中（前缀语义）
+    assert_eq!(
+        workflow.check_auto_approval(&cmd_action("sudo rm -f /tmp/x"), RiskLevel::Medium),
+        None,
+        "`rm -f` 不满足 `rm -rf /` 前缀"
+    );
+}
+
+#[tokio::test]
+async fn test_path_match_condition_denies_matching_path_and_ignores_others() {
+    // `PathMatch` 此前落入 `_ => false`（静默不匹配，规则永不生效）：
+    // 配置了"禁止写 /etc"的拒绝规则却形同虚设。
+    let config = ApprovalWorkflowConfig {
+        auto_approval_rules: vec![AutoApprovalRule {
+            name: "deny_system_etc_write".to_string(),
+            action_pattern: ActionPattern::Any,
+            condition: ApprovalCondition::PathMatch("/etc".to_string()),
+            decision: ApprovalDecision::Deny,
+            enabled: true,
+        }],
+        ..Default::default()
+    };
+    let workflow = ApprovalWorkflow::new(config);
+
+    let write_etc = Action::WriteFile {
+        path: "/etc/passwd".to_string(),
+        content: "x".to_string(),
+    };
+    assert_eq!(
+        workflow.check_auto_approval(&write_etc, RiskLevel::High),
+        Some(ApprovalDecision::Deny),
+        "PathMatch 必须真正匹配命中路径"
+    );
+
+    // apply_edit / apply_patch 走同一路径字段口径
+    let edit_etc = Action::ApplyEdit {
+        path: "/etc/hosts".to_string(),
+        edits: vec![],
+    };
+    assert_eq!(
+        workflow.check_auto_approval(&edit_etc, RiskLevel::High),
+        Some(ApprovalDecision::Deny),
+        "apply_edit 的 path 应参与 PathMatch"
+    );
+    let patch_etc = Action::ApplyPatch {
+        path: "src/main.rs".to_string(),
+        patch:
+            "*** Update File: src/main.rs\n@@\n-a\n+b\n*** Update File: /etc/hosts\n@@\n-x\n+y\n"
+                .to_string(),
+    };
+    assert_eq!(
+        workflow.check_auto_approval(&patch_etc, RiskLevel::High),
+        Some(ApprovalDecision::Deny),
+        "补丁内后续文件的路径同样参与 PathMatch"
+    );
+
+    // 不匹配路径不得命中（含段边界：/etc2 不是 /etc 的子路径）
+    for path in [
+        "/etc2/not-system",
+        "src/lib.rs",
+        "C:\\Windows\\system32\\x.dll",
+    ] {
+        let action = Action::WriteFile {
+            path: path.to_string(),
+            content: "x".to_string(),
+        };
+        assert_eq!(
+            workflow.check_auto_approval(&action, RiskLevel::High),
+            None,
+            "不匹配路径不得命中 PathMatch: {path}"
+        );
+    }
+}
+
+#[test]
+fn test_path_match_normalizes_case_and_separators() {
+    // Windows 路径大小写不敏感、`\` 与 `/` 等价（规则写 `C:\Windows`，
+    // 动作传 `c:/windows/system32` 也必须命中）。
+    let config = ApprovalWorkflowConfig {
+        auto_approval_rules: vec![AutoApprovalRule {
+            name: "deny_windows_dir".to_string(),
+            action_pattern: ActionPattern::Any,
+            condition: ApprovalCondition::PathMatch("C:\\Windows\\System32".to_string()),
+            decision: ApprovalDecision::Deny,
+            enabled: true,
+        }],
+        ..Default::default()
+    };
+    let workflow = ApprovalWorkflow::new(config);
+
+    let action = Action::WriteFile {
+        path: "c:/windows/system32/drivers/etc/hosts".to_string(),
+        content: "x".to_string(),
+    };
+    assert_eq!(
+        workflow.check_auto_approval(&action, RiskLevel::High),
+        Some(ApprovalDecision::Deny),
+        "PathMatch 应归一大小写与路径分隔符"
+    );
+}
+
+#[test]
+fn test_path_match_composes_with_all_and_any() {
+    // PathMatch 参与 All/Any 组合（递归求值），语义与其它条件一致
+    let config = ApprovalWorkflowConfig {
+        auto_approval_rules: vec![AutoApprovalRule {
+            name: "deny_low_risk_tmp_write".to_string(),
+            action_pattern: ActionPattern::Any,
+            condition: ApprovalCondition::All(vec![
+                ApprovalCondition::PathMatch("tmp".to_string()),
+                ApprovalCondition::RiskBelow(RiskLevel::High),
+            ]),
+            decision: ApprovalDecision::Deny,
+            enabled: true,
+        }],
+        ..Default::default()
+    };
+    let workflow = ApprovalWorkflow::new(config);
+
+    let tmp_write = Action::WriteFile {
+        path: "tmp/x.log".to_string(),
+        content: "x".to_string(),
+    };
+    assert_eq!(
+        workflow.check_auto_approval(&tmp_write, RiskLevel::Low),
+        Some(ApprovalDecision::Deny),
+        "All 组合下两条子条件均满足应命中"
+    );
+    assert_eq!(
+        workflow.check_auto_approval(&tmp_write, RiskLevel::High),
+        None,
+        "All 组合下 RiskBelow 不满足则整体不命中"
+    );
+}
+
+#[test]
+fn test_args_match_condition_is_explicitly_unimplemented() {
+    // `ArgsMatch` 在 core 类型文档里即标注"匹配逻辑当前未启用，保留扩展位"：
+    // 行为是"不匹配"，但**必须告警**而不是静默 false（此前落 `_ => false`）。
+    let config = ApprovalWorkflowConfig {
+        auto_approval_rules: vec![AutoApprovalRule {
+            name: "blocked_args".to_string(),
+            action_pattern: ActionPattern::CommandPattern("rm".to_string()),
+            condition: ApprovalCondition::ArgsMatch("-rf".to_string()),
+            decision: ApprovalDecision::Deny,
+            enabled: true,
+        }],
+        ..Default::default()
+    };
+    let workflow = ApprovalWorkflow::new(config);
+
+    assert_eq!(
+        workflow.check_auto_approval(&cmd_action("rm -rf /tmp/x"), RiskLevel::Medium),
+        None,
+        "ArgsMatch 暂未实现：规则不会匹配（已告警，非静默 false）"
+    );
+}

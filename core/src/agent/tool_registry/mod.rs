@@ -1167,14 +1167,20 @@ impl ToolRegistry {
         subagent: bool,
     ) -> Vec<(String, ToolExecutionOutcome)> {
         let mut set = tokio::task::JoinSet::new();
-        for call in calls {
+        // 任务 id → 调用下标：`JoinError` 只带任务 id，不带 call id——不建这张表，
+        // panic / 被 abort 的那条工具调用就从结果里「消失」（下面按 calls 回填时会
+        // 少一条 → 本轮 assistant(tool_calls) 与 tool 消息不成对 → 同一轮下一次
+        // 请求 400）。下标回填同时顺带修正「同批两个 call 复用同一 id」互相覆盖。
+        let mut index_by_task: HashMap<tokio::task::Id, usize> = HashMap::new();
+        for (idx, call) in calls.iter().enumerate() {
             let call: ToolCall = call.clone();
             let this = self.clone();
             let session_id = session_id.to_string();
-            set.spawn(async move {
+            let handle = set.spawn(async move {
                 let start = std::time::Instant::now();
                 let result = this.execute_single(&call, &session_id, subagent).await;
                 (
+                    idx,
                     call.id,
                     ToolExecutionOutcome {
                         duration_ms: start.elapsed().as_millis() as i64,
@@ -1182,19 +1188,59 @@ impl ToolRegistry {
                     },
                 )
             });
+            index_by_task.insert(handle.id(), idx);
         }
-        let mut by_id: HashMap<String, ToolExecutionOutcome> = HashMap::new();
+        let mut slots: Vec<Option<(String, ToolExecutionOutcome)>> =
+            (0..calls.len()).map(|_| None).collect();
         while let Some(res) = set.join_next().await {
-            if let Ok((id, outcome)) = res {
-                by_id.insert(id, outcome);
+            match res {
+                Ok((idx, id, outcome)) => {
+                    if let Some(slot) = slots.get_mut(idx) {
+                        *slot = Some((id, outcome));
+                    }
+                }
+                Err(join_err) => {
+                    // 任务 panic / 被 abort：合成一条失败结果占住原下标（宁可带错，
+                    // 不断链）。
+                    let idx = index_by_task.get(&join_err.id()).copied();
+                    tracing::error!(
+                        error = %join_err,
+                        call_index = ?idx,
+                        "并行工具任务异常退出（panic / abort）"
+                    );
+                    if let Some(idx) = idx {
+                        if let Some(slot) = slots.get_mut(idx) {
+                            *slot = Some((
+                                calls[idx].id.clone(),
+                                ToolExecutionOutcome {
+                                    duration_ms: 0,
+                                    result: Err(TianyanError::Custom(format!(
+                                        "tool: 工具执行任务异常终止：{join_err}"
+                                    ))),
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        // 兑底：任何仍缺的槽位补一条错误结果（绝不返回「少一条」的结果集）。
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            if slot.is_none() {
+                *slot = Some((
+                    calls[idx].id.clone(),
+                    ToolExecutionOutcome {
+                        duration_ms: 0,
+                        result: Err(TianyanError::Custom(
+                            "tool: 并行执行结果缺失（任务未返回）".to_string(),
+                        )),
+                    },
+                ));
             }
         }
         // 按 `calls` 原序回填：并行完成顺序不确定，而落库/上下文/流式推送顺序
         // 必须稳定——否则下一轮请求前缀变化（打掉前缀缓存），历史顺序也随机。
-        calls
-            .iter()
-            .filter_map(|c| by_id.remove(&c.id).map(|o| (c.id.clone(), o)))
-            .collect()
+        slots.into_iter().flatten().collect()
     }
 
     async fn execute_single(

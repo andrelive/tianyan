@@ -180,6 +180,11 @@ impl ToolPostExecuteListener for ToolObservabilityListener {
         // Record tool failures as learned rules for GEPA evolution.
         // Only Logic/System failures are persisted; Transient errors (e.g.,
         // network timeouts) are skipped by RuleRecorder::record_with_kind.
+        //
+        // 类别**由错误对象派生**（`FailureKind::of`，谓词口径住在
+        // `common::error`）——硬编码 `FailureKind::Logic` 时 `should_record()`
+        // 恒为真，上面这句契约形同虚设：瞬态错误（超时 / 取消）也会被落成经验规则。
+        // 无错误对象（理论不可达：success=false 时 result 必为 Err）→ 兜底 Logic。
         if !success {
             if let Some(ref recorder) = rule_recorder {
                 let tool_name = &call.function.name;
@@ -188,6 +193,7 @@ impl ToolPostExecuteListener for ToolObservabilityListener {
                 // （分类契约只在 `common::error`，此处不做字符串匹配），
                 // 同工具同类失败因此合并进同一条规则（`RuleRecorder` 侧按文件名前缀聚合）。
                 let class = err.map(FailureClass::of).unwrap_or(FailureClass::Other);
+                let kind = err.map(FailureKind::of).unwrap_or(FailureKind::Logic);
                 let topic = RuleTopic::new(tool_name, class);
                 let err_msg = err.map(|e| e.to_string()).unwrap_or_default();
                 let abstract_text = format!("{} 工具执行失败", tool_name);
@@ -198,13 +204,7 @@ impl ToolPostExecuteListener for ToolObservabilityListener {
                 // Use a fixed session_id — recordings are later aggregated
                 // by RuleSuggester across all sessions.
                 if let Err(e) = recorder
-                    .record_with_kind(
-                        &topic,
-                        &abstract_text,
-                        &detail_text,
-                        "tool-execution",
-                        FailureKind::Logic,
-                    )
+                    .record_with_kind(&topic, &abstract_text, &detail_text, "tool-execution", kind)
                     .await
                 {
                     tracing::debug!(
@@ -221,9 +221,16 @@ impl ToolPostExecuteListener for ToolObservabilityListener {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
     use std::time::Duration;
-    use tianyan::common::types::{FunctionCall, ToolCallType};
+    use tianyan::common::error::Result as TyResult;
+    use tianyan::common::types::{
+        ContentLevel, ContextNamespace, FunctionCall, SearchResult, TianyanUri, ToolCallType,
+    };
     use tianyan::db::Database;
+    use tianyan::vfs::{
+        ContentMetadata, ContentStore, ContextEntry, VfsCore, VfsSearch, VirtualFileSystem,
+    };
 
     fn tool_call(name: &str, arguments: &str) -> ToolCall {
         ToolCall {
@@ -234,6 +241,168 @@ mod tests {
                 arguments: arguments.to_string(),
             },
         }
+    }
+
+    /// 最小 VFS 替身：只记「是否落盘过规则」（create_file / write 的调用次数）。
+    #[derive(Default)]
+    struct RuleSpyVfs {
+        created: Mutex<Vec<String>>,
+        written: Mutex<Vec<String>>,
+    }
+
+    impl RuleSpyVfs {
+        fn created_count(&self) -> usize {
+            self.created.lock().unwrap_or_else(|e| e.into_inner()).len()
+        }
+
+        fn written_count(&self) -> usize {
+            self.written.lock().unwrap_or_else(|e| e.into_inner()).len()
+        }
+    }
+
+    #[async_trait]
+    impl VfsCore for RuleSpyVfs {
+        async fn initialize(&self) -> TyResult<()> {
+            Ok(())
+        }
+        async fn exists(&self, _uri: &TianyanUri) -> TyResult<bool> {
+            Ok(true)
+        }
+        async fn get_entry(&self, uri: &TianyanUri) -> TyResult<ContextEntry> {
+            Ok(ContextEntry::new_file(uri.clone()))
+        }
+        async fn create_directory(&self, uri: &TianyanUri) -> TyResult<ContextEntry> {
+            Ok(ContextEntry::new_directory(uri.clone()))
+        }
+        async fn create_file(&self, uri: &TianyanUri) -> TyResult<ContextEntry> {
+            self.created
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(uri.to_string());
+            Ok(ContextEntry::new_file(uri.clone()))
+        }
+        async fn delete(&self, _uri: &TianyanUri) -> TyResult<()> {
+            Ok(())
+        }
+        async fn list(&self, _uri: &TianyanUri) -> TyResult<Vec<ContextEntry>> {
+            Ok(vec![])
+        }
+        async fn move_entry(&self, _s: &TianyanUri, _d: &TianyanUri) -> TyResult<()> {
+            Ok(())
+        }
+        async fn get_all_content_metadata(
+            &self,
+            _uri: &TianyanUri,
+        ) -> TyResult<HashMap<ContentLevel, ContentMetadata>> {
+            Ok(HashMap::new())
+        }
+    }
+
+    #[async_trait]
+    impl ContentStore for RuleSpyVfs {
+        async fn write(
+            &self,
+            uri: &TianyanUri,
+            _level: ContentLevel,
+            content: &str,
+        ) -> TyResult<()> {
+            self.written
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(format!("{}|{}", uri, content.len()));
+            Ok(())
+        }
+        async fn read(&self, uri: &TianyanUri, _level: ContentLevel) -> TyResult<String> {
+            Err(TianyanError::not_found(uri))
+        }
+        async fn append(&self, _uri: &TianyanUri, _content: &str) -> TyResult<()> {
+            Ok(())
+        }
+        async fn has_content(&self, _uri: &TianyanUri, _level: ContentLevel) -> TyResult<bool> {
+            Ok(false)
+        }
+    }
+
+    #[async_trait]
+    impl VfsSearch for RuleSpyVfs {
+        async fn search(
+            &self,
+            _query: &str,
+            _limit: usize,
+            _namespace: Option<ContextNamespace>,
+        ) -> TyResult<Vec<SearchResult>> {
+            Ok(vec![])
+        }
+        async fn update_summary_vectors(
+            &self,
+            _uri: &TianyanUri,
+            _abstract_content: &str,
+            _overview_content: &str,
+        ) -> TyResult<()> {
+            Ok(())
+        }
+    }
+
+    impl VirtualFileSystem for RuleSpyVfs {}
+
+    /// 缺陷回归：失败规则落盘前必须按错误语义判别 `FailureKind`。
+    ///
+    /// 判别力：旧实现在监听器里硬编码 `FailureKind::Logic`，
+    /// `should_record()` 恒为真 → 超时类瞬态错误也会落成经验规则（本测试第一段
+    /// 必红）；反向回归（全部拦死）由第二段守住：真正的逻辑失败必须落规则。
+    #[tokio::test]
+    async fn test_failure_rule_records_logic_but_not_transient() {
+        let vfs = Arc::new(RuleSpyVfs::default());
+        let recorder = Arc::new(RuleRecorder::new(vfs.clone()));
+        let listener = ToolObservabilityListener::default();
+        listener.set_rule_recorder(recorder);
+        let call = tool_call("read_file", r#"{"path":"a.txt"}"#);
+
+        // ① 超时（瞬态）：不落规则
+        let mut timeout_result: Result<serde_json::Value, TianyanError> =
+            Err(TianyanError::timeout("工具执行超时：30s"));
+        listener
+            .on_post_execute(
+                &call,
+                "session-1",
+                &mut timeout_result,
+                Duration::from_millis(1),
+            )
+            .await;
+        assert_eq!(
+            vfs.created_count(),
+            0,
+            "超时（瞬态）失败不得落成经验规则（旧实现硬编码 Logic → 恒落）"
+        );
+        assert_eq!(vfs.written_count(), 0, "瞬态失败不得写任何规则内容");
+
+        // ② 取消（瞬态）：同样不落规则
+        let mut cancelled_result: Result<serde_json::Value, TianyanError> =
+            Err(TianyanError::cancelled("工具执行已取消"));
+        listener
+            .on_post_execute(
+                &call,
+                "session-1",
+                &mut cancelled_result,
+                Duration::from_millis(1),
+            )
+            .await;
+        assert_eq!(vfs.created_count(), 0, "取消失败不得落成经验规则");
+
+        // ③ 逻辑失败：必须落规则
+        let mut logic_result: Result<serde_json::Value, TianyanError> = Err(TianyanError::Custom(
+            "工具执行失败：解析输出时出错".to_string(),
+        ));
+        listener
+            .on_post_execute(
+                &call,
+                "session-1",
+                &mut logic_result,
+                Duration::from_millis(1),
+            )
+            .await;
+        assert_eq!(vfs.created_count(), 1, "逻辑失败必须落成经验规则");
+        assert!(vfs.written_count() >= 1, "逻辑失败规则应有内容写入");
     }
 
     /// T0-9（主回归）：执行记录**不得在内存累积**。

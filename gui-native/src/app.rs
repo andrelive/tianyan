@@ -28,6 +28,12 @@ const EVENT_BATCH_BUDGET: std::time::Duration = std::time::Duration::from_millis
 /// （就是没有打字机的那个 bug）；太长（≥16ms）会让打字机整体变慢。
 const EVENT_FRAME_YIELD: std::time::Duration = std::time::Duration::from_millis(8);
 
+/// 生成中拒绝发送时的提示语（UI toast 与自动化 `Err` 共用同一份文案）。
+///
+/// 必须是「说人话的一句」而不是空串：`send_draft` 把它当 `Err` 文案上抛给自动化
+/// （ADR-052 D8「动作报告成功 = 真的发生」），`send_text` 把它当 toast 推给用户。
+const BUSY_SEND_MSG: &str = "正在生成本轮回复，等它结束再发送";
+
 /// 发送前的槽位准备：确定这次发送属于哪个会话，并把**会话级选择**搬进目标槽。
 ///
 /// 抽成自由函数（而不是内联在 `send_text` 里）是因为它是「换槽顺序」的唯一守卫：
@@ -2076,7 +2082,12 @@ impl ClientApp {
         if text.trim().is_empty() && self.composer_images.is_empty() {
             return Err("输入框与附件都是空的".to_string());
         }
-        self.send_text(text, cx);
+        // 生成中**必须报错**，不能静默成功（ADR-052 D8「动作报告成功 = 真的发生」）：
+        // 此前这里无条件调 `send_text`，而 `send_text` 在 `busy()` 时直接 `return`
+        // ⇒ 自动化 `send_composer` 拿到 `ok:true`、本轮什么都没发，下面还把草稿
+        // 清空了（用户/脚本都看不出线索）。现在先让错误冒泡，**只有真的发出去了
+        // 才清空输入框**。
+        self.try_send_text(text, cx)?;
         // 与 `send_current_input` 同口径：发出去就清空输入框（否则自动化测完会在
         // 输入区留下一条「已发送的正文」，下一条断言读到的是别的场景）
         self.clear_composer(cx)?;
@@ -2084,9 +2095,22 @@ impl ClientApp {
     }
 
     /// 发送一段文本：`POST /chat/stream` 只是开关（ADR-028），输出走常驻 SSE。
-    pub(crate) fn send_text(&mut self, text: String, cx: &mut Context<Self>) {
+    ///
+    /// 这是**可失败**的那一份：`busy()` 时返回 `Err`（文案即 [`BUSY_SEND_MSG`]），
+    /// 供 `send_draft` / `send_current_input` 这类能报错的调用方使用。
+    ///
+    /// 为什么另出一个 `try_send_text` 而不是直接把 `send_text` 改成 `Result`：
+    /// 自动化 `apply_action` 的匹配臂写成 `"send_message" => self.send_text(..)`，
+    /// 它必须与其余 `()` 的臂统一成 `()`，改签名就得连 `automation.rs` 一起动；
+    /// 本轮改动面限定在 `app.rs` / `api.rs`，所以保留 `send_text` 的 `()` 壳，
+    /// 由它在失败时用 toast **出声**（此前是彻底静默）。
+    pub(crate) fn try_send_text(
+        &mut self,
+        text: String,
+        cx: &mut Context<Self>,
+    ) -> Result<(), String> {
         if self.busy() {
-            return;
+            return Err(BUSY_SEND_MSG.to_string());
         }
         // 待发送图片随本条消息一起走（发送即清空草稿）
         let pending_images = std::mem::take(&mut self.composer_images);
@@ -2250,6 +2274,18 @@ impl ClientApp {
             }
         })
         .detach();
+        Ok(())
+    }
+
+    /// 发送一段文本的 `()` 外壳（签名与旧版一致，见 [`Self::try_send_text`] 的说明）。
+    ///
+    /// 失败不再静默：推一条 toast，否则自动化 `send_message` 在生成中被调用时
+    /// 又是「报成功但什么都没发生」。
+    pub(crate) fn send_text(&mut self, text: String, cx: &mut Context<Self>) {
+        if let Err(e) = self.try_send_text(text, cx) {
+            self.push_notice(e, true);
+            cx.notify();
+        }
     }
 
     /// 重算「是否该显示首次启动引导」。

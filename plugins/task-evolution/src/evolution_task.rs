@@ -1369,7 +1369,8 @@ impl EvolutionTask {
         let uri = category.default_uri(&id);
         // 复活检测：写过又被删过的同 id 条目会在归档里留副本，命中即取回
         // （这条知识又活了），并计入报告的 `revived`。
-        let revived = revive_from_archive(ctx, "memory", &id).await;
+        // 只查不删：归档副本是唯一凭据，等新正文写成功后再取回（见 `archived_copy`）。
+        let archive = archived_copy(ctx, "memory", &id).await;
         if let Some(parent) = uri.parent() {
             if !ctx.vfs.exists(&parent).await? {
                 ctx.vfs.create_directory(&parent).await?;
@@ -1385,44 +1386,7 @@ impl EvolutionTask {
                 category,
                 content,
                 abstract_text: first_line_truncated(&entry.content),
-                // 记忆本体 v0：谓词必须命中关系词表（id 或中文别名）→ 归一为规范 id；
-                // 词表外的谓词跳过（`warn!`）并记入候选池（第四批），不进断言层。
-                facts: {
-                    let mut skipped: Vec<(String, String)> = Vec::new();
-                    let mapped: Vec<tianyan::memory::NewFact> = m
-                        .facts
-                        .iter()
-                        .filter_map(|f| {
-                            match tianyan::memory::resolve_relation(&f.predicate) {
-                                Some(rel) => Some(tianyan::memory::NewFact {
-                                    subject: f.subject.clone(),
-                                    predicate: rel.id,
-                                    object: f.object.clone(),
-                                }),
-                                None => {
-                                    tracing::warn!(
-                                        predicate = %f.predicate,
-                                        "演化事实谓词不在关系词表，已跳过（进候选池）"
-                                    );
-                                    skipped
-                                        .push((f.predicate.clone(), format!("{}｜{}", f.subject, f.object)));
-                                    None
-                                }
-                            }
-                        })
-                        .collect();
-                    if let Some(db) = ctx.db.as_ref() {
-                        for (predicate, sample) in &skipped {
-                            if let Err(e) =
-                                tianyan::memory::record_predicate_candidate(db, predicate, Some(sample))
-                                    .await
-                            {
-                                tracing::warn!(error = %e, "演化：谓词候选池记录失败（不影响写入）");
-                            }
-                        }
-                    }
-                    mapped
-                },
+                facts: normalize_planned_facts(ctx, &m.facts).await,
                 // 演化推断的置信度：低于用户口述（1.0），高于模型自述（0.4）。
                 confidence: EVOLUTION_CONFIDENCE,
                 importance: entry.importance,
@@ -1436,6 +1400,8 @@ impl EvolutionTask {
             vector_indexed = outcome.vector_indexed,
             "演化记忆已写入"
         );
+        // 新内容已落库 → 现在才取回归档副本（写失败上面已经 `?` 返回，副本还在）。
+        let revived = reclaim_archive(ctx, archive.as_ref()).await;
         Ok(revived)
     }
 
@@ -1445,7 +1411,13 @@ impl EvolutionTask {
     ///   未命中则按 `category.default_uri` 新建（降级为 add——综述认知与现状
     ///   不一致时内容不丢）。
     /// - `merge_from` 列出的其它条目：走软删除通道归档到 `memory/archive/`
-    ///   （摘要标注"已被合并到 {目标}"），从活跃记忆移除。
+    ///   （摘要标注"已被合并到 {目标}"），从活跃记忆移除，并把它们的事实归属
+    ///   改指向目标条目。
+    ///
+    /// 写入走 [`memory_writer`]（ADR-062 §2.2），与 `apply_memory` 同一路径：
+    /// 此前这里只 `write_content` + `write_abstract`，于是合并后 L0 文本变了、
+    /// 向量还是旧摘要、`vfs_facts` 里被合并掉的旧结论仍是活值、`vfs_entries.topic`
+    /// 没落地——下期重整又把这条判成「无主题碎片」，等于白合并。
     async fn apply_memory_merge(&self, ctx: &TaskContext, m: &MemoryPlan) -> Result<()> {
         let Some(target_id) =
             m.id.as_deref()
@@ -1477,25 +1449,69 @@ impl EvolutionTask {
         entry.importance = m.importance.clamp(0.0, 1.0);
         entry.source_session = Some("evolution".to_string());
         let content = format_memory_as_markdown(&entry);
-        ctx.vfs.write_content(&target_uri, &content).await?;
-        let abstract_content = format!(
-            "{} | 重要性: {:.2} | 类别: {} | 来源: evolution",
-            entry.content, entry.importance, entry.category
-        );
-        ctx.vfs
-            .write_abstract(&target_uri, &abstract_content)
+        // 正文 / 摘要 / 事实（取代链）/ 属性（importance + topic）/ 向量，五件事
+        // 由写入器一次做完——字段用法与 `apply_memory` 逐一对齐。
+        let outcome = memory_writer(ctx)
+            .write(tianyan::memory::MemoryDraft {
+                uri: target_uri.clone(),
+                topic: m.topic.clone().filter(|t| !t.trim().is_empty()),
+                category,
+                content,
+                abstract_text: first_line_truncated(&entry.content),
+                facts: normalize_planned_facts(ctx, &m.facts).await,
+                // 与 `apply_memory` 同级置信度：合并产物同样是演化推断，不是用户口述。
+                confidence: EVOLUTION_CONFIDENCE,
+                importance: entry.importance,
+                source: "evolution".to_string(),
+            })
             .await?;
         tracing::info!(
             uri = %target_uri,
             merge_from = m.merge_from.len(),
+            superseded = outcome.superseded,
+            facts = outcome.facts_written,
+            vector_indexed = outcome.vector_indexed,
             "记忆合并已应用"
         );
 
-        // 归档被合并条目（复用软删除通道；防自吞与空 id）
+        // 归档被合并条目（复用软删除通道；防自吞与空 id），并把它们的事实归属
+        // 收拢到目标条目。
         for from_id in &m.merge_from {
             let from_id = normalize_entry_id(from_id);
             if from_id.is_empty() || from_id == target_id {
                 continue;
+            }
+            // 成员的活跃位置要在归档前记下来：归档后原路径就没了，而它的事实
+            // `source_uri` 还指着那条路径。
+            let from_uri = match find_entry(ctx, &memory_root, &from_id, 0).await {
+                Ok(found) => found,
+                Err(e) => {
+                    tracing::warn!(id = %from_id, error = %e, "合并：成员条目查找失败");
+                    None
+                }
+            };
+            // **事实迁移必须在归档之前**（与 `reorg::merge_group` 同序）：后端删条目时
+            // 会级联删 `vfs_facts`（`source_uri` 命中的行）——实测把迁移写在归档之后就
+            // 一条也改不动，成员的断言连同取代链一起消失，只剩目标自己声明的那几条。
+            // 与目标新结论同主题的旧值已在上面 `write` 的 `put` 里被取代（转
+            // `superseded` 并指向新行），这里迁移的是剩下那些的归属。
+            if let (Some(db), Some(from_uri)) = (ctx.db.as_ref(), from_uri.as_ref()) {
+                let repo = tianyan::db::FactsRepo::new(db.clone());
+                match repo
+                    .repoint_source(from_uri.as_str(), target_uri.as_str())
+                    .await
+                {
+                    Ok(0) => {}
+                    Ok(n) => tracing::info!(
+                        from = %from_uri,
+                        to = %target_uri,
+                        facts = n,
+                        "被合并条目的事实已改指向目标"
+                    ),
+                    Err(e) => {
+                        tracing::warn!(from = %from_uri, error = %e, "被合并条目的事实改指向失败")
+                    }
+                }
             }
             let d = DeletionPlan {
                 kind: "memory".to_string(),
@@ -1516,7 +1532,8 @@ impl EvolutionTask {
         let id = normalize_entry_id(&s.id);
         let uri = TianyanUri::new(ContextNamespace::Skill, vec![id.clone()]);
         // 复活检测：技能被删过又写回（归档在 `skill/_archive/{id}`）
-        let revived = revive_from_archive(ctx, "skill", &id).await;
+        // 只查不删：先写新技能，成功后再取回归档副本。
+        let archive = archived_copy(ctx, "skill", &id).await;
         if let Some(parent) = uri.parent() {
             if !ctx.vfs.exists(&parent).await? {
                 ctx.vfs.create_directory(&parent).await?;
@@ -1557,6 +1574,8 @@ impl EvolutionTask {
         }
         ctx.vfs.write_abstract(&uri, &abstract_content).await?;
         tracing::info!(skill_id = %id, "技能已写入/更新");
+        // 正文与摘要都写成了才取回归档副本。
+        let revived = reclaim_archive(ctx, archive.as_ref()).await;
         Ok(revived)
     }
 }
@@ -1579,7 +1598,8 @@ impl EvolutionTask {
         };
         let uri = AgentPath::Learned.uri().append(&rule_id);
         // 复活检测：规则被删过又写回（归档在 `agent/_archive/learned/{id}`）
-        let revived = revive_from_archive(ctx, "rule", &rule_id).await;
+        // 只查不删：先写新规则，成功后再取回归档副本。
+        let archive = archived_copy(ctx, "rule", &rule_id).await;
         // 同名即同主题：已有条目原地覆盖（演化规则是「最新结论」，旧版本在演化报告留痕）。
         // 与 `RuleRecorder` 的「同主题聚合计数」互补——前者管结论演进，后者管失败频次。
         let replaced = ctx.vfs.exists(&uri).await?;
@@ -1603,6 +1623,8 @@ impl EvolutionTask {
         );
         ctx.vfs.write_content(&uri, &detail).await?;
         tracing::info!(rule_uri = %uri, replaced, "规则已写入");
+        // 摘要与正文都写成了才取回归档副本。
+        let revived = reclaim_archive(ctx, archive.as_ref()).await;
         Ok(revived)
     }
 
@@ -1980,6 +2002,49 @@ fn memory_writer(ctx: &TaskContext) -> tianyan::memory::MemoryWriter {
     )
 }
 
+/// 把综述计划里的事实归一为记忆本体 v0 的 [`tianyan::memory::NewFact`]。
+///
+/// 谓词必须命中关系词表（id 或中文别名）→ 归一为规范 id；词表外的谓词跳过
+/// （`warn!`）并记入候选池（第四批），不进断言层——宁可漏一条断言，也不要往
+/// 结构层塞一个谁也解释不了的谓词。
+///
+/// `add` 与 `merge` 两条写入路径共用：合并若与新增用两套口径，同一条记忆换个
+/// 动作就会被判成不同的事实（旧结论不取代、主题不合并）。
+async fn normalize_planned_facts(
+    ctx: &TaskContext,
+    facts: &[PlannedFact],
+) -> Vec<tianyan::memory::NewFact> {
+    let mut skipped: Vec<(String, String)> = Vec::new();
+    let mapped: Vec<tianyan::memory::NewFact> = facts
+        .iter()
+        .filter_map(|f| match tianyan::memory::resolve_relation(&f.predicate) {
+            Some(rel) => Some(tianyan::memory::NewFact {
+                subject: f.subject.clone(),
+                predicate: rel.id,
+                object: f.object.clone(),
+            }),
+            None => {
+                tracing::warn!(
+                    predicate = %f.predicate,
+                    "演化事实谓词不在关系词表，已跳过（进候选池）"
+                );
+                skipped.push((f.predicate.clone(), format!("{}｜{}", f.subject, f.object)));
+                None
+            }
+        })
+        .collect();
+    if let Some(db) = ctx.db.as_ref() {
+        for (predicate, sample) in &skipped {
+            if let Err(e) =
+                tianyan::memory::record_predicate_candidate(db, predicate, Some(sample)).await
+            {
+                tracing::warn!(error = %e, "演化：谓词候选池记录失败（不影响写入）");
+            }
+        }
+    }
+    mapped
+}
+
 /// 降级路径的综述摘要：取输出首个非空行并截断（保证报告/水位线里可回溯）。
 fn first_line_truncated(text: &str) -> String {
     let first = text
@@ -2274,43 +2339,69 @@ fn gate_deletions(
 
 /// 复活检测：写入前若归档里有同 id 条目，说明这条知识「被删过、现在又被写回」。
 ///
-/// 处理：删掉归档副本（取回）并返回 `true`；调用方照常写入新内容（新内容更完整时
-/// 等于一次更新）。归档位置与 [`EvolutionTask::apply_deletion`] 的归档通道一致。
+/// 分两步，**顺序不可交换**（2026-10 审查中危）：
+///
+/// 1. [`archived_copy`]：写入前**只查不删**，拿到归档副本位置；
+/// 2. 调用方写新内容；
+/// 3. [`reclaim_archive`]：**新内容写成功后**才删归档副本，并计入复活。
+///
+/// 旧实现在写新正文之前就 `delete` 归档副本——`_archive` 是条目被删后的唯一凭据，
+/// 写一失败（配额、后端抖动、进程被杀）这条知识就永久消失，而报告的 `revived`
+/// 还记了一次「复活成功」。先写后删的最坏结果是「归档副本多留一份」，可以靠下一次
+/// 写回再收；反过来是不可恢复的数据丢失。
 ///
 /// **为什么放在写入侧**：只有写回的那一刻才知道「上次删错了」——这是摆动
 /// （写入≈删除）唯一可逐条计数的信号；放在报告侧只能看到汇总，追溯不到条目。
-async fn revive_from_archive(ctx: &TaskContext, kind: &str, id: &str) -> bool {
-    let archive = match kind {
-        "memory" => TianyanUri::new(
+async fn archived_copy(ctx: &TaskContext, kind: &str, id: &str) -> Option<TianyanUri> {
+    let archive = archive_uri_of(kind, id)?;
+    match ctx.vfs.exists(&archive).await {
+        Ok(true) => Some(archive),
+        Ok(false) => None,
+        Err(e) => {
+            tracing::warn!(archive = %archive, error = %e, "归档存在性检查失败，按未复活处理");
+            None
+        }
+    }
+}
+
+/// 归档副本位置（与 [`EvolutionTask::apply_deletion`] 的归档通道一致）。
+fn archive_uri_of(kind: &str, id: &str) -> Option<TianyanUri> {
+    match kind {
+        "memory" => Some(TianyanUri::new(
             ContextNamespace::Memory,
             vec!["archive".to_string(), id.to_string()],
-        ),
-        "skill" => TianyanUri::new(
+        )),
+        "skill" => Some(TianyanUri::new(
             ContextNamespace::Skill,
             vec!["_archive".to_string(), id.to_string()],
-        ),
-        "rule" => TianyanUri::new(
+        )),
+        "rule" => Some(TianyanUri::new(
             ContextNamespace::Agent,
             vec![
                 "_archive".to_string(),
                 "learned".to_string(),
                 id.to_string(),
             ],
-        ),
-        _ => return false,
+        )),
+        _ => None,
+    }
+}
+
+/// 复活确认：新内容**已写成功**之后取回归档副本（删副本），返回是否计入复活。
+///
+/// 传入 `None`（没查到归档副本）直接返回 `false`；删除失败也返回 `false`
+/// （`warn!`，归档副本保留——下次写回还能再收）。
+async fn reclaim_archive(ctx: &TaskContext, archive: Option<&TianyanUri>) -> bool {
+    let Some(archive) = archive else {
+        return false;
     };
-    match ctx.vfs.exists(&archive).await {
-        Ok(true) => {
-            if let Err(e) = ctx.vfs.delete(&archive).await {
-                tracing::warn!(archive = %archive, error = %e, "归档副本删除失败，复活计为未命中");
-                return false;
-            }
+    match ctx.vfs.delete(archive).await {
+        Ok(()) => {
             tracing::info!(archive = %archive, "检测到复活：归档副本已取回");
             true
         }
-        Ok(false) => false,
         Err(e) => {
-            tracing::warn!(archive = %archive, error = %e, "归档存在性检查失败，按未复活处理");
+            tracing::warn!(archive = %archive, error = %e, "归档副本删除失败，复活计为未命中（归档副本保留）");
             false
         }
     }
@@ -2538,7 +2629,7 @@ async fn find_entry(
 mod tests {
     use super::*;
     use tianyan::test_utils::MockVfs;
-    use tianyan::vfs::{ContentStore, SummaryEngine, VfsCore, VirtualFileSystem};
+    use tianyan::vfs::{ContentStore, SummaryEngine, VfsCore, VfsSearch, VirtualFileSystem};
 
     /// 动态本体是进程级缓存（`resolve_relation` / `learn_relation_aliases` 共用）：
     /// 涉及它的测试必须串行——并行时一条测试的 `clear_dynamic_*` 会打掉另一条的断言。
@@ -2558,6 +2649,129 @@ mod tests {
             Ok(self.response.clone())
         }
     }
+
+    /// 记录「写内容 / 删条目」调用顺序、并可注入写入失败的 VFS 替身。
+    ///
+    /// **为什么需要它**：`MockVfs` 不能注入写入失败，而「写新正文失败时归档副本必须
+    /// 还在」这条契约只能靠观测调用顺序证明（先删后写 vs 先写后删）。真实后端上要
+    /// 造「写到一半失败」得先让 sqlite 坏掉，代价与收益不成比例。
+    struct OrderSpyVfs {
+        inner: Arc<MockVfs>,
+        events: std::sync::Mutex<Vec<String>>,
+        fail_writes: std::sync::atomic::AtomicBool,
+    }
+
+    impl OrderSpyVfs {
+        fn new(inner: Arc<MockVfs>) -> Self {
+            Self {
+                inner,
+                events: std::sync::Mutex::new(Vec::new()),
+                fail_writes: std::sync::atomic::AtomicBool::new(false),
+            }
+        }
+
+        /// 打开写入失败注入（此后任何内容写入都返回 Err）。
+        fn fail_writes(&self) {
+            self.fail_writes
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn record(&self, event: String) {
+            self.events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(event);
+        }
+
+        /// 调用序列（`write {uri}` / `delete {uri}`），按发生顺序。
+        fn events(&self) -> Vec<String> {
+            self.events
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        }
+    }
+
+    #[async_trait]
+    impl VfsCore for OrderSpyVfs {
+        async fn initialize(&self) -> Result<()> {
+            self.inner.initialize().await
+        }
+        async fn exists(&self, uri: &TianyanUri) -> Result<bool> {
+            self.inner.exists(uri).await
+        }
+        async fn get_entry(&self, uri: &TianyanUri) -> Result<tianyan::vfs::ContextEntry> {
+            self.inner.get_entry(uri).await
+        }
+        async fn create_directory(&self, uri: &TianyanUri) -> Result<tianyan::vfs::ContextEntry> {
+            self.inner.create_directory(uri).await
+        }
+        async fn create_file(&self, uri: &TianyanUri) -> Result<tianyan::vfs::ContextEntry> {
+            self.inner.create_file(uri).await
+        }
+        async fn delete(&self, uri: &TianyanUri) -> Result<()> {
+            self.record(format!("delete {uri}"));
+            self.inner.delete(uri).await
+        }
+        async fn list(&self, uri: &TianyanUri) -> Result<Vec<tianyan::vfs::ContextEntry>> {
+            self.inner.list(uri).await
+        }
+        async fn move_entry(&self, source: &TianyanUri, destination: &TianyanUri) -> Result<()> {
+            self.inner.move_entry(source, destination).await
+        }
+        async fn get_all_content_metadata(
+            &self,
+            uri: &TianyanUri,
+        ) -> Result<std::collections::HashMap<ContentLevel, tianyan::vfs::ContentMetadata>>
+        {
+            self.inner.get_all_content_metadata(uri).await
+        }
+    }
+
+    #[async_trait]
+    impl ContentStore for OrderSpyVfs {
+        async fn write(&self, uri: &TianyanUri, level: ContentLevel, content: &str) -> Result<()> {
+            self.record(format!("write {uri}"));
+            if self.fail_writes.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(TianyanError::Custom("注入：内容写入失败".to_string()));
+            }
+            self.inner.write(uri, level, content).await
+        }
+        async fn read(&self, uri: &TianyanUri, level: ContentLevel) -> Result<String> {
+            self.inner.read(uri, level).await
+        }
+        async fn append(&self, uri: &TianyanUri, content: &str) -> Result<()> {
+            self.inner.append(uri, content).await
+        }
+        async fn has_content(&self, uri: &TianyanUri, level: ContentLevel) -> Result<bool> {
+            self.inner.has_content(uri, level).await
+        }
+    }
+
+    #[async_trait]
+    impl VfsSearch for OrderSpyVfs {
+        async fn search(
+            &self,
+            query: &str,
+            limit: usize,
+            namespace: Option<ContextNamespace>,
+        ) -> Result<Vec<tianyan::common::types::SearchResult>> {
+            self.inner.search(query, limit, namespace).await
+        }
+        async fn update_summary_vectors(
+            &self,
+            uri: &TianyanUri,
+            abstract_content: &str,
+            overview_content: &str,
+        ) -> Result<()> {
+            self.inner
+                .update_summary_vectors(uri, abstract_content, overview_content)
+                .await
+        }
+    }
+
+    #[async_trait]
+    impl VirtualFileSystem for OrderSpyVfs {}
 
     fn make_context(vfs: Arc<MockVfs>) -> TaskContext {
         make_context_with_config(vfs, tianyan::config::TianyanConfig::default())
@@ -2781,6 +2995,39 @@ mod tests {
             .unwrap();
         vfs.initialize().await.unwrap();
         Arc::new(vfs)
+    }
+
+    /// 同 [`real_vfs`]，但把 `Database` 句柄也交出来：合并/复活类断言要直接查
+    /// `vfs_facts`（取代链）与 `vfs_entries`（topic / importance）两列。
+    async fn real_vfs_with_db() -> (Arc<dyn VirtualFileSystem>, Arc<tianyan::db::Database>) {
+        use tianyan::db::Database;
+        use tianyan::test_utils::InMemoryVectorStorage;
+        use tianyan::vfs::{StorageBackend, VirtualFileSystemBuilder};
+        use tianyan_storage_sqlite::SqliteBackend;
+        let database = Database::open_in_memory().unwrap();
+        let storage: Arc<dyn StorageBackend> = Arc::new(SqliteBackend::new(database.clone()));
+        let vector: Arc<dyn tianyan::vfs::VectorStorage> = Arc::new(InMemoryVectorStorage::new());
+        let vfs = VirtualFileSystemBuilder::new()
+            .with_storage(storage)
+            .with_vector_storage(vector)
+            .build()
+            .unwrap();
+        vfs.initialize().await.unwrap();
+        (Arc::new(vfs), database)
+    }
+
+    /// 读 `vfs_entries` 的 `topic` / `importance` 两列（属性落库的唯一可观测面）。
+    async fn entry_attributes(
+        db: &Arc<tianyan::db::Database>,
+        uri: &TianyanUri,
+    ) -> (Option<String>, f64) {
+        let sql = format!(
+            "SELECT topic, importance FROM vfs_entries WHERE uri = '{}'",
+            uri.as_str()
+        );
+        let conn = db.lock().await;
+        conn.query_row(&sql, [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .expect("目标条目应已落 vfs_entries")
     }
 
     #[tokio::test]
@@ -3072,6 +3319,125 @@ mod tests {
             vfs.read_content(&arch, ContentLevel::Detail).await.unwrap(),
             "旧内容 B",
             "源归档副本应保留（真实后端）"
+        );
+    }
+
+    /// 合并必须走 `MemoryWriter`（ADR-062 §2.2）：正文 / 摘要 / 事实（取代链）/
+    /// 属性（importance + topic）/ 向量五件事一次做完；被合并成员的旧结论不再是
+    /// 活值，其事实归属收拢到目标条目。
+    ///
+    /// 判别力：把 `apply_memory_merge` 改回「只 write_content + write_abstract」，
+    /// 本用例四条断言全红——正文无事实声明块、目标无事实、`topic` 列仍是 NULL、
+    /// 成员旧结论仍是 `active` 活值（下期重整又把这条判成「无主题碎片」）。
+    #[tokio::test]
+    async fn test_apply_memory_merge_goes_through_memory_writer() {
+        let (vfs, db) = real_vfs_with_db().await;
+        let ctx = make_context_with_config(vfs.clone(), tianyan::config::TianyanConfig::default())
+            .with_db(db.clone());
+        let task = new_task();
+
+        let a = TianyanUri::new(
+            ContextNamespace::Memory,
+            vec![
+                "cases".to_string(),
+                "failed_tasks".to_string(),
+                "theme-a".to_string(),
+            ],
+        );
+        let b = TianyanUri::new(
+            ContextNamespace::Memory,
+            vec![
+                "cases".to_string(),
+                "failed_tasks".to_string(),
+                "theme-b".to_string(),
+            ],
+        );
+        vfs.write_content(&a, "旧内容 A").await.unwrap();
+        vfs.write_abstract(&a, "旧摘要 A").await.unwrap();
+        vfs.write_content(&b, "旧内容 B").await.unwrap();
+        vfs.write_abstract(&b, "旧摘要 B").await.unwrap();
+
+        // 成员 b 的两条旧结论：一条与合并后的新结论**同主题**（须被取代），
+        // 一条是别的主题（归属须迁移到目标，不能悬空在归档路径上）。
+        let facts = tianyan::db::FactsRepo::new(db.clone());
+        facts
+            .put("用户", "definition", "旧结论", 0.5, b.as_str())
+            .await
+            .unwrap();
+        facts
+            .put("用户", "岗位", "系统架构", 0.6, b.as_str())
+            .await
+            .unwrap();
+
+        let m = MemoryPlan {
+            action: "merge".to_string(),
+            category: "failed_case".to_string(),
+            content: "归纳后的主题内容".to_string(),
+            importance: 0.9,
+            id: Some("theme-a".to_string()),
+            merge_from: vec!["theme-b".to_string()],
+            facts: vec![PlannedFact {
+                subject: "用户".to_string(),
+                predicate: "definition".to_string(),
+                object: "新结论".to_string(),
+            }],
+            topic: Some("结论演进".to_string()),
+        };
+        task.apply_memory_merge(&ctx, &m).await.unwrap();
+
+        // ① 正文带事实声明块 → 走的是写入器（`render_body`），不是裸 write_content
+        let body = vfs.read_content(&a, ContentLevel::Detail).await.unwrap();
+        assert!(body.contains("## 结构化事实"), "正文缺事实声明块：{body}");
+        assert!(body.contains("新结论"), "{body}");
+
+        // ② 目标有活事实；成员的旧结论被取代（不再是对外可用的活值）
+        let target_facts = facts.facts_of(a.as_str()).await.unwrap();
+        assert!(
+            target_facts
+                .iter()
+                .any(|f| f.object == "新结论" && f.state == tianyan::db::FactState::Active),
+            "合并后的新结论必须是目标条目下的活值：{target_facts:?}"
+        );
+        let old = target_facts
+            .iter()
+            .find(|f| f.object == "旧结论")
+            .unwrap_or_else(|| {
+                panic!("被合并掉的旧结论应仍可追溯（superseded 留档）：{target_facts:?}")
+            });
+        assert_eq!(
+            old.state,
+            tianyan::db::FactState::Superseded,
+            "被合并掉的旧结论不得仍是活值：{old:?}"
+        );
+        assert!(old.superseded_by.is_some(), "取代链必须指向新行：{old:?}");
+
+        // ③ 成员条目的事实归属已收拢到目标（无悬空在归档路径上的 source_uri）
+        assert!(
+            facts.facts_of(b.as_str()).await.unwrap().is_empty(),
+            "成员的事实应改指向目标条目"
+        );
+        assert!(
+            target_facts
+                .iter()
+                .any(|f| f.object == "系统架构" && f.state == tianyan::db::FactState::Active),
+            "成员其它主题的事实应随合并归到目标：{target_facts:?}"
+        );
+        assert_eq!(
+            facts.violating_topics().await.unwrap(),
+            0,
+            "合并后同主题不得有两个活值（I1）"
+        );
+
+        // ④ 属性落库：topic 与 importance 进结构化列（不是只写进 L0 文本）
+        let (topic, importance) = entry_attributes(&db, &a).await;
+        assert_eq!(
+            topic.as_deref(),
+            Some("结论演进"),
+            "topic 必须落 vfs_entries"
+        );
+        assert!(
+            (importance - 0.9).abs() < 1e-6,
+            "importance 必须落 vfs_entries，实际 {importance}"
         );
     }
 
@@ -4453,6 +4819,116 @@ mod tests {
         );
         let active = MemoryCategory::Preference.default_uri("revived-note");
         assert!(ctx.vfs.exists(&active).await.unwrap(), "新内容应正常写入");
+    }
+
+    /// 复活顺序（审查中危）：新内容**写失败**时不得先把归档副本删掉。
+    ///
+    /// `_archive` 是条目被删后的唯一凭据；旧实现在写新正文之前就 `delete` 它，
+    /// 写一失败这条知识就永久消失，而报告还记了一次「复活成功」。
+    ///
+    /// 判别力：把 `apply_memory` 改回「先删归档副本、再写新内容」，本用例红
+    /// （`delete tianyan://memory/archive/archived-note` 出现在写入失败之前）。
+    #[tokio::test]
+    async fn test_apply_memory_write_failure_keeps_archive_copy() {
+        let inner = Arc::new(MockVfs::new());
+        let spy = Arc::new(OrderSpyVfs::new(inner.clone()));
+        let ctx = make_context_with_config(
+            spy.clone() as Arc<dyn VirtualFileSystem>,
+            tianyan::config::TianyanConfig::default(),
+        );
+        let task = new_task();
+
+        // 模拟「上次被删」：活跃位置没有，归档里有副本
+        let archive = TianyanUri::new(
+            ContextNamespace::Memory,
+            vec!["archive".to_string(), "archived-note".to_string()],
+        );
+        inner.set_content(&archive, ContentLevel::Detail, "被删条目的正文");
+        inner.set_exists(&archive, true);
+
+        spy.fail_writes(); // 新正文写不进去
+
+        let outcome = task
+            .apply_memory(&ctx, &memory_plan(Some("archived-note"), "复活的新正文"), 0)
+            .await;
+        assert!(outcome.is_err(), "写入失败必须上报，不能静默算成功");
+        assert!(
+            inner.exists(&archive).await.unwrap(),
+            "写入失败时归档副本必须仍在（唯一凭据）：{:?}",
+            spy.events()
+        );
+        assert!(
+            !spy.events().iter().any(|e| e.starts_with("delete ")),
+            "写入成功前不得删除任何条目：{:?}",
+            spy.events()
+        );
+    }
+
+    /// 同上，覆盖另两条调用点（`apply_skill` / `apply_rule`）：写失败时归档副本保留。
+    ///
+    /// 判别力：三处里任何一处退回「先删归档再写」，本用例红。
+    #[tokio::test]
+    async fn test_apply_skill_and_rule_write_failure_keep_archive_copy() {
+        let inner = Arc::new(MockVfs::new());
+        let spy = Arc::new(OrderSpyVfs::new(inner.clone()));
+        let ctx = make_context_with_config(
+            spy.clone() as Arc<dyn VirtualFileSystem>,
+            tianyan::config::TianyanConfig::default(),
+        );
+        let task = new_task();
+
+        let skill_archive = TianyanUri::new(
+            ContextNamespace::Skill,
+            vec!["_archive".to_string(), "old-skill".to_string()],
+        );
+        inner.set_content(&skill_archive, ContentLevel::Detail, "被删技能的正文");
+        inner.set_exists(&skill_archive, true);
+        let rule_archive = TianyanUri::new(
+            ContextNamespace::Agent,
+            vec![
+                "_archive".to_string(),
+                "learned".to_string(),
+                "rule-evo-old-rule".to_string(),
+            ],
+        );
+        inner.set_content(&rule_archive, ContentLevel::Detail, "被删规则的正文");
+        inner.set_exists(&rule_archive, true);
+
+        spy.fail_writes();
+
+        let skill = SkillPlan {
+            action: "add".to_string(),
+            id: "old-skill".to_string(),
+            name: "被删过的技能".to_string(),
+            description: "重写它".to_string(),
+            content: "步骤".to_string(),
+            applicable_scenarios: Vec::new(),
+        };
+        assert!(
+            task.apply_skill(&ctx, &skill).await.is_err(),
+            "技能写入失败必须上报"
+        );
+        let rule = rule_plan(Some("old-rule"), "重写被删过的规则");
+        assert!(
+            task.apply_rule(&ctx, &rule).await.is_err(),
+            "规则写入失败必须上报"
+        );
+
+        assert!(
+            inner.exists(&skill_archive).await.unwrap(),
+            "技能写失败时归档副本必须仍在：{:?}",
+            spy.events()
+        );
+        assert!(
+            inner.exists(&rule_archive).await.unwrap(),
+            "规则写失败时归档副本必须仍在：{:?}",
+            spy.events()
+        );
+        assert!(
+            !spy.events().iter().any(|e| e.starts_with("delete ")),
+            "写入成功前不得删除任何条目：{:?}",
+            spy.events()
+        );
     }
 
     /// 端到端：综述提议删除 → 本期只登记不删，下期再提才真删。

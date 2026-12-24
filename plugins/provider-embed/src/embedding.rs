@@ -117,6 +117,9 @@ impl EmbeddingClient {
     /// 与 chat 共用同一套请求层单点：同一个 reqwest 客户端、同一组额外请求头、
     /// 同一 `RetryPolicy`、同一 HTTP 状态码语义分类（[`classify_http_status`]）
     /// ——**不新增第二套请求封装层**。
+    ///
+    /// 请求头的应用顺序与 chat 发送单点（`send_chat_request`）完全一致：
+    /// 静态 `headers` → 动态会话头（ADR-046）→ `bearer_auth`（后写覆盖）。
     async fn send_embedding_request(
         &self,
         url: &str,
@@ -125,6 +128,23 @@ impl EmbeddingClient {
         let mut req = self.http.post(url).json(body);
         for (k, v) in &self.headers {
             req = req.header(k.as_str(), v.as_str());
+        }
+        // 动态请求头（ADR-046）：静态之后应用（后写覆盖）。
+        //
+        // 嵌入请求没有会话上下文（`EmbeddingService::embed` 不携带 session_id），
+        // 故变量无值一律用稳定兜底标识注入——网关可能要求该头必须存在，缺失会 400
+        // （如 opencode 的 `MissingSessionID`，会静默杀死整类嵌入 / 检索请求）；
+        // 值非法 → warn + 跳过（头是附属信息，不得拖死请求本体）。
+        for (name, source) in &self.dynamic_headers {
+            let value = source
+                .resolve(None)
+                .unwrap_or_else(|| tianyan::config::HeaderSource::NON_SESSION_FALLBACK.to_string());
+            match reqwest::header::HeaderValue::from_str(&value) {
+                Ok(parsed) => req = req.header(name.clone(), parsed),
+                Err(e) => {
+                    tracing::warn!(header = %name, error = %e, "动态请求头值非法，跳过");
+                }
+            }
         }
         if !self.api_key.is_empty() && !self.headers.contains_key("Authorization") {
             req = req.bearer_auth(&self.api_key);
@@ -361,6 +381,50 @@ mod tests {
         let sent = captured.lock().unwrap().clone();
         assert!(sent.contains("\"input\":[\"a\",\"b\"]"), "{sent}");
         assert!(sent.contains("\"dimensions\":1024"), "{sent}");
+    }
+
+    /// ADR-046 回归：嵌入发送路径必须与 chat 同构地携带**动态会话头**。
+    ///
+    /// 判别力：旧实现 `send_embedding_request` 只遍历静态 `self.headers` +
+    /// `bearer_auth`，`dynamic_headers` 整段缺失 → 网关（opencode）对缺头的
+    /// 嵌入请求直接 400（MissingSessionID），检索整类失效。
+    #[tokio::test]
+    async fn test_embed_sends_dynamic_session_header() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let body = r#"{"object":"list","data":[{"index":0,"embedding":[0.25]}],"model":"m","usage":{"total_tokens":2}}"#.to_string();
+        let addr = spawn_mock(listener, body, Arc::clone(&captured));
+
+        // provider 名 “opencode” 命中预置动态头（x-opencode-session）。
+        let provider = ProviderConfig {
+            name: "opencode".to_string(),
+            endpoint: format!("http://{addr}/v1"),
+            api_key: Some("k".to_string()),
+            models: vec![],
+            timeout: 5,
+            first_token_timeout: 300,
+            enabled: true,
+            headers: std::collections::HashMap::new(),
+            thinking_field: None,
+            dialect: None,
+            ..Default::default()
+        };
+        let client = EmbeddingClient::new(&provider).unwrap();
+
+        client
+            .embed(EmbeddingRequest::new("m", "x"))
+            .await
+            .expect("嵌入请求应成功");
+
+        let sent = captured.lock().unwrap().clone().to_ascii_lowercase();
+        assert!(
+            sent.contains("x-opencode-session: tianyan-background"),
+            "嵌入请求必须携带动态会话头（无会话上下文 → 稳定兜底值）: {sent}"
+        );
+        assert!(
+            sent.contains("authorization: bearer k"),
+            "bearer 鉴权不得因动态头注入而丢失: {sent}"
+        );
     }
 
     /// **OCP 判别测试**：假想 provider「零 Rust 代码改动」接入。

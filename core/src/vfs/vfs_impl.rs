@@ -679,12 +679,17 @@ impl VirtualFileSystem for VirtualFileSystemImpl {
         self.storage.has_structure(uri).await
     }
 
-    /// 记录一次使用：读回条目元数据、累加计数后写回。
+    /// 记录一次使用：后端支持则**原子自增**（只碰 `access_count` / `last_accessed`
+    /// 两列）；不支持的后端（文件后端）回退到「read_entry → 改 → write_entry」。
     ///
-    /// 走 `read_entry` + `write_entry` 而不是新增 storage trait 方法——低频（每次注入
-    /// 至多几条记忆）、内容在 SQLite 页缓存里，代价可忽略；换来的是**不改任何后端契约**。
-    /// 「取不到条目」静默跳过：记账失败不该影响上下文注入。
+    /// 为什么不一律走 read+write：`write_entry` 是 UPSERT **全列**回写，上下文注入
+    /// 阶段逐条 `touch_access` 与摘要任务并发时，read 到的旧摘要会在 write 时把
+    /// 刚写入的新 L0/L1 覆盖回去（审计 M4）。「取不到条目」静默跳过：记账失败不该
+    /// 影响上下文注入。
     async fn touch_access(&self, uri: &TianyanUri) -> Result<()> {
+        if self.storage.touch_access_atomic(uri.as_str()).await? {
+            return Ok(());
+        }
         let mut entry = match self.storage.read_entry(uri).await {
             Ok(e) => e,
             Err(e) if e.is_not_found() => return Ok(()),
