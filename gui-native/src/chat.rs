@@ -913,12 +913,30 @@ impl ClientApp {
             )
             .child({
                 let items = self.data().messages.clone();
+                // ── 派生值：消息表换过没有 ──────────────────────────────────
+                //
+                // 判据一次算好，给下面三处共用（缓存与判据的来由见 `MsgDerived`）。
+                // 消息表 `Rc` 指向变了 / 长度变了 ⇒ 派生值全失效。
+                let derived = self.data().msg_derived.clone();
+                let table_changed = {
+                    let mut d = derived.borrow_mut();
+                    if d.matches(&items) {
+                        false
+                    } else {
+                        d.adopt(&items);
+                        // 时间锚点跟着消息表重算（与 `adopt` 同一处，不会漏）
+                        d.ts_flags = std::rc::Rc::new(ts_anchor_flags(&items));
+                        // 分桶兜底值的输入是「消息表 × 尺寸表」，跟着失效
+                        d.bucket = None;
+                        true
+                    }
+                };
                 // ── 尺寸表：回写 + 注入 ────────────────────────────────────────
                 //
                 // 列表是 measure-as-you-scroll 的：未测量项在上游按 `px(0.)` 计入累计
                 // 高度，而滚轮滚动是「绝对像素 ⇄ item」换算 ⇒ 上滚经过「短消息 +
                 // 长输出」这种高度差极大的区域时落点错项，测量完成后位置跳一下
-                // （用户实测）。这里维护一份 `seq → 高度` 的尺寸表，等价于官方
+                // （用户实测）。这里维护一份 `(seq, role 桶) → 高度` 的尺寸表，等价于官方
                 // `VirtualList` 的"预先提供每项尺寸"（见 `SessionData::msg_heights`）。
                 let w = f32::from(self.msg_list_state.viewport_bounds().size.width);
                 let last_w = self.data().msg_heights_w.get();
@@ -927,6 +945,9 @@ impl ClientApp {
                     // 宽度变了 ⇒ 换行行数变了 ⇒ 整表高度失效。本帧不回写（这批高度是
                     // 按旧宽度测的），等下一帧新布局出来再记。
                     self.data().msg_heights.borrow_mut().clear();
+                    let mut d = derived.borrow_mut();
+                    d.heights_seen.clear();
+                    d.heights_rev = d.heights_rev.wrapping_add(1);
                 }
                 self.data().msg_heights_w.set(w);
                 if !width_changed {
@@ -934,11 +955,20 @@ impl ClientApp {
                     // （O(n)，n 受 `MAX_LOADED_MESSAGES` 约束）。
                     let heights = self.msg_list_state.known_heights();
                     let cache = self.data().msg_heights.clone();
-                    let mut c = cache.borrow_mut();
-                    for (ix, h) in heights.iter().enumerate() {
-                        if let (Some(h), Some(m)) = (h, items.get(ix)) {
-                            c.insert(m.seq, f32::from(*h));
+                    let mut d = derived.borrow_mut();
+                    // **跳过同构的一帧**：没换表、测量结果也没变 ⇒ 这一遍 `insert` 与
+                    // 上一帧完全一样（600 条 = 600 次哈希插入，静置时每帧白做）。
+                    if table_changed || d.heights_seen != heights {
+                        {
+                            let mut c = cache.borrow_mut();
+                            for (ix, h) in heights.iter().enumerate() {
+                                if let (Some(h), Some(m)) = (h, items.get(ix)) {
+                                    c.insert(msg_height_key(m), f32::from(*h));
+                                }
+                            }
                         }
+                        d.heights_rev = d.heights_rev.wrapping_add(1);
+                        d.heights_seen = heights;
                     }
                 }
                 // 注入：新 splice 进来的项按尺寸表设初始高度；从未渲染过的项用已有
@@ -954,26 +984,23 @@ impl ClientApp {
                 {
                     let items_for_hint = items.clone();
                     let cache = self.data().msg_heights.clone();
-                    let (mut max_user, mut max_asst, mut max_other) = (0f32, 0f32, 0f32);
-                    {
-                        let c = cache.borrow();
-                        for m in items_for_hint.iter() {
-                            let Some(h) = c.get(&m.seq).copied() else {
-                                continue;
-                            };
-                            let slot = match m.role.as_str() {
-                                "user" => &mut max_user,
-                                "assistant" => &mut max_asst,
-                                _ => &mut max_other,
-                            };
-                            if h > *slot {
-                                *slot = h;
+                    // 分桶兜底值按 `(消息表身份, 尺寸表版本)` 缓存：每帧重算就是
+                    // n 次哈希查表（同「回写」那一族的开销）。
+                    let (max_user, max_asst, max_other) = {
+                        let mut d = derived.borrow_mut();
+                        let rev = d.heights_rev;
+                        match d.bucket {
+                            Some((cached_rev, v)) if cached_rev == rev => v,
+                            _ => {
+                                let v = size_bucket_maxes(&items_for_hint, &cache);
+                                d.bucket = Some((rev, v));
+                                v
                             }
                         }
-                    }
+                    };
                     self.msg_list_state.set_size_hint_provider(move |ix| {
                         let m = items_for_hint.get(ix)?;
-                        if let Some(h) = cache.borrow().get(&m.seq) {
+                        if let Some(h) = cache.borrow().get(&msg_height_key(m)) {
                             return Some(px(*h));
                         }
                         let bucket = match m.role.as_str() {
@@ -997,9 +1024,10 @@ impl ClientApp {
                 // （纯工具调用就结束）则兜底到最后一条 assistant。语义判据见
                 // `msg::ts_anchor_flags` —— 不再用「下一条是不是 assistant」这句几何
                 // 判据（`tool` 的 role 也不是 assistant，会把中间步误判成轮末）。
-                let ts_flags = std::rc::Rc::new(ts_anchor_flags(&items));
-                // 产出物：整表 Rc 一次（闭包要 'static），按轮锚点查表
-                let artifacts_map = std::rc::Rc::new(self.data().turn_artifacts.clone());
+                // 值来自上面那份跨帧缓存（消息表没换就只是 Rc 拷贝）。
+                let ts_flags = derived.borrow().ts_flags.clone();
+                // 产出物：整表本身就是 `Rc`（缓存一份，不再每帧深拷贝整张表）
+                let artifacts_map = self.data().turn_artifacts.clone();
                 let artifacts_workdir = std::rc::Rc::new(self.data().artifacts_workdir.clone());
                 gpui_list(self.msg_list_state.clone(), move |ix, _window, _cx| {
                     let Some(m) = items.get(ix) else {
@@ -2006,10 +2034,12 @@ impl ClientApp {
     pub(crate) fn render_composer_attachments(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut strip = div().w_full().flex().flex_row().flex_wrap().gap_2();
         for (i, src) in self.composer_images.iter().enumerate() {
-            let Some((fmt, bytes)) = decode_data_url(src) else {
+            // 解码走**跨帧缓存**（同消息气泡那条路，见 `msg::cached_image`）：
+            // 输入框一有附件就是每帧重渲染，逐帧重解 base64 白烧 CPU。
+            let Some(cached) = cached_image(src) else {
                 continue;
             };
-            let arc = std::sync::Arc::new(gpui_kit::Image::from_bytes(fmt, bytes));
+            let arc = cached.image.clone();
             // 缩略图点击放大（对齐会话内图片的行为）：与消息里的图片走**同一个**
             // 全屏遮罩（`ClientApp::zoomed_image`），不再出现「会话里的图能放大、
             // 输入框里的不能」（用户实测指出）。
@@ -2265,6 +2295,37 @@ fn artifact_files_for(
         .rev()
         .find(|r| r.role == "user" && !r.compression)?;
     map.get(&anchor.id).cloned()
+}
+
+/// 尺寸表的**分桶兜底值**：`(user, assistant, 其它)` 三类各自的最大已测高度。
+///
+/// 取最大值而不是均值：`VirtualList` 先按 hint 布局，实际更高时会画到相邻项区域
+/// （gpui 不裁剪子元素）；高估只是多一点留白，低估是串位，两者代价不对称。
+/// 按 role 分桶是因为工具卡（40–200px）与正文（40–300px）量级不同，一个全局
+/// 均值会让两类互相污染。
+///
+/// 抽成纯函数只为能被单测覆盖，并且让渲染闭包不再每帧扫一遍全表（调用方按
+/// `(消息表身份, 尺寸表版本)` 缓存结果，见 `MsgDerived::bucket`）。
+fn size_bucket_maxes(
+    items: &[MsgRow],
+    cache: &std::cell::RefCell<std::collections::HashMap<MsgHeightKey, f32>>,
+) -> (f32, f32, f32) {
+    let (mut max_user, mut max_asst, mut max_other) = (0f32, 0f32, 0f32);
+    let c = cache.borrow();
+    for m in items.iter() {
+        let Some(h) = c.get(&msg_height_key(m)).copied() else {
+            continue;
+        };
+        let slot = match m.role.as_str() {
+            "user" => &mut max_user,
+            "assistant" => &mut max_asst,
+            _ => &mut max_other,
+        };
+        if h > *slot {
+            *slot = h;
+        }
+    }
+    (max_user, max_asst, max_other)
 }
 
 /// 展开/收起「全部产出物」用的字段选择器（`toggle_expand` 要 `fn` 指针，闭包推导不过）。

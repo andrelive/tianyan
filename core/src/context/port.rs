@@ -15,6 +15,10 @@
 //! | [`ContextPort::compression_budget`] | `context_status` 工具 / 低余量尾部提示 | 上下文预算快照（窗口 / 占用 / 阈值），只读 |
 //! | [`ContextPort::load_turn_memories`] | `Agent::assemble_context`（每轮） | 尾部分的相关记忆与经验（ADR-062 §2.5）：**不进前缀**，插在最后一条用户消息之前，因此写入的条目下一轮即可见 |
 //!
+//! 两个「注入」方法（`load_injectable` / `load_turn_memories`）都收会话生效工作目录：
+//! 前缀段与尾部段**共用同一套项目作用域规则**（跨项目条目降权），项目根只能有一个来源，
+//! 否则「前缀滤掉、尾部照旧注入」（审查 P1）。
+//!
 //! 为什么第三个方法也在 trait 上、而不是留在 core 当纯函数：**摘要的包装格式是策略**
 //! （`[对话摘要] … [摘要结束]` 由本 trait 的实现在 `compress_for_session` 里写出）。
 //! 剥壳算法若留 core，改一句话术就会让「已有摘要」静默提取失败（增量摘要退化为
@@ -171,10 +175,23 @@ pub trait ContextPort: Send + Sync {
     ///
     /// - `query` — 当轮用户输入（唤醒轮为空串时实现方应直接返回空）；
     /// - `limit` — 条目数上限，渲染预算由调用方另行封顶。
+    /// - `working_directory` — 会话生效工作目录的**判定结果**，与
+    ///   [`Self::load_injectable`] 收到的是同一份值（同一次判定、同一个来源）。用途是
+    ///   项目作用域：内容里写着**其它项目**路径的条目要降权，与前缀段同一套规则。
+    ///   参数放这里而不是让实现方自己去查会话：实现方拿不到会话绑定（`session_manager`
+    ///   在 core），而且两段各判一次必然漂移——前缀按 A 判、尾部按 B 判，就会出现
+    ///   「前缀把异项目条目滤掉了，尾部照样注入」的跨项目污染（审查 P1，实测做天演时
+    ///   注入 DevScaffold 的端口记忆）。传 [`WorkingDirectory`] 而非 `Option<&Path>`：
+    ///   三态整体交出，实现方无从二次解释，与前缀段逐字同源。
     ///
     /// 默认实现返回空：不注入该段（与 [`NullContextPort`] 同一降级语义）。调用方
     /// 拿到空结果时不注入空标题。
-    async fn load_turn_memories(&self, _query: &str, _limit: usize) -> Result<Vec<TurnMemory>> {
+    async fn load_turn_memories(
+        &self,
+        _query: &str,
+        _limit: usize,
+        _working_directory: &WorkingDirectory,
+    ) -> Result<Vec<TurnMemory>> {
         Ok(Vec::new())
     }
 }
@@ -237,7 +254,12 @@ impl ContextPort for NullContextPort {
         None
     }
 
-    async fn load_turn_memories(&self, _query: &str, _limit: usize) -> Result<Vec<TurnMemory>> {
+    async fn load_turn_memories(
+        &self,
+        _query: &str,
+        _limit: usize,
+        _working_directory: &WorkingDirectory,
+    ) -> Result<Vec<TurnMemory>> {
         // 没有检索策略就没有「当轮相关条目」，返回空而不是报错（与 `load_injectable`
         // 返回空上下文同一降级语义）。
         Ok(Vec::new())

@@ -1149,9 +1149,15 @@ impl Agent {
         // 当轮相关记忆（ADR-062 §2.5）：每轮检索一次，与待办同属可变后缀段。
         // 与前缀里的 `memories` 分工见 `TurnMemory` 文档：前缀那条整段会话冻结，
         // 本段每轮重算，因此写入的条目下一轮即可见。检索同样在拿 state 读锁之前。
+        //
+        // 工作目录一并传入：尾部段与 `ensure_injectable` 走**同一份**判定
+        // （`resolve_working_directory`）→ 同一套项目作用域规则。缺它时前缀滤掉的
+        // 异项目条目会从尾部注入回来（审查 P1）。判定有 I/O，必须在拿 state 读锁
+        // 之前做完（守卫跨 await 会让整个 future 失去 `Send`）。
+        let working_directory = self.resolve_working_directory(&session_id).await;
         let turn_memories = match self
             .context_pipeline
-            .load_turn_memories(query, TURN_MEMORY_LIMIT)
+            .load_turn_memories(query, TURN_MEMORY_LIMIT, &working_directory)
             .await
         {
             Ok(items) => items,
@@ -2904,6 +2910,7 @@ mod tests {
             &self,
             query: &str,
             limit: usize,
+            _working_directory: &WorkingDirectory,
         ) -> Result<Vec<crate::context::TurnMemory>> {
             // 空 query 与零上限的真实语义也在这里复刻：唤醒轮不该检索。
             if query.trim().is_empty() || limit == 0 {
@@ -3866,14 +3873,15 @@ mod tests {
             3,
             "三个自动轮出口（process_wake / wake / wake_for_continuation）都要补判一次"
         );
-        // 取消闸门接线：两个流式出口必须把 `cancelled` 传进去（非流式的第 1 处可传
-        // 常量 `false`）；传常量 `false` 到流式出口 = 停止后仍补唤醒。
-        assert!(
-            coord.contains(concat!(
-                ".",
-                "wake_for_pending_notice(session_id, cancelled).await"
-            )),
-            "流式用户轮出口必须传 cancelled（停止后不得补唤醒）"
+        // 取消/失败闸门接线：两个用户轮出口都必须把 `stop`（`outcome.stops_auto_chain()`：
+        // 取消或失败均不得补唤醒）传进去；传常量 `false` = 停止后仍补唤醒
+        //（2026-12-14 实测）。
+        // 字面量拆开写：本文件被 include_str! 读进来，写全了测试源码自己就命中自身。
+        let stop_call = concat!(".", "wake_for_pending_notice(session_id, stop).await");
+        assert_eq!(
+            coord.matches(stop_call).count(),
+            2,
+            "两个用户轮出口必须把 stop（取消/失败闸门）传进去"
         );
     }
 

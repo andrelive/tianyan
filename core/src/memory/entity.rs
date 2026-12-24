@@ -132,6 +132,47 @@ pub async fn normalize_fact_subjects(db: &Arc<Database>) -> Result<SubjectNormal
         .map(|(i, r)| (r.0, norm[i].as_str()))
         .collect();
 
+    // 需要新建的实体：先一次 SELECT 读出已有实体 id，只对缺失的插。
+    //
+    // 旧实现无条件开写事务、并对每个 distinct subject 执行一次
+    // `INSERT ... ON CONFLICT DO NOTHING`——0 行插入也照样写完一个事务（启动期 +
+    // 每日演化各来一次，真库 1,859+ distinct subject）。审查：幂等快路径。
+    let mut missing: Vec<(String, String)> = Vec::new();
+    {
+        let mut stmt = conn
+            .prepare("SELECT id FROM vfs_entities")
+            .map_err(|e| TianyanError::Custom(format!("memory: 实体清单查询准备失败：{e}")))?;
+        let it = stmt
+            .query_map([], |r| r.get::<_, String>(0))
+            .map_err(|e| TianyanError::Custom(format!("memory: 实体清单查询失败：{e}")))?;
+        let existing: HashSet<String> = it
+            .collect::<rusqlite::Result<HashSet<_>>>()
+            .map_err(|e| TianyanError::Custom(format!("memory: 实体清单读行失败：{e}")))?;
+        let mut seen: HashSet<&str> = HashSet::new();
+        for (i, r) in rows.iter().enumerate() {
+            if dup_set.contains(&r.0) {
+                continue;
+            }
+            let s = norm[i].as_str();
+            if s.is_empty() || !seen.insert(s) {
+                continue;
+            }
+            if !existing.contains(s) {
+                missing.push((s.to_string(), r.1.trim().to_string()));
+            }
+        }
+    }
+
+    // 幂等快路径：全库已合规（无重复行 / 无待改写 / 无缺实体）→ 不开写事务，直接返回。
+    if dup_ids.is_empty() && updates.is_empty() && missing.is_empty() {
+        return Ok(SubjectNormalizeOutcome {
+            total,
+            rewritten: 0,
+            deleted: 0,
+            entities_created: 0,
+        });
+    }
+
     let tx = conn
         .transaction()
         .map_err(|e| TianyanError::Custom(format!("memory: 主语归并事务开启失败：{e}")))?;
@@ -147,23 +188,15 @@ pub async fn normalize_fact_subjects(db: &Arc<Database>) -> Result<SubjectNormal
         .map_err(|e| TianyanError::Custom(format!("memory: 改写 subject 失败：{e}")))?;
     }
 
-    // ③ 确保实体存在（对每个 distinct 归一 subject；新建的才计入 entities_created）
+    // 确保实体存在（只插缺失的；新建的才计入 `entities_created`）
     let mut entities_created = 0usize;
-    let mut seen: HashSet<&str> = HashSet::new();
-    for (i, r) in rows.iter().enumerate() {
-        if dup_set.contains(&r.0) {
-            continue;
-        }
-        let s = norm[i].as_str();
-        if s.is_empty() || !seen.insert(s) {
-            continue;
-        }
+    for (s, name) in &missing {
         let inserted = tx
             .execute(
                 "INSERT INTO vfs_entities(id, kind, name, aliases, updated_at)
                  VALUES(?1, 'other', ?2, '[]', datetime('now'))
                  ON CONFLICT(id) DO NOTHING",
-                rusqlite::params![s, r.1.trim()],
+                rusqlite::params![s, name],
             )
             .map_err(|e| TianyanError::Custom(format!("memory: 主语归并建实体失败：{e}")))?;
         entities_created += inserted;

@@ -762,7 +762,7 @@ impl ClientApp {
         if map.is_empty() {
             return;
         }
-        self.data_mut().turn_artifacts = map;
+        self.data_mut().turn_artifacts = Rc::new(map);
         if workdir.is_some() {
             self.data_mut().artifacts_workdir = workdir;
         }
@@ -1018,7 +1018,7 @@ impl ClientApp {
                 let (map, wd) = Self::parse_artifacts_json(&artifacts_json);
                 if !map.is_empty() {
                     let d = self.data_mut_of(&sid);
-                    d.turn_artifacts = map;
+                    d.turn_artifacts = Rc::new(map);
                     if wd.is_some() {
                         d.artifacts_workdir = wd;
                     }
@@ -1189,7 +1189,8 @@ impl ClientApp {
         // 「写当前 / 写快照」两套 —— 分区改造前这里是 if/else 双写，漏一处就串台。
         {
             let d = self.data_mut_of(sid);
-            d.turn_artifacts.insert(anchor.to_string(), files);
+            // `Rc::make_mut`：只在别处还持有整表时才复制一份，否则原地插
+            Rc::make_mut(&mut d.turn_artifacts).insert(anchor.to_string(), files);
             if workdir.is_some() {
                 d.artifacts_workdir = workdir;
             }

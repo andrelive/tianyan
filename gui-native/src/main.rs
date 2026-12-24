@@ -664,7 +664,7 @@ pub(crate) const MAX_PARKED_SESSIONS: usize = 12;
 pub(crate) struct SessionData {
     /// 消息列表（`Rc` 共享：park/restore 时代价是拷指针）
     pub(crate) messages: Rc<Vec<MsgRow>>,
-    /// 消息高度缓存（`seq → 高度 px`）：measure-as-you-scroll 的**尺寸表**。
+    /// 消息高度缓存（`(seq, role 桶) → 高度 px`）：measure-as-you-scroll 的**尺寸表**。
     ///
     /// 未测量的列表项在上游按 `px(0.)` 计入累计高度，滚轮滚动又是「绝对像素 ⇄ item」
     /// 换算，于是上滚经过「短消息 + 长输出」这种高度差极大的区域时落点会错项，
@@ -674,12 +674,20 @@ pub(crate) struct SessionData {
     ///
     /// 失效规则：按 `seq` 记（全局单调，跨会话不冲突，切会话不必清）；窗口**宽度**
     /// 变化会改变换行行数 ⇒ 整表高度失效，由 `ClientApp` 在宽度变化时清空。
-    pub(crate) msg_heights: Rc<std::cell::RefCell<std::collections::HashMap<i64, f32>>>,
+    ///
+    /// 键**不是**裸 `seq`：本地占位消息的 `seq` 都是 0（user 与 assistant 两个占位
+    /// 会撞在一起），键的口径见 [`msg::MsgHeightKey`]。
+    pub(crate) msg_heights: Rc<std::cell::RefCell<std::collections::HashMap<MsgHeightKey, f32>>>,
     /// 记录尺寸表是按哪个**视口宽度**测出来的（0 = 未知）。
     ///
     /// 消息高度依赖换行行数，宽度一变整表失效 —— 不清理的话，滚动定位会拿旧宽度
     /// 的高度当 hint，比"按 0 计"更容易把落点算歪。
     pub(crate) msg_heights_w: Rc<std::cell::Cell<f32>>,
+    /// 消息列渲染的**派生值缓存**（时间锚点 / 尺寸表快照 / 分桶兜底值）。
+    ///
+    /// 见 [`MsgDerived`]：这三份值只跟消息表有关，但渲染每帧都要用 ——
+    /// 不缓存就是每帧上千次哈希操作（静置也跑，滚动时更明显）。
+    pub(crate) msg_derived: Rc<std::cell::RefCell<MsgDerived>>,
     /// 已加载条数（与 `messages.len()` 同步；标题与「加载更早」判据都用它）
     pub(crate) message_total: usize,
     /// 上滚游标：窗口最早一条的 `seq`（`None` = 到链首）
@@ -715,7 +723,11 @@ pub(crate) struct SessionData {
     /// 最近一次请求性能：`(ttft_ms, duration_ms, completion_tokens)`
     pub(crate) request_perf: Option<(Option<i64>, i64, u64)>,
     /// 本会话各轮的产出物：`本轮用户消息 id → 变更文件列表`
-    pub(crate) turn_artifacts: std::collections::HashMap<String, Vec<ArtifactRow>>,
+    ///
+    /// 用 `Rc` 装而不是裸 `HashMap`：渲染闭包要把它移进去（`'static`），裸表只能
+    /// 每帧 `clone()` 整表深拷贝 —— 一轮几十个文件、几十轮就是每帧上千次字符串
+    /// 复制。`Rc` 之后每帧只是一次指针拷贝。写入侧一律 `Rc::make_mut`。
+    pub(crate) turn_artifacts: Rc<std::collections::HashMap<String, Vec<ArtifactRow>>>,
     /// 产出物所属工作目录（「打开文件夹 / 默认应用打开」要拼绝对路径）
     pub(crate) artifacts_workdir: Option<String>,
     /// 会话待办（`(status, title)`）
@@ -769,6 +781,56 @@ pub(crate) struct SessionData {
     pub(crate) ws_diff: Option<(String, String)>,
     /// 文件页：diff 面板状态行
     pub(crate) ws_diff_status: String,
+}
+
+/// 消息列渲染的**派生值缓存**（跨帧；随 `SessionData` 走）。
+///
+/// 为什么不每帧重算：`render_message_column` 每帧都会跑（滚轮、流式每个增量、
+/// 3s 轮询的整窗重渲染都算一帧），而它有三份「只跟消息表有关」的派生值：
+///
+/// 1. `msg::ts_anchor_flags`：时间戳落点，全表扫描；
+/// 2. 尺寸表回写：`ListState::known_heights()` 逐项插入哈希表；
+/// 3. 分桶兜底高度：按 role 从尺寸表取最大已测高度，又是全表哈希查表。
+///
+/// `MAX_LOADED_MESSAGES = 600` 时三者合起来每帧上千次哈希操作 —— 静置也在烧，
+/// 滚动时叠加更明显。这里按**消息表身份**缓存，只有表真的换过才重算。
+///
+/// 身份判据用 `Weak`（而不是存一份 `Rc`）：`Weak` 不抬高强引用计数，于是
+/// `Rc::make_mut` 仍能原地改消息表（存 `Rc` 会让它悄悄退化成整表深拷贝）；同时
+/// `Weak` 把旧控制块钉住 ⇒ 地址不会被分配器回收复用，`Rc::ptr_eq` 没有 ABA 问题。
+/// 唯一的原地改是 `truncate`（地址不变、长度变），由 `len` 兜住。
+#[derive(Default)]
+pub(crate) struct MsgDerived {
+    /// 上次算派生值时的消息表（`Weak`：只做身份判据，不占所有权）
+    src: std::rc::Weak<Vec<MsgRow>>,
+    /// 上次算派生值时的消息表长度（`truncate` 是原地改，靠它兜）
+    len: usize,
+    /// 时间戳落点标记（`msg::ts_anchor_flags`）；渲染闭包要 `'static`，故 `Rc`
+    pub(crate) ts_flags: Rc<Vec<bool>>,
+    /// 上一帧 `known_heights()` 的快照：相等 ⇒ 没有新的测量结果，整段回写可跳过
+    pub(crate) heights_seen: Vec<Option<Pixels>>,
+    /// 尺寸表版本：每次回写 / 清空 +1，分桶兜底值按它失效
+    pub(crate) heights_rev: u64,
+    /// 分桶兜底高度缓存：`(heights_rev, (user, assistant, 其它))`
+    pub(crate) bucket: Option<(u64, (f32, f32, f32))>,
+}
+
+impl MsgDerived {
+    /// 这份派生值还对得上那份消息表吗（`Rc` 指向 + 长度，均 O(1)）。
+    pub(crate) fn matches(&self, msgs: &Rc<Vec<MsgRow>>) -> bool {
+        self.len == msgs.len()
+            && self
+                .src
+                .upgrade()
+                .map(|rc| Rc::ptr_eq(&rc, msgs))
+                .unwrap_or(false)
+    }
+
+    /// 认领一份新消息表（调用方随即把依赖它的派生值重算 / 作废）。
+    pub(crate) fn adopt(&mut self, msgs: &Rc<Vec<MsgRow>>) {
+        self.src = Rc::downgrade(msgs);
+        self.len = msgs.len();
+    }
 }
 
 /// 一个会话的**会话级选择**：模型 + 思考档位 + 是否已确认。
@@ -995,6 +1057,32 @@ impl Render for ClientApp {
             .capture_any_mouse_down(cx.listener(|this, _, _, _cx| {
                 this.popover_trigger_pressed = false;
             }))
+            // Esc 关闭最上层模态：对话框 → 模型编辑器 → 图片放大遮罩。
+            //
+            // 为什么挂在**根**而不是弹窗自己身上：GPUI 的按键派发是沿「根 → 焦点
+            // 节点」那条路径下发，而弹窗不是焦点元素的祖先（焦点多半还留在输入
+            // 框里），挂在遮罩上的监听**收不到**事件。根节点在每条路径上；用
+            // `capture`（不是 `on_key_down`）是因为模态本就该先于子元素拦下 Esc
+            // —— 焦点在弹窗输入框里时，先让输入框吞掉 Esc 就等于按了没反应。
+            .capture_key_down(
+                cx.listener(|this, ev: &gpui_kit::KeyDownEvent, _window, cx| {
+                    if ev.keystroke.key != "escape" {
+                        return;
+                    }
+                    if this.dialog.is_some() {
+                        this.close_dialog(cx);
+                    } else if this.model_editor.is_some() {
+                        this.close_model_editor(cx);
+                    } else if this.zoomed_image.is_some() {
+                        this.zoomed_image = None;
+                        cx.notify();
+                    } else {
+                        // 没有模态在开：不吞 Esc，其它监听照常收
+                        return;
+                    }
+                    cx.stop_propagation();
+                }),
+            )
             .bg(rgb(colors::BG_PRIMARY()))
             .text_color(rgb(colors::TEXT_PRIMARY()))
             .child(self.render_rail(cx))

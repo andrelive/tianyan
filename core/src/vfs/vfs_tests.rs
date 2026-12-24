@@ -743,6 +743,15 @@ async fn test_move_entry_preserves_facts_and_entity_links() {
     vfs.write(&source, ContentLevel::Detail, "正文")
         .await
         .unwrap();
+    vfs.set_attributes(
+        &source,
+        &crate::vfs::types::EntryAttributes {
+            importance: None,
+            topic: Some("表格偏好".to_string()),
+        },
+    )
+    .await
+    .unwrap();
     {
         let conn = db.lock().await;
         conn.execute(
@@ -785,4 +794,16 @@ async fn test_move_entry_preserves_facts_and_entity_links() {
         )
         .unwrap();
     assert_eq!(links, 1, "实体关联必须随条目迁移");
+    let topic: Option<String> = conn
+        .query_row(
+            "SELECT topic FROM vfs_entries WHERE uri = ?1",
+            rusqlite::params![dest.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        topic.as_deref(),
+        Some("表格偏好"),
+        "move 后主题键不得丢（write_entry 的列清单不含 topic）"
+    );
 }

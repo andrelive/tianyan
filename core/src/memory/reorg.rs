@@ -387,6 +387,18 @@ impl MemoryReorg {
             .filter(|(_, members)| members.len() >= 2)
             .map(|(topic, members)| TopicGroup { topic, members })
             .collect();
+        // 每日上限（ADR-063 §2.5）：**合并 + 归档合计** ≤ DAILY_CHANGE_LIMIT。
+        //
+        // 旧实现只截 `archive_candidates`；`plan.topics` 无上限，而 `apply()` 对每个
+        // 主题组都跑 `merge_group`（每组归档 members[1..]）→ 实际变更远超 10，
+        // 与 `ReorgOutcome::changed()`（merged + archived 计数）口径不一致。
+        // 合并先占预算（`apply()` 也先做合并）；余量留给归档。
+        let mut budget = DAILY_CHANGE_LIMIT;
+        if plan.topics.len() > budget {
+            plan.truncated += plan.topics.len() - budget;
+            plan.topics.truncate(budget);
+        }
+        budget = budget.saturating_sub(plan.topics.len());
         // 主题内相对零命中（用户判据 2026-12-09）：组内有人被命中、有人从未命中
         // → 冷成员是冗余证据，与「整个主题没人用」（可能是写法问题）是两件事。
         // 它与容量超限无关，因此能覆盖 `entries.len() <= limit` 那批「有富余的分类」。
@@ -445,9 +457,9 @@ impl MemoryReorg {
                 .cmp(&a.zero_hit_days)
                 .then(a.importance.total_cmp(&b.importance))
         });
-        if archive_candidates.len() > DAILY_CHANGE_LIMIT {
-            plan.truncated = archive_candidates.len() - DAILY_CHANGE_LIMIT;
-            archive_candidates.truncate(DAILY_CHANGE_LIMIT);
+        if archive_candidates.len() > budget {
+            plan.truncated += archive_candidates.len() - budget;
+            archive_candidates.truncate(budget);
         }
         plan.archive = archive_candidates;
         // 合并候选走**结构信号**（规则 id 族），不走 `vfs_facts`：后者是实体级关系，
@@ -1205,6 +1217,43 @@ mod tests {
             plan.topics[0].members.len(),
             2,
             "同 topic 的两条必须归组，未声明的不入组：{plan:?}"
+        );
+    }
+
+    /// 每日变更上限（ADR-063 §2.5）：**合并 + 归档合计** ≤ `DAILY_CHANGE_LIMIT`。
+    ///
+    /// 判别力：旧实现只截 `archive_candidates`、`plan.topics` 无上限 — 12 个主题组
+    /// 会全部进 `plan.topics`（12 次合并 + 12 次成员归档 = 24 处变更），第一条断言红。
+    #[tokio::test]
+    async fn test_reorg_daily_limit_covers_topic_merges() {
+        let reorg = reorg().await;
+        for g in 0..12 {
+            let topic = format!("主题{g}");
+            for m in 0..2 {
+                insert_entry_with_topic(
+                    &reorg,
+                    &format!("tianyan://memory/facts/g{g}-{m}"),
+                    Some(topic.as_str()),
+                )
+                .await;
+            }
+        }
+        let plan = reorg
+            .plan(ReorgLimits::default(), Utc::now())
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.topics.len(),
+            DAILY_CHANGE_LIMIT,
+            "主题组合并候选也要受每日上限约束：{plan:?}"
+        );
+        assert!(
+            plan.truncated >= 2,
+            "被截掉的数量必须可见（合并与归档同一本账）：{plan:?}"
+        );
+        assert!(
+            plan.topics.len() + plan.archive.len() <= DAILY_CHANGE_LIMIT,
+            "合并 + 归档合计不得超上限：{plan:?}"
         );
     }
 

@@ -142,7 +142,11 @@ impl ClientApp {
                     if this.current_session != session {
                         return;
                     }
-                    this.data_mut().tasks = rows;
+                    // 值没变不写、也不必重渲染（本函数由 3s 轮询无条件调用；
+                    // 静置时每 3s 一次整窗重渲染就是这么来的）
+                    if this.data().tasks != rows {
+                        this.data_mut().tasks = rows;
+                    }
                     this.all_tasks = all;
                     // 子代理活动流缓存按 task_id 存：任务从列表消失（3 天 TTL / 会话
                     // 删除）后就该丢掉，否则缓存只增不减（长跑客户端缓涨）
@@ -151,6 +155,7 @@ impl ClientApp {
                     this.data_mut()
                         .task_messages
                         .retain(|k, _| alive.contains(k));
+                    // 左栏行自己会判「值有没有变」（见 `rebuild_session_rows`）
                     this.rebuild_session_rows(cx);
                 });
             }
@@ -1145,8 +1150,11 @@ impl ClientApp {
                     if this.current_session != session {
                         return;
                     }
-                    this.data_mut().pending_approvals = rows;
-                    cx.notify();
+                    // 值没变不重渲染：3s 轮询无条件调用，静置时这是每 3s 一次整窗重画
+                    if this.data().pending_approvals != rows {
+                        this.data_mut().pending_approvals = rows;
+                        cx.notify();
+                    }
                 });
             }
         })
@@ -1380,9 +1388,19 @@ impl ClientApp {
                 if this.is_stale_for(&sid) {
                     return;
                 }
-                this.data_mut().todos = todos;
-                this.data_mut().goals = goals;
-                cx.notify();
+                // 两份值都没变就不重渲染（3s 轮询无条件调用本函数，静置时这一笔
+                // 就是每 3s 一次整窗重画）。两份分开判、合起来 notify 一次。
+                let todos_changed = this.data().todos != todos;
+                let goals_changed = this.data().goals != goals;
+                if todos_changed {
+                    this.data_mut().todos = todos;
+                }
+                if goals_changed {
+                    this.data_mut().goals = goals;
+                }
+                if todos_changed || goals_changed {
+                    cx.notify();
+                }
             });
         })
         .detach();

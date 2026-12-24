@@ -981,29 +981,58 @@ impl ToolRegistry {
 
         // 协议工具（submit_result）**恒允许**：白名单是角色能力边界，
         // 不约束循环协议——否则模型会看到工具却调不动（历史 bug）。
-        let (allowed_refs, blocked_refs): (Vec<&ToolCall>, Vec<&ToolCall>) =
-            tool_calls.iter().partition(|call| {
+        let allowed_mask: Vec<bool> = tool_calls
+            .iter()
+            .map(|call| {
                 is_protocol_tool(&call.function.name)
                     || allowed.iter().any(|t| t == &call.function.name)
-            });
-        let allowed_calls: Vec<ToolCall> = allowed_refs.into_iter().cloned().collect();
+            })
+            .collect();
+        let allowed_calls: Vec<ToolCall> = tool_calls
+            .iter()
+            .zip(&allowed_mask)
+            .filter(|(_, ok)| **ok)
+            .map(|(call, _)| call.clone())
+            .collect();
 
-        let mut results = self
+        // 按**原始 tool_calls 顺序**回填：被拒调用与放行调用交错时，
+        // 「先放行结果、后拼被拒结果」会把顺序打乱——而 tool 消息必须与
+        // tool_calls 同序（`execute_parallel` 的契约也是原序回填）。
+        let mut allowed_results = self
             .execute_parallel(&allowed_calls, session_id, true)
-            .await;
-        for call in blocked_refs {
-            results.push((
-                call.id.clone(),
-                ToolExecutionOutcome {
-                    duration_ms: 0,
-                    result: Err(TianyanError::Custom(format!(
-                        "tool: 角色 {} 不允许使用工具 {}（允许：{}）",
-                        role_name.unwrap_or("?"),
-                        call.function.name,
-                        allowed.join("、")
-                    ))),
-                },
-            ));
+            .await
+            .into_iter();
+        let mut results = Vec::with_capacity(tool_calls.len());
+        for (call, allowed_here) in tool_calls.iter().zip(&allowed_mask) {
+            if *allowed_here {
+                match allowed_results.next() {
+                    Some(r) => results.push(r),
+                    // 兑底（数量理论上恒等）：绝不静默丢调用，否则本轮会少一条
+                    // tool 消息 → 下一次请求 400。
+                    None => results.push((
+                        call.id.clone(),
+                        ToolExecutionOutcome {
+                            duration_ms: 0,
+                            result: Err(TianyanError::Custom(
+                                "tool: 并行执行结果缺失（任务未返回）".to_string(),
+                            )),
+                        },
+                    )),
+                }
+            } else {
+                results.push((
+                    call.id.clone(),
+                    ToolExecutionOutcome {
+                        duration_ms: 0,
+                        result: Err(TianyanError::Custom(format!(
+                            "tool: 角色 {} 不允许使用工具 {}（允许：{}）",
+                            role_name.unwrap_or("?"),
+                            call.function.name,
+                            allowed.join("、")
+                        ))),
+                    },
+                ));
+            }
         }
         results
     }

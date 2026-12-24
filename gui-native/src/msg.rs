@@ -317,6 +317,115 @@ pub(crate) fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     reader.into_dimensions().ok()
 }
 
+/// data URL 解码 + `Image` 构造的**一次成型**结果：`Arc<Image>` + 像素尺寸。
+///
+/// `Arc` 是关键（不是随手包的）：GPUI 的 `Image` 是「格式 + 字节 + id」，
+/// `Image::from_bytes` 会把**整个字节缓冲再哈希一遍**求 id（大截图几 ms），而
+/// `img()` 吃的正是 `Arc<Image>` —— 缓存一份即可跨帧复用同一个 id，下游
+/// render-image 缓存也继续命中。
+pub(crate) struct CachedImage {
+    /// 可直接交给 `gpui_kit::img(ImageSource::Image(..))` 的图
+    pub(crate) image: std::sync::Arc<gpui_kit::Image>,
+    /// 原始像素尺寸（未知编码 → `None`，渲染侧退回 `max_w` / `max_h`）
+    pub(crate) size: Option<(u32, u32)>,
+}
+
+/// 已解码图片缓存的上限（张数）。
+///
+/// **必须有界**：data URL 是「用户贴的截图」量级（几百 KB ~ 几 MB），无界缓存会把
+/// 整段会话历史里的图片全留在内存里。24 张覆盖一屏可见图片 + 一点滚动余量。
+const IMG_CACHE_CAP: usize = 24;
+
+/// 已解码图片的有界缓存（近似 LRU：命中刷新计数值，超上限丢最小的一张）。
+#[derive(Default)]
+struct ImgCache {
+    /// 单调计数（只在「命中 / 插入」时 +1，淘汰时丢最小的那个）
+    tick: u64,
+    /// 键 = `(data URL 长度, 哈希)`；值 = `(上次使用的 tick, 解码结果)`
+    map: std::collections::HashMap<(usize, u64), (u64, std::sync::Arc<CachedImage>)>,
+}
+
+thread_local! {
+    /// 渲染只在主线程 ⇒ 用 `thread_local` 而不是加锁的全局表（渲染期不抢锁）。
+    static IMG_CACHE: std::cell::RefCell<ImgCache> = std::cell::RefCell::new(ImgCache::default());
+}
+
+/// 缓存键：`(data URL 长度, 哈希)`。
+///
+/// 不直接拿 data URL 当键：那是几百 KB 的字符串，键上再存一份等于内存翻倍。
+/// 长度参与键，顺手把「哈希相同但长度不同」的巧合挡掉。
+fn img_cache_key(src: &str) -> (usize, u64) {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    src.hash(&mut h);
+    (src.len(), h.finish())
+}
+
+/// 取一张消息图片（**带缓存**）：命中则不解码、不重新哈希。
+///
+/// 为什么必须缓存：`render_msg_body` 每帧都跑（滚动 / 流式每个增量 / 3s 轮询都会
+/// 触发整窗重渲染），有图消息一多，每帧就是 N 次 base64 全量解码 + N 次整图哈希，
+/// 用户实测「消息里有几张截图时滚动发涩」。同一 data URL 永远解出同一张图，
+/// 缓存命中后一帧只剩一次指针拷贝。
+pub(crate) fn cached_image(src: &str) -> Option<std::sync::Arc<CachedImage>> {
+    let key = img_cache_key(src);
+    // 命中：只把 tick 刷一下（近似 LRU），顺手把 Arc 拷出来
+    let hit = IMG_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let ImgCache { tick, map } = &mut *c;
+        map.get_mut(&key).map(|(last, v)| {
+            *tick += 1;
+            *last = *tick;
+            v.clone()
+        })
+    });
+    if hit.is_some() {
+        return hit;
+    }
+    // 未命中：解码（重活在借还之后做，不持任何借用）
+    let (format, bytes) = decode_data_url(src)?;
+    let size = image_dimensions(&bytes);
+    let entry = std::sync::Arc::new(CachedImage {
+        image: std::sync::Arc::new(gpui_kit::Image::from_bytes(format, bytes)),
+        size,
+    });
+    IMG_CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let ImgCache { tick, map } = &mut *c;
+        if map.len() >= IMG_CACHE_CAP {
+            // 淘汰最久未用的一张：容量只有两打，线性扫一遍比维护链表便宜
+            let victim = map
+                .iter()
+                .min_by_key(|(_, (last, _))| *last)
+                .map(|(k, _)| *k);
+            if let Some(k) = victim {
+                map.remove(&k);
+            }
+        }
+        *tick += 1;
+        map.insert(key, (*tick, entry.clone()));
+    });
+    Some(entry)
+}
+
+/// 消息尺寸表的键：`(seq, role 桶)`。
+///
+/// **为什么不是裸 `seq`**：本地占位消息（刚发出、还没落库的 user，以及正在流式的
+/// assistant）`seq` 都是 0（见 `MsgRow::seq` 的约定），两个占位行于是共用一个键 ——
+/// 助手那条长回复测出来的高度被记到用户气泡头上，用户气泡直接撑成一整屏空白。
+/// 加上 role 桶后二者不再相撞；`seq > 0` 的历史消息本来就唯一，分桶不改变它。
+pub(crate) type MsgHeightKey = (i64, u8);
+
+/// 一条消息在尺寸表里的键（口径见 [`MsgHeightKey`]）。
+pub(crate) fn msg_height_key(m: &MsgRow) -> MsgHeightKey {
+    let bucket = match m.role.as_str() {
+        "user" => 0u8,
+        "assistant" => 1u8,
+        _ => 2u8,
+    };
+    (m.seq, bucket)
+}
+
 /// 只拼 `text` 段（**不含**思考与工具）——`MsgRow.text` 的取值口径。
 ///
 /// 历史教训（务必别改回去）：这里曾经是「把 segments 全拍平成一段可读文本」，
@@ -1796,18 +1905,19 @@ pub(crate) fn render_msg_body(
                 if !msg.images.is_empty() {
                     let mut imgs = div().flex().flex_row().flex_wrap().gap_2();
                     for (k, src) in msg.images.iter().enumerate() {
-                        let Some((format, bytes)) = decode_data_url(src) else {
+                        // 解码 + `from_bytes` 走**跨帧缓存**（见 [`cached_image`]）：
+                        // 这条路径每帧都跑，逐帧重解会把滚动拖涩。
+                        let Some(cached) = cached_image(src) else {
                             continue;
                         };
-                        // 尺寸必须在 `from_bytes` **之前**读：它把 bytes move 走
                         // 显式等比尺寸（见 `fit_image_size` 的注释：只给
                         // `max_w`+`max_h` 会被 GPUI 钳成正方框，上下留白）。
                         // 宽度上限取气泡内宽（气泡 640 − `px_4` 两侧 32 = 608），
                         // 高度上限 240 对齐 vite 的 `max-h-[240px]`。
-                        let sized = image_dimensions(&bytes).map(|(w, h)| {
+                        let sized = cached.size.map(|(w, h)| {
                             fit_image_size_locked_h(w, h, BUBBLE_IMG_MAX_W, BUBBLE_IMG_LOCK_H)
                         });
-                        let arc = std::sync::Arc::new(gpui_kit::Image::from_bytes(format, bytes));
+                        let arc = cached.image.clone();
                         // 点击放大（对齐 vite `ZoomableImage`）：把 Arc 交给
                         // ClientApp，根层渲染全屏遮罩 + 大图
                         let app_for_img = app.clone();
@@ -2339,6 +2449,81 @@ mod image_layout_tests {
             .expect("编码 PNG");
         assert_eq!(image_dimensions(&buf), Some((2, 3)));
         assert_eq!(image_dimensions(b"not an image"), None);
+    }
+}
+
+#[cfg(test)]
+mod image_cache_tests {
+    //! 「消息图片解码结果跨帧复用」与「尺寸表键不撞车」的回归。
+    //!
+    //! 为什么用单测：缓存命中与否在界面上只是「滚动顺不顺」，没法稳定断言；
+    //! 而「同一 `Arc`」是纯函数可判的 —— 重新解码必然造新对象。尺寸表键同理：
+    //! 撞键的症状是「用户气泡莫名拉成一整屏空白」，靠人眼复现太贵。
+    //! ⚠️ 不写 `use super::*`（bin crate 根是 main.rs，glob 会撞 recursion_limit）。
+    use crate::msg::{bytes_to_data_url, cached_image, msg_height_key};
+    use crate::types::MsgRow;
+
+    /// 2×3 红点 PNG 的 data URL（喂给解码入口的最小真实输入）。
+    fn tiny_png_data_url() -> String {
+        let img = image::RgbaImage::from_pixel(2, 3, image::Rgba([255, 0, 0, 255]));
+        let mut buf = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut buf), image::ImageFormat::Png)
+            .expect("编码 PNG");
+        bytes_to_data_url("image/png", &buf).expect("拼 data URL")
+    }
+
+    /// 同一个 data URL 取两次必须是**同一个 `Arc`**：只有缓存命中才可能
+    /// （重新解码 + 重新哈希必然造新对象）—— 「每帧重解 base64」这条被钉住。
+    #[test]
+    fn same_src_reuses_one_decoded_image() {
+        let src = tiny_png_data_url();
+        let a = cached_image(&src).expect("必须解得出来");
+        let b = cached_image(&src).expect("必须解得出来");
+        assert!(
+            std::sync::Arc::ptr_eq(&a, &b),
+            "同一 data URL 必须复用同一份解码结果，否则每帧都在重解 base64"
+        );
+        assert_eq!(
+            a.size,
+            Some((2, 3)),
+            "像素尺寸也要一起缓存（省掉重开 ImageReader）"
+        );
+    }
+
+    /// 解不出来的输入返回 `None`（不得把脏结果写进缓存）。
+    #[test]
+    fn bad_src_yields_none() {
+        assert!(cached_image("data:image/png;base64,!!!not-base64!!!").is_none());
+        assert!(cached_image("http://example.com/a.png").is_none());
+    }
+
+    /// 占位消息（`seq == 0`）的 user / assistant 两行**不能**共用尺寸键 ——
+    /// 否则刚发出的用户气泡套用助手长回复的高度，被撑成一整屏空白。
+    #[test]
+    fn placeholder_rows_do_not_share_height_key() {
+        let mk = |role: &str| MsgRow {
+            id: String::new(),
+            seq: 0,
+            role: role.to_string(),
+            text: "x".to_string().into(),
+            segs: Vec::new(),
+            tool_calls: Vec::new(),
+            compression: false,
+            usage: None,
+            images: Vec::new(),
+            ts: None,
+        };
+        assert_ne!(
+            msg_height_key(&mk("user")),
+            msg_height_key(&mk("assistant")),
+            "seq==0 的占位行必须按 role 分键，否则用户气泡拿到助手的高度"
+        );
+        // 有 seq 的历史消息：键由 seq 唯一确定，同 role 不同 seq 不相等
+        let mut a = mk("assistant");
+        a.seq = 7;
+        let mut b = mk("assistant");
+        b.seq = 8;
+        assert_ne!(msg_height_key(&a), msg_height_key(&b));
     }
 }
 

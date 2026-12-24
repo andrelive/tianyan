@@ -60,6 +60,13 @@ fn relations_cache() -> &'static RwLock<Vec<RelationDef>> {
     CACHE.get_or_init(|| RwLock::new(Vec::new()))
 }
 
+/// 动态本体「读 → 改 → 写」的进程级串行化锁。
+///
+/// 为什么需要（审查）：`learn_*` 是 `read VFS → parse → 合并 → write VFS → 刷缓存`，
+/// 全程跳 await 点且无互斥——两个学习者（启动归并 + 演化任务）交叠时后写者盖掉前者的
+/// 新增。只包 `learn_*` 的短临界区；同步解析路径（`resolve_relation`）不取这把锁。
+static ONTOLOGY_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// 动态关系 id 是否合法：小写字母开头，其后只含小写字母 / 数字 / 下划线，长度 ≤ 40。
 pub fn is_valid_relation_id(id: &str) -> bool {
     let mut chars = id.chars();
@@ -162,13 +169,17 @@ fn parse_aliases(content: &str) -> HashMap<String, String> {
             continue;
         }
         let target = id.trim();
-        if relation_by_id(target).is_some() {
+        // 校验只卡「形状合法性」：不能用 `relation_by_id`——动态关系缓存可能尚未
+        // 加载（重启后 `reload_ontology` 之前、或演化/测试路径直接调本函数时），
+        // 那样所有指向动态关系的存量别名都会被判未知而在写回时**永久删除**。
+        // 真正解析时 `resolve_relation` 仍会经 `relation_by_id` 校验目标存在。
+        if MemoryRelation::from_id(target).is_some() || is_valid_relation_id(target) {
             out.insert(key.to_string(), target.to_string());
         } else {
             tracing::warn!(
                 alias = %key,
                 relation = %target,
-                "memory: 动态别名的目标不是已知关系 id，跳过"
+                "memory: 动态别名的目标不是合法关系 id，跳过"
             );
         }
     }
@@ -268,6 +279,8 @@ pub async fn learn_relation_aliases(
     vfs: &Arc<dyn VirtualFileSystem>,
     merges: &[(String, String)],
 ) -> Result<usize> {
+    // 串行化读改写（见 ONTOLOGY_WRITE_LOCK）：并发学习者不得互相覆盖。
+    let _guard = ONTOLOGY_WRITE_LOCK.lock().await;
     let uri = aliases_uri();
     let mut map = match vfs.read_content(&uri, ContentLevel::Detail).await {
         Ok(c) => parse_aliases(&c),
@@ -321,6 +334,7 @@ pub async fn learn_relations(
     vfs: &Arc<dyn VirtualFileSystem>,
     defs: &[RelationDef],
 ) -> Result<usize> {
+    let _guard = ONTOLOGY_WRITE_LOCK.lock().await;
     let uri = relations_uri();
     let mut cur = match vfs.read_content(&uri, ContentLevel::Detail).await {
         Ok(c) => parse_relations(&c),
@@ -382,6 +396,26 @@ mod tests {
 
     fn id_of(raw: &str) -> Option<String> {
         resolve_relation(raw).map(|r| r.id)
+    }
+
+    /// 审查回归：动态关系缓存未加载时解析别名，不得把指向动态关系的存量别名丢掉。
+    ///
+    /// 判别力：旧 `parse_aliases` 用 `relation_by_id` 校验目标——缓存为空时（重启后
+    /// `reload_ontology` 之前）会把 `pain_point` 这类动态目标的别名滤掉，写回即永久删。
+    #[test]
+    fn test_parse_aliases_keeps_dynamic_target_when_relations_cache_empty() {
+        let _g = lock();
+        clear_dynamic_ontology();
+        let map = parse_aliases(r#"{"痛点描述":"pain_point","要求":"constraint"}"#);
+        assert_eq!(
+            map.get("痛点描述").map(String::as_str),
+            Some("pain_point"),
+            "动态关系缓存未加载时也不得丢掉形状合法的目标"
+        );
+        assert_eq!(map.get("要求").map(String::as_str), Some("constraint"));
+        // 形状非法（大写/空格）才丢
+        let bad = parse_aliases(r#"{"x":"Not Valid!"}"#);
+        assert!(bad.is_empty(), "{bad:?}");
     }
 
     #[tokio::test]

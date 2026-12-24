@@ -1,6 +1,9 @@
 # HTTP API 端点
 
-天演本地服务的完整 REST API 端点列表（从 README 迁移，2026-10-16；2026-11 与代码路由逐条比对，补 `provider-presets`）。
+天演本地服务的完整 REST API 端点列表（从 README 迁移，2026-10-16；2026-11 与代码路由逐条比对，补 `provider-presets`；
+**2026-12-24 与 `server/src/api/**/routes.rs` + `server/src/scheduled_tasks/routes.rs` 再对账**：
+删 `sessions/{id}/messages/redo`（重做子系统已移除）与 `tasks/stream`，补
+`sessions/{id}/archive`、`sessions/{id}/model`、`scheduler/tasks/{id}/run`、`skills/{id}/file`、`config/executor`）。
 
 全部业务接口挂载于 `/api/v1` 前缀下；服务默认监听 `127.0.0.1:3000`
 （`TIANYAN_PORT` 可覆盖端口；独立启动不解析 CLI 参数）。
@@ -16,9 +19,10 @@
 | `/api/v1/sessions/{id}` | GET / DELETE | 获取 / 删除会话 |
 | `/api/v1/sessions/{id}/messages` | GET | 会话消息列表 |
 | `/api/v1/sessions/{id}/messages/delete` | POST | 删除指定消息 |
-| `/api/v1/sessions/{id}/messages/redo` | POST | 重做指定消息 |
+| `/api/v1/sessions/{id}/archive` | POST / DELETE | 归档会话 / 取消归档（ADR-061；同一资源路径的两种状态变更） |
 | `/api/v1/sessions/{id}/title` | POST | 更新会话标题 |
 | `/api/v1/sessions/{id}/workspace` | PUT | 更新会话工作目录 |
+| `/api/v1/sessions/{id}/model` | GET / PUT | 读取 / 更新会话模型选择 |
 | `/api/v1/sessions/{id}/compress` | POST | 手动压缩会话（压缩点同步刷新 learned rules） |
 | `/api/v1/knowledge/ingest` | POST | 文档导入（multipart） |
 | `/api/v1/knowledge/search` | GET | 知识搜索 |
@@ -44,11 +48,13 @@
 | `/api/v1/skills` | GET | 技能列表 |
 | `/api/v1/skills/stats` | GET | 技能使用统计 |
 | `/api/v1/skills/{id}` | GET | 技能详情 |
+| `/api/v1/skills/{id}` | DELETE | 删除技能 |
+| `/api/v1/skills/{id}/file` | GET | 读取技能包附件文件 |
 | `/api/v1/skills/{id}/execute` | POST | 读取技能文档（方法论文档，无执行语义） |
 | `/api/v1/tasks` | GET | 后台任务列表（delegate_to_agent background 任务） |
-| `/api/v1/tasks/stream` | GET | 后台任务流（兼容入口；推荐用 `GET /events`） |
 | `/api/v1/tasks/{id}/cancel` | POST | 取消后台任务（终态幂等；不存在 404） |
 | `/api/v1/tasks/{id}/log` | GET | 后台任务命令输出日志 |
+| `/api/v1/scheduler/tasks/{id}/run` | POST | 立即执行一次内置定时任务（运维入口，不必等调度窗口） |
 | `/api/v1/todos` | GET / POST | 会话待办清单（列表 / 创建） |
 | `/api/v1/todos/{id}` | PATCH / DELETE | 更新 / 删除待办 |
 | `/api/v1/goals` | GET / POST | 会话目标（列表 / 创建） |
@@ -68,6 +74,7 @@
 | `/api/v1/workspace/apply-edit` | POST | 工作区编辑应用（内容匹配 old/new） |
 | `/api/v1/config` | GET / PUT | 读取 / 更新配置（PUT 持久化写入 tianyan.toml） |
 | `/api/v1/config/status` | GET | 配置状态 |
+| `/api/v1/config/executor` | GET | 命令执行底层的事实（当前 shell spec：可执行文件 + 提示词，ADR-037） |
 | `/api/v1/config/{section}` | GET | 获取指定配置节 |
 | `/api/v1/config/models` | GET | 模型列表 |
 | `/api/v1/config/models/switch` | POST | 切换当前模型 |
@@ -82,3 +89,10 @@
 | `/api/v1/config/providers/scan` | POST | 扫描 Provider 模型（protocol: openai/ollama） |
 | `/api/v1/config/providers/add-model` | POST | 注册模型到 Provider 配置 |
 | `/api/v1/config/provider-presets` | GET | 内置 Provider 预置列表（ADR-046） |
+
+---
+
+**路由单一真相源**：`server/src/api/mod.rs::create_routes()` 的 `merge` 清单 → 各
+`server/src/api/*/routes.rs` + `server/src/scheduled_tasks/routes.rs`；
+`/health` 挂在**根 router**（`server/src/lib.rs`），不在 `/api/v1` 前缀下。
+未匹配的 `/api/v1/**` 由 `api_not_found` 回 404 JSON（不会被 SPA fallback 吞成 `index.html`）。

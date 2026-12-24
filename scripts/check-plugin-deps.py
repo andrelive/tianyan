@@ -24,6 +24,11 @@ ROOT = Path(__file__).resolve().parent.parent
 # `tianyan = { path = "../../core", package = "tianyan-core" }`，因此两个名字都要放行。
 ALLOWED_PLUGIN_DEPS = {"tianyan", "tianyan-core", "tianyan-provider-client"}
 
+# `tianyan-provider-client` 是 provider 基底，**仅**这两个 provider 插件可用
+# （其余插件不得直接依赖 provider 抽象，能力经 core 暴露）。
+PROVIDER_CLIENT_PKG = "tianyan-provider-client"
+ALLOWED_PROVIDER_CLIENT_PLUGINS = {"provider-llm", "provider-embed"}
+
 # 「能力插件」的包前缀（core / server 都不得直接依赖）
 CAPABILITY_PREFIXES = (
     "tianyan-tools-",
@@ -46,12 +51,20 @@ def main() -> int:
     manifests = sorted((ROOT / "plugins").glob("*/Cargo.toml"))
     for manifest in manifests:
         data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+        plugin_dir = manifest.parent.name
         for name, spec in data.get("dependencies", {}).items():
             pkg = package_name(name, spec)
+            if pkg == PROVIDER_CLIENT_PKG and plugin_dir in ALLOWED_PROVIDER_CLIENT_PLUGINS:
+                continue
             if pkg.startswith("tianyan-") and pkg not in ALLOWED_PLUGIN_DEPS:
                 errors.append(
                     f"{manifest.relative_to(ROOT)}: [dependencies] 不允许依赖插件 {pkg}"
                     "（插件只依赖 core；测试同构后端请放 [dev-dependencies]）"
+                )
+            elif pkg == PROVIDER_CLIENT_PKG:
+                errors.append(
+                    f"{manifest.relative_to(ROOT)}: [dependencies] 不允许依赖 {PROVIDER_CLIENT_PKG}"
+                    "（仅 provider-llm / provider-embed 可用）"
                 )
 
     core = tomllib.loads((ROOT / "core" / "Cargo.toml").read_text(encoding="utf-8"))

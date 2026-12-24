@@ -277,8 +277,16 @@ impl ClientApp {
         if hidden > 0 {
             rows.push(SessionListRow::More { hidden });
         }
+        // 行数据没变就不重渲染：本函数在 **3s 轮询 tick** 里每轮都跑（任务列表
+        // 无条件轮询，左栏角标要跨会话聚合），无条件 `notify()` 等于静置时每 3s
+        // 把整窗（含消息列那几百条）重画一遍 —— 用户看到的是「什么都没干，风扇
+        // 在转」。比较的是最终行数据（含时间文案 / 角标 / 选中态），而不是入参，
+        // 所以「会话列表变了」这类调用点不必各自判断。
+        let changed = self.session_rows != rows;
         self.session_rows = rows;
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     /// 该会话正在跑的后台任务数（`pending` / `running` 计）。

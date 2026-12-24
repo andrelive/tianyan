@@ -357,7 +357,11 @@ impl WebSearchClient {
         self.read_limited(response).await
     }
 
-    /// 内部：抓取原始响应文本（区分 HTML 与纯文本）。
+    /// 内部：抓取原始响应文本（不做 `Content-Type` 分流）。
+    ///
+    /// 历史上这里按 `Content-Type` 判过 `text/html`，但两个分支都是 `return Ok(body)`
+    /// （`extract_readable` 由 [`Self::fetch`] 无条件调用）——死代码，已删除；
+    /// 行为等价，未来若真要按类型分流（非 HTML 跳过可读性提取）在此处实现并同步改 `fetch`。
     async fn fetch_text(&self, url: &str) -> Result<String> {
         let response = self
             .http
@@ -371,19 +375,7 @@ impl WebSearchClient {
                 "tool: 请求失败 HTTP {status}"
             )));
         }
-        let content_type = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_lowercase();
-        let body = self.read_limited(response).await?;
-
-        // 非 HTML 内容（纯文本/JSON 等）直接返回
-        if !content_type.contains("text/html") && !content_type.contains("application/xhtml") {
-            return Ok(body);
-        }
-        Ok(body)
+        self.read_limited(response).await
     }
 
     /// 流式读取响应，超过上限即中止（字节上限可能切在多字节字符中间，

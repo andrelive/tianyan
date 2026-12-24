@@ -13,9 +13,6 @@ use tianyan::common::types::{ContentLevel, ContextNamespace, TianyanUri};
 use tianyan::scheduler::{TaskContext, TaskHandler, TaskResult};
 use tianyan::vfs::{ContextEntry, ABSTRACT_TOKEN_LIMIT};
 
-/// 已处理 URI 缓存的最大容量，超过后清理最旧的记录防止内存泄漏。
-const PROCESSED_CACHE_LIMIT: usize = 10000;
-
 /// 「值得抽结构」的最小正文字节数（ADR-059 补齐机制）。
 ///
 /// 与 [`ABSTRACT_TOKEN_LIMIT`] 的 token 阈值大致对齐（中文约 1.5 字节/token，
@@ -30,12 +27,6 @@ const STRUCTURE_MIN_BYTES: usize = 400;
 pub struct SummaryTask {
     /// 待处理 URI 队列。
     queue: RwLock<VecDeque<TianyanUri>>,
-    /// 已处理 URI 缓存（有容量上限，FIFO 淘汰最旧记录）。
-    processed: RwLock<std::collections::HashSet<String>>,
-    /// 已处理 URI 的插入顺序（配合 processed 实现 FIFO 淘汰，避免全量清空后重复摘要）。
-    processed_order: RwLock<VecDeque<String>>,
-    /// 已处理缓存容量上限（测试可调小）。
-    processed_cache_limit: usize,
 }
 
 impl SummaryTask {
@@ -43,24 +34,6 @@ impl SummaryTask {
     pub fn new() -> Self {
         Self {
             queue: RwLock::new(VecDeque::new()),
-            processed: RwLock::new(std::collections::HashSet::new()),
-            processed_order: RwLock::new(VecDeque::new()),
-            processed_cache_limit: PROCESSED_CACHE_LIMIT,
-        }
-    }
-
-    /// 记录已处理 URI（FIFO 淘汰：超过上限时移除最旧记录）。
-    async fn record_processed(&self, uri_str: &str) {
-        let mut processed = self.processed.write().await;
-        let mut order = self.processed_order.write().await;
-        // 仅在首次出现时记录插入顺序（重复处理不改变顺序）
-        if processed.insert(uri_str.to_string()) {
-            order.push_back(uri_str.to_string());
-        }
-        while processed.len() > self.processed_cache_limit {
-            if let Some(oldest) = order.pop_front() {
-                processed.remove(&oldest);
-            }
         }
     }
 
@@ -118,11 +91,15 @@ impl SummaryTask {
 
     /// 检查条目是否需要摘要。
     ///
-    /// 判定顺序（T0-4）：**内容更新时间戳检测优先于 processed 缓存**——
-    /// Detail 比任一摘要新说明内容被编辑过，必须重建摘要与向量；此前
-    /// 缓存短路在时间戳检测之前（条目一旦处理过即跳过），内容更新后
-    /// 摘要/向量永不刷新，直到缓存 FIFO 淘汰或进程重启。缓存只用于
-    /// “内容未变时不重复处理”（防重复 LLM 调用）。
+    /// 三条判据（缺一不可）：
+    /// 1. **缺层**（摘要或概览任一缺失）→ 必补；
+    /// 2. **内容新鲜度**（Detail 比摘要新 → 内容被编辑过）→ 必重建摘要与向量；
+    /// 3. **结构补齐**（摘要齐全、内容未变，但正文够长且无任何实体关联）→
+    ///    只补结构（ADR-059）。
+    ///
+    /// 三条都不命中 → 无需处理。全部判据都从 VFS 状态得出，不依赖进程内缓存
+    /// （旧实现还有一个 processed 缓存分支，但它的两条分支同值、对行为零影响，
+    /// 已删除）。
     async fn needs_summary(
         &self,
         ctx: &TaskContext,
@@ -142,22 +119,19 @@ impl SummaryTask {
         let has_abstract = metadata.contains_key(&ContentLevel::Abstract);
         let has_overview = metadata.contains_key(&ContentLevel::Overview);
 
-        // 缺层（摘要或概览任一缺失）→ **必须补**，不受 processed 缓存影响。
+        // 缺层（摘要或概览任一缺失）→ **必须补**。
         //
-        // 缓存记录的是「这个 URI 处理过」，但条目可能在那之后被搬移或重建：
-        // `move_entry` 逐层复制内容，源条目缺某层则目标也缺。此时缓存仍认为
-        // 已处理，缺层就永远补不上。现网代价（2026-11-11 只读验证）：13 个技能
-        // 的 `overview_content` 恒为 NULL，摘要任务跑了 189 次、`last_error` 为
-        // null，日志里却一次都没碰过它们。
-        //
-        // 判据分层：**内容完整性（缺不缺）与内容新鲜度（新不新）都不看缓存**；
-        // 缓存只用于「内容没变就别重复花钱调 LLM」。
+        // 判据只看 VFS 状态，不看「这个 URI 以前处理过没有」：条目可能在处理后被
+        // 搬移或重建（`move_entry` 逐层复制内容，源条目缺某层则目标也缺），
+        // 任何基于「已处理」的记忆都会让缺层永远补不上。现网代价（2026-11-11
+        // 只读验证）：13 个技能的 `overview_content` 恒为 NULL，摘要任务跑了 189
+        // 次、`last_error` 为 null，日志里却一次都没碰过它们。
         if !has_abstract || !has_overview {
             return Ok(true);
         }
 
         if has_abstract && has_overview {
-            // 内容被编辑（Detail 比摘要新）→ 必须重建（无视 processed 缓存）
+            // 内容被编辑（Detail 比摘要新）→ 必须重建摘要与向量
             let detail_newer_than = |level: &ContentLevel| {
                 metadata
                     .get(level)
@@ -180,18 +154,10 @@ impl SummaryTask {
             return Ok(true);
         }
 
-        // 摘要齐全且内容未变：processed 缓存防重复处理
-        let uri_str = entry.metadata.uri.to_string();
-        let is_processed = {
-            let processed = self.processed.read().await;
-            processed.contains(&uri_str)
-        };
-        if is_processed {
-            return Ok(false);
-        }
-
-        // 摘要齐全、内容未变、且本轮没处理过：无需重建（缓存只是省一次判断，
-        // 不构成「要不要补」的依据——那是上面两条的职责）。
+        // 判据全部从 VFS 状态得出（缺层 / 过期 / 无结构），此处即「无需处理」。
+        // 此前还有一个「摘要齐全且内容未变：processed 缓存防重复处理」分支，
+        // 但其 if 与 else 两条路径同值（都是 `Ok(false)`）——读缓存零行为差异，
+        // 反而让注释错误地声称「防重复 LLM 调用」。已连同缓存字段/写入方法一起删除。
         Ok(false)
     }
 
@@ -219,9 +185,10 @@ impl SummaryTask {
 
     /// 只补结构：读正文 → 一次调用抽实体 → 覆盖写（只写实体；事实层归写入者，本体 v0）。
     ///
-    /// - 短内容（< [`STRUCTURE_MIN_BYTES`]）：直接记 processed，保住「短内容零 LLM
-    ///   调用」的契约，不反复进队列；
-    /// - 抽取或写入失败：**不记 processed**，下一轮扫描会再次命中（否则条目永久无结构）。
+    /// - 短内容（< [`STRUCTURE_MIN_BYTES`]）：直接返回，保住「短内容零 LLM
+    ///   调用」的契约（`needs_summary` 对短内容恒返回 false，不会反复进队列）；
+    /// - 抽取或写入失败：**不记任何状态**，下一轮扫描会再次命中（否则条目
+    ///   永久无结构）。
     async fn fill_structure_only(
         &self,
         ctx: &TaskContext,
@@ -229,7 +196,6 @@ impl SummaryTask {
     ) -> tianyan::common::error::Result<()> {
         let detail_content = ctx.vfs.read_content(uri, ContentLevel::Detail).await?;
         if detail_content.len() < STRUCTURE_MIN_BYTES {
-            self.record_processed(uri.as_str()).await;
             return Ok(());
         }
         match ctx
@@ -246,7 +212,6 @@ impl SummaryTask {
                     tracing::warn!(uri = %uri, error = %e, "结构补齐写入失败，下轮重试");
                     return Ok(());
                 }
-                self.record_processed(uri.as_str()).await;
                 tracing::info!("结构补齐完成：{}", uri);
                 Ok(())
             }
@@ -330,18 +295,16 @@ impl SummaryTask {
         ctx.vfs.write_abstract(uri, &abstract_content).await?;
         ctx.vfs.write_overview(uri, &overview_content).await?;
 
-        // 结构写入（提交点之后）：实体是派生索引，失败不回滚摘要——但**不记
-        // processed**，让下一轮扫描命中「摘要齐全 + 无结构」并走只补结构分支重试。
-        // 只写实体，不写 facts（事实层归写入者：remember / 演化任务，本体 v0）。
+        // 结构写入（提交点之后）：实体是派生索引，失败不回滚摘要——但不写
+        // 任何「已完成」标记，让下一轮扫描命中「摘要齐全 + 无结构」并走只补
+        // 结构分支重试。只写实体，不写 facts（事实层归写入者：remember /
+        // 演化任务，本体 v0）。
         if let Some(s) = structured {
             if let Err(e) = ctx.vfs.replace_entities(uri.as_str(), &s.entities).await {
                 tracing::warn!(uri = %uri, error = %e, "结构写入失败（摘要已落库，下轮补结构）");
                 return Ok(());
             }
         }
-
-        // 标记为已处理（带容量限制，FIFO 淘汰最旧记录）
-        self.record_processed(uri.as_str()).await;
 
         tracing::info!("摘要生成完成：{}", uri);
         Ok(())
@@ -469,37 +432,6 @@ mod tests {
     fn test_summary_task_default() {
         let task: SummaryTask = Default::default();
         assert_eq!(task.name(), "summary_generation");
-    }
-
-    #[tokio::test]
-    async fn test_processed_cache_fifo_eviction() {
-        // 容量超限时淘汰最旧记录，而非全量清空（避免已摘要条目被重复处理）
-        let mut task = SummaryTask::new();
-        task.processed_cache_limit = 3;
-        for i in 0..5 {
-            task.record_processed(&format!("uri-{}", i)).await;
-        }
-        let processed = task.processed.read().await;
-        assert_eq!(processed.len(), 3);
-        assert!(!processed.contains("uri-0"));
-        assert!(!processed.contains("uri-1"));
-        assert!(processed.contains("uri-2"));
-        assert!(processed.contains("uri-3"));
-        assert!(processed.contains("uri-4"));
-    }
-
-    #[tokio::test]
-    async fn test_processed_cache_duplicate_keeps_original_order() {
-        let mut task = SummaryTask::new();
-        task.processed_cache_limit = 2;
-        task.record_processed("a").await;
-        task.record_processed("b").await;
-        task.record_processed("a").await; // 重复处理不改变插入顺序
-        task.record_processed("c").await; // 淘汰最旧的 a，b 保留
-        let processed = task.processed.read().await;
-        assert!(processed.contains("b"));
-        assert!(processed.contains("c"));
-        assert!(!processed.contains("a"));
     }
 
     // ── 短内容 / 长内容分支（CJK 字节 vs token 回归） ─────────────
@@ -734,16 +666,14 @@ mod tests {
         );
     }
 
-    // ── 缺层补全 vs processed 缓存（缺层必须补，缓存只管不重复花钱） ──
+    // ── 缺层补全 vs 内容更新（判据全部从 VFS 状态得出，不靠进程内缓存） ──
 
-    /// 缺 overview 的条目**即使已在 processed 缓存里也必须进 missing**。
+    /// 缺 overview 的条目必须进 missing（否则缺层永远补不上）。
     ///
-    /// 判别力：把 `if !has_abstract || !has_overview { return Ok(true) }` 挪回
-    /// `is_processed` 短路之后，本用例立刻变红。现网代价：13 个技能的
-    /// `overview_content` 恒为 NULL——摘要任务跑了 189 次、`last_error` 为 null，
-    /// 日志里却一次没碰过它们（缓存认为「处理过」，缺层就永远补不上）。
+    /// 现网代价（背景）：13 个技能的 `overview_content` 恒为 NULL——摘要任务跑了
+    /// 189 次、`last_error` 为 null，日志里却一次没碰过它们。
     #[tokio::test]
-    async fn test_missing_overview_scanned_despite_processed_cache() {
+    async fn test_missing_overview_is_scanned() {
         let vfs = Arc::new(MockVfs::new());
         let root = TianyanUri::new(ContextNamespace::Memory, vec![]);
         let cases = root.append("cases");
@@ -755,19 +685,19 @@ mod tests {
         vfs.add_content_metadata(&entry_uri, ContentLevel::Abstract);
 
         let ctx = make_context(vfs.clone(), MockChatService::new());
-        let task = SummaryTask::new();
-        task.record_processed(entry_uri.as_str()).await;
-
-        let missing = task.scan_missing_summaries(&ctx).await.unwrap();
+        let missing = SummaryTask::new()
+            .scan_missing_summaries(&ctx)
+            .await
+            .unwrap();
         assert!(
             missing.iter().any(|u| u.as_str() == entry_uri.as_str()),
-            "缺 overview 的条目在缓存里也必须进 missing，否则缺层永远补不上：{missing:?}"
+            "缺 overview 的条目必须进 missing，否则缺层永远补不上：{missing:?}"
         );
     }
 
-    /// 摘要齐全且内容未变的条目，在缓存里就不再重扫（避免重复烧 LLM 调用）。
+    /// 摘要齐全且内容未变的条目不进 missing（避免重复烧 LLM 调用）。
     #[tokio::test]
-    async fn test_complete_entry_in_cache_is_not_rescanned() {
+    async fn test_complete_entry_not_rescanned() {
         let vfs = Arc::new(MockVfs::new());
         let root = TianyanUri::new(ContextNamespace::Memory, vec![]);
         let cases = root.append("cases");
@@ -779,13 +709,13 @@ mod tests {
         vfs.add_content_metadata(&entry_uri, ContentLevel::Overview);
 
         let ctx = make_context(vfs.clone(), MockChatService::new());
-        let task = SummaryTask::new();
-        task.record_processed(entry_uri.as_str()).await;
-
-        let missing = task.scan_missing_summaries(&ctx).await.unwrap();
+        let missing = SummaryTask::new()
+            .scan_missing_summaries(&ctx)
+            .await
+            .unwrap();
         assert!(
             missing.iter().all(|u| u.as_str() != entry_uri.as_str()),
-            "摘要齐全且已处理过的条目不该重扫（每重扫一次就烧一次 LLM）：{missing:?}"
+            "摘要齐全且内容未变的条目不该重扫（每重扫一次就烧一次 LLM）：{missing:?}"
         );
     }
 
@@ -832,9 +762,9 @@ mod tests {
     /// T0-4 主回归：内容更新（Detail 比摘要新）必须触发摘要/向量重建——
     /// 修复前 `processed` 缓存短路在时间戳检测之前：条目一旦处理过，即使
     /// 内容被编辑也不会重新摘要（摘要与向量长期陈旧，直到缓存 FIFO 淘汰
-    /// 或进程重启）。
+    /// 或进程重启）。缓存分支已删，判据只剩 VFS 状态（缺层 / 过期 / 无结构）。
     #[tokio::test]
-    async fn test_content_update_rebuilds_despite_processed_cache() {
+    async fn test_content_update_rebuilds_summary() {
         let vfs = Arc::new(MockVfs::new());
         let root = TianyanUri::new(ContextNamespace::Memory, vec![]);
         let cases = root.append("cases");
@@ -850,15 +780,15 @@ mod tests {
         vfs.add_content_metadata_with_updated_at(&uri, ContentLevel::Detail, edited_time);
 
         let ctx = make_context(vfs.clone(), MockChatService::new());
-        let task = SummaryTask::new();
-        // 模拟该条目此前已处理（缓存命中）
-        task.record_processed(uri.as_str()).await;
 
-        let missing = task.scan_missing_summaries(&ctx).await.unwrap();
+        let missing = SummaryTask::new()
+            .scan_missing_summaries(&ctx)
+            .await
+            .unwrap();
 
         assert!(
             missing.iter().any(|u| u.as_str() == uri.as_str()),
-            "内容更新后必须重新摘要（不得被 processed 缓存短路）：{missing:?}"
+            "内容更新后必须重新摘要（判据不得被任何进程内缓存短路）：{missing:?}"
         );
     }
 

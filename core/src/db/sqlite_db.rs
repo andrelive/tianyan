@@ -327,10 +327,22 @@ const MIGRATIONS: &[(u32, &str)] = &[
     ),
     (4, "ALTER TABLE vfs_facts ADD COLUMN superseded_by INTEGER"),
     // 值级唯一（含 `source_uri`）：同一出处重复抽取同一事实时覆盖写而不是叠加。
-    // 建索引前核对过存量：实测 2223 行里 0 组重复，可安全创建。
+    //
+    // 建索引前**先按 (confidence 高, id 小) 去重**：旧注释靠「实测 2223 行里 0 组重复」
+    // 这一一次性取样；存量若真有重复（v5 之前的 `put` 不依赖该索引去重），
+    // `CREATE UNIQUE INDEX` 报 `UNIQUE constraint failed` → 迁移返回 Err → **服务起不来**
+    //（且没有修复工具）。去重口径与 `memory/entity.rs::normalize_fact_subjects` 一致。
     (
         5,
-        "CREATE UNIQUE INDEX IF NOT EXISTS uq_facts_value \
+        "DELETE FROM vfs_facts WHERE id IN ( \
+             SELECT id FROM ( \
+                 SELECT id, ROW_NUMBER() OVER ( \
+                     PARTITION BY subject, predicate, object, source_uri \
+                     ORDER BY confidence DESC, id ASC \
+                 ) AS rn FROM vfs_facts \
+             ) WHERE rn > 1 \
+         ); \
+         CREATE UNIQUE INDEX IF NOT EXISTS uq_facts_value \
          ON vfs_facts(subject, predicate, object, source_uri)",
     ),
     // 同主题单活值的查询入口（`put` 的状态机与 I1 验收都走这条索引）。
@@ -928,6 +940,52 @@ mod lock_tests {
                 .unwrap();
             assert_eq!(count, 1);
         }
+    }
+
+    /// 回归：v5 建 `uq_facts_value` 前存量有重复事实时，旧实现 `CREATE UNIQUE INDEX`
+    /// 报 `UNIQUE constraint failed` → 迁移返回 Err → 服务起不来（且无修复工具）。
+    /// 现在 v5 先按 (confidence 高, id 小) 去重再建索引。
+    #[tokio::test]
+    async fn test_migration_v5_dedupes_duplicate_facts_before_unique_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("legacy-dup-facts.db");
+        let db = SqliteDb::open(db_path).unwrap();
+        db.init_all_schemas().await.expect("先建全库");
+        {
+            let conn = db.lock().await;
+            // 回到 v4 状态：删索引 + 抹掉 >=5 的迁移记录，再塞两条同键重复事实。
+            conn.execute_batch(
+                "DROP INDEX IF EXISTS uq_facts_value;
+                 DELETE FROM schema_migrations WHERE version >= 5;
+                 INSERT INTO vfs_facts(subject, predicate, object, source_uri, confidence) VALUES
+                   ('用户', 'preference', '简洁表格', 'tianyan://memory/facts/a', 0.9),
+                   ('用户', 'preference', '简洁表格', 'tianyan://memory/facts/a', 0.4);",
+            )
+            .unwrap();
+        }
+        db.init_all_schemas()
+            .await
+            .expect("v5 应先清重复再建唯一索引（不得因 UNIQUE constraint failed 起不来）");
+        let conn = db.lock().await;
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM vfs_facts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "重复事实应收敛为一行");
+        let conf: f64 = conn
+            .query_row("SELECT confidence FROM vfs_facts", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            (conf - 0.9).abs() < 1e-6,
+            "应保留 confidence 更高的那行，实际 {conf}"
+        );
+        let idx: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'uq_facts_value'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(idx, 1, "去重后 uq_facts_value 必须建成");
     }
 
     /// 回归（U5）：旧库 background_tasks 表无 working_directory 列时，

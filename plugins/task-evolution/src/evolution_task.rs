@@ -54,8 +54,11 @@ const INVENTORY_CURSOR_STATE: &str = "inventory_cursor";
 const TOOL_HEALTH_LIMIT: usize = 15;
 /// 工具健康度材料：判定「失败率偏高」的最小调用次数——低于此不构成证据（证据门控）。
 const TOOL_HEALTH_MIN_CALLS: u64 = 10;
-/// 工具健康度材料：失败率低于此值不标「须处置」（工具失败有偶发性，20% 以下先不动）。
-const TOOL_HEALTH_BAD_RATE: f64 = 0.80;
+/// 工具健康度材料：**成功率下限**（低于此值才标「失败率偏高，须处置」）。
+///
+/// 即容忍最多 20% 的失败——工具失败有偶发性，失败率 20% 以下先不动。
+/// （原名 `TOOL_HEALTH_BAD_RATE` 与判据方向相反，易误读为「失败率阈值」。）
+const TOOL_HEALTH_SUCCESS_FLOOR: f64 = 0.80;
 
 /// 上期回看的条目上限（材料是给人读的，不是全量导出）。
 const REVIEW_LIMIT: usize = 20;
@@ -636,7 +639,7 @@ impl EvolutionTask {
     async fn read_watermark(&self, ctx: &TaskContext) -> (Option<String>, Option<String>) {
         match ctx.task_state.read("evolution").await {
             Ok(Some(prev)) => {
-                let first_line = prev.lines().next().unwrap_or("").to_string();
+                let first_line = Self::watermark_summary_line(&prev);
                 let ts_line = prev
                     .lines()
                     .find(|l| l.starts_with("- 时间:"))
@@ -649,6 +652,47 @@ impl EvolutionTask {
                 (None, None)
             }
         }
+    }
+
+    /// 从水位线文本里取「上次周期的摘要行」（报告 `- 上次周期:` 用）。
+    ///
+    /// 水位线由本模块写成 `# 演化周期摘要` 标题 + 若干 `- 键: 值` 行，因此原先的
+    /// `lines().next()` 永远只拿到标题行——「上次周期」恒等于「# 演化周期摘要」。
+    /// 口径：优先 `- 综述摘要:` 那一行（含其续行，遇到下一个 `- 键:` / 标题即止），
+    /// 否则退化为首个非空、非标题（`#`）行；都没有则空串。全程 `Option` 处理，无 `unwrap`。
+    fn watermark_summary_line(watermark: &str) -> String {
+        let mut lines = watermark
+            .lines()
+            .map(str::trim)
+            .skip_while(|l| !l.starts_with("- 综述摘要:"));
+        if let Some(first) = lines.next() {
+            let mut parts: Vec<&str> = Vec::new();
+            if let Some(rest) = first.strip_prefix("- 综述摘要:") {
+                let rest = rest.trim();
+                if !rest.is_empty() {
+                    parts.push(rest);
+                }
+            }
+            for line in lines {
+                if line.is_empty()
+                    || line.starts_with('#')
+                    || (line.starts_with("- ") && line.contains(':'))
+                {
+                    break;
+                }
+                parts.push(line);
+            }
+            let joined = parts.join(" ");
+            if !joined.is_empty() {
+                return joined;
+            }
+        }
+        watermark
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("- 时间:"))
+            .unwrap_or("")
+            .to_string()
     }
 
     /// 读取待删清单（不存在 / 解析失败 → 空清单；不阻塞本期演化）。
@@ -818,12 +862,12 @@ impl EvolutionTask {
         let mut out = String::new();
         for s in stats.iter().take(TOOL_HEALTH_LIMIT) {
             let failures = s.total.saturating_sub(s.successes);
-            let flag = if s.total >= TOOL_HEALTH_MIN_CALLS && s.success_rate < TOOL_HEALTH_BAD_RATE
-            {
-                "　← 失败率偏高，须处置"
-            } else {
-                ""
-            };
+            let flag =
+                if s.total >= TOOL_HEALTH_MIN_CALLS && s.success_rate < TOOL_HEALTH_SUCCESS_FLOOR {
+                    "　← 失败率偏高，须处置"
+                } else {
+                    ""
+                };
             out.push_str(&format!(
                 "- {}: {} 次 / 失败 {}（{:.1}%）{flag}\n",
                 s.tool_name,
@@ -1830,10 +1874,15 @@ impl EvolutionTask {
             outcome.revived
         ));
         if let Some(prev) = last_summary {
-            md.push_str(&format!(
-                "- 上次周期: {}\n",
-                prev.lines().next().unwrap_or("")
-            ));
+            // `last_summary` 取自 [`Self::watermark_summary_line`]：已是单行摘要
+            // （不再是水位线的标题行）；空摘要给占位，避免出现空的「- 上次周期: 」。
+            let prev = prev.trim();
+            let prev = if prev.is_empty() {
+                "（上期无摘要）"
+            } else {
+                prev
+            };
+            md.push_str(&format!("- 上次周期: {prev}\n"));
         }
         // 重整段（ADR-063）：库的规模与重复在这里可见。没有这一段，规模问题就只有
         // 「条目又多了几条」这一种表现——看不到上限、候选与被截掉的数量。
@@ -4179,6 +4228,35 @@ mod tests {
         let (ms_none, label_none) = digest_since(&None);
         assert!(ms_none > 0);
         assert!(label_none.contains("72 小时"));
+    }
+
+    #[test]
+    fn test_watermark_summary_line_skips_heading() {
+        // 回归：水位线首行是 `# 演化周期摘要`，旧实现 `lines().next()` 让演化报告的
+        // 「上次周期」永远打印标题行。
+        let wm = "# 演化周期摘要\n- 时间: 2026-12-01T00:00:00+00:00\n- 应用变更: 3\n- 综述摘要: 本期新增两条记忆\n";
+        assert_eq!(
+            EvolutionTask::watermark_summary_line(wm),
+            "本期新增两条记忆"
+        );
+        // 多行综述摘要：整段取到下一个 `- 键:` 为止，单行化
+        let wm_multi = "# 演化周期摘要\n- 时间: T\n- 综述摘要: 第一句。\n第二句。\n- 应用变更: 1\n";
+        assert_eq!(
+            EvolutionTask::watermark_summary_line(wm_multi),
+            "第一句。 第二句。"
+        );
+        // 无 `- 综述摘要:` 键（旧格式）：退化为首个非空、非标题、非时间戳行
+        let wm_old = "# 演化周期摘要\n- 时间: T\n- 应用变更: 2\n";
+        assert_eq!(
+            EvolutionTask::watermark_summary_line(wm_old),
+            "- 应用变更: 2"
+        );
+        // 空文本 / 只有标题：空串，不 panic
+        assert_eq!(EvolutionTask::watermark_summary_line(""), "");
+        assert_eq!(
+            EvolutionTask::watermark_summary_line("# 演化周期摘要\n"),
+            ""
+        );
     }
 
     #[test]

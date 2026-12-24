@@ -372,6 +372,26 @@ impl ContextAssembler {
         use std::collections::{HashMap, HashSet};
 
         // Pass 1：为每个 assistant(tool_calls) 的调用认领链上第一个未被认领的结果位置
+        //
+        // 认领上界 = **下一个 assistant(tool_calls)**（或链尾）。无上界前向扫描会让
+        // 靠前的 assistant 认领很远之后那一轮同 id 的结果，把那一轮的调用反成悬空
+        //（补合成结果）→ 视图跨轮错配、且随链增长而变（掉前缀缓存）。
+        let next_call_bound: Vec<usize> = {
+            let mut bound = chain.len();
+            let mut v = vec![chain.len(); chain.len()];
+            for i in (0..chain.len()).rev() {
+                v[i] = bound;
+                if chain[i].role == MessageRole::Assistant
+                    && chain[i]
+                        .parts
+                        .iter()
+                        .any(|p| matches!(p, Part::ToolCall { .. }))
+                {
+                    bound = i;
+                }
+            }
+            v
+        };
         let mut claimed: HashSet<usize> = HashSet::new();
         let mut plan: HashMap<usize, Vec<(String, Option<usize>)>> = HashMap::new();
         for (i, sm) in chain.iter().enumerate() {
@@ -389,9 +409,10 @@ impl ContextAssembler {
             if calls.is_empty() {
                 continue;
             }
+            let end = next_call_bound.get(i).copied().unwrap_or(chain.len());
             let mut entries = Vec::with_capacity(calls.len());
             for call_id in calls {
-                let pos = (i + 1..chain.len())
+                let pos = (i + 1..end)
                     .find(|&j| !claimed.contains(&j) && is_tool_result_of(&chain[j], &call_id));
                 if let Some(j) = pos {
                     claimed.insert(j);

@@ -19,9 +19,17 @@ Rust 下「契约 = 成本」：契约变更会穿透依赖图，改动成本随
 
 ---
 
-## 二、34 个现存 trait 的归属与分级
+## 二、37 个现存 trait 的归属与分级
 
 统计口径：`pub trait` 静态扫描（`core/src` + `server/src`，2026-10-20 / HEAD `8109428`）。
+
+> **注（2026-12-24 复核，HEAD `9c10a286`）**：标题原写「34 个」，与下表实际条目数（37 = S 14 /
+> A 11 / B 12）不符，已订正为 37；本次只做计数订正 + 下表 `EmbeddingUsageSink` 的失效路径修正，
+> **未重排编号、未重写各行的位置行号**（行号取自 2026-10-20 快照，`vfs/traits.rs`、`agent/tool_registry/pipeline.rs`、
+> `model/traits.rs`、`scheduler/task_scheduler.rs`、`vfs/backend/mod.rs` 等文件此后有改动，
+> 行号已偏移几行到数十行；引用时以符号名 grep 为准）。
+> 复核口径：`pub trait` 全仓扫描 = 36（`core/src` + `server/src`）+ 1（`plugins/policy-approval/src/workflow.rs:33`
+> 的 `ApprovalPendingNotifier`）= **37**，与本表条目一致。
 
 ### S 级 · 冻结（14 个）
 
@@ -68,11 +76,11 @@ Rust 下「契约 = 成本」：契约变更会穿透依赖图，改动成本随
 | 29 | `ApprovalPendingNotifier` | `plugins/policy-approval/src/workflow.rs:33`（随实现迁出 core，ADR-049 期 3-T1） | 审批策略插件内部 |
 | 30 | `TaskReviewer` | `core/src/executor/review.rs`（模块原名 `judge.rs`，ADR-049 期 3-T3 实现迁出后改名） | 评审策略插件内部（单消费者：子代理自审）；实现 `LlmTaskReviewer` 在 `plugins/policy-review`，装配层经 `TaskReviewerFactory` 注入 |
 | 31 | `EvolutionReviewExecutor` | `core/src/scheduler/evolution_executor.rs` | 演化任务插件的唯一外部能力（ADR-049 期 2 序 5b 已提入 core：实现 `AgentEvolutionExecutor` 在 server，经 `TaskServices.evolution_executor` 注入，若留在插件里，server 就得依赖插件，破 D2-1） |
-| 32 | `EmbeddingUsageSink` | `core/src/model/usage.rs`（ADR-049 期 2 序 6 从 `model/provider/middleware.rs` 提到 `model` 根） | 嵌入用量回传：**实现方是通道层**（`UsageLogEmbeddingSink` 写 `usage_logs`）、**消费方是插件**（`plugins/provider-embed` 的 `LoggedEmbeddingService`），契约必须住在两者之上的 core，否则通道层要 `use tianyan_provider_embed::…`（破 D2-1） |
+| 32 | `EmbeddingUsageSink` | `core/src/model/usage.rs:37`（ADR-049 期 2 序 6 随实现迁出提入 `model` 根；原 `core/src/model/provider/` 模块已随 provider 实现迁出并删除） | 嵌入用量回传：**实现方是通道层**（`UsageLogEmbeddingSink` 写 `usage_logs`）、**消费方是插件**（`plugins/provider-embed` 的 `LoggedEmbeddingService`），契约必须住在两者之上的 core，否则通道层要 `use tianyan_provider_embed::…`（破 D2-1） |
 | 33 | `ServiceDiscovery` | `core/src/model/traits.rs:73` | 适配器内部（模型列表探测） |
 | 34 | `SummaryService` | `core/src/vfs/summary/engine.rs:51` | 摘要策略插件内部 |
 | 35 | `ApprovalGate` | `core/src/executor/approval/gate.rs:44` | 审批门控 seam（**ADR-049 期 3-T1 新增**）：内核只认 `Arc<dyn ApprovalGate>`，实现在 `plugins/policy-approval`。按 B 级管理的理由：只有一个消费者面（内核的 4 个审批调用点）与一个实现（`ApprovalWorkflow`），属「插件自有的小契约」而非跨插件公共协议；方法集按**调用点证据**最小化到 4 个（`authorize` / `status` / `respond_to_approval` / `record_user_confirmation_by_fingerprint`），冻结时点（期 3 结束）再评估升不升 A 级 |
-| 36 | `ContextPort` | `core/src/context/port.rs` | 上下文工程 seam（**ADR-049 期 3-T2 新增**）：内核只认 `Arc<dyn ContextPort>`，实现在 `plugins/policy-context`（`ContextPipeline`）。按 B 级管理的理由：一个消费者面（内核 5 个调用点：`agent_core.rs` 加载注入 / 会话压缩 / 压缩点摘要提取 / 上下文预算 / **每轮尾部记忆检索**）+ 一个实现，属「插件自有的小契约」；方法集按调用点证据最小化到 5 个（ADR-062 §2.5 新增 `load_turn_memories`：尾部动态段，默认实现返回空 = 不注入该段），**没有** `run()` / `compress_if_needed()` / `compressor()` 之类无生产调用点的方法。**顺序契约 `compress_for_session` → 落库成功 → `ws.reshape_after_compression()`（ADR-035 §2）留在内核执行**，不进本 trait，插件只产出压缩结果。未装配时内核用 `NullContextPort` 兜底（`start_server*` 另有启动期硬守卫）。冻结时点（期 3 结束）再评估升不升 A 级 |
+| 36 | `ContextPort` | `core/src/context/port.rs` | 上下文工程 seam（**ADR-049 期 3-T2 新增**）：内核只认 `Arc<dyn ContextPort>`，实现在 `plugins/policy-context`（`ContextPipeline`）。按 B 级管理的理由：一个消费者面（内核 5 个调用点：`agent_core.rs` 加载注入 / 会话压缩 / 压缩点摘要提取 / 上下文预算 / **每轮尾部记忆检索**）+ 一个实现，属「插件自有的小契约」；方法集按调用点证据最小化到 5 个（ADR-062 §2.5 新增 `load_turn_memories`：尾部动态段，默认实现返回空 = 不注入该段），**没有** `run()` / `compress_if_needed()` / `compressor()` 之类无生产调用点的方法。两个注入方法（`load_injectable(query, working_directory)` / `load_turn_memories(query, limit, working_directory)`）都收**同一份**会话生效工作目录判定（`WorkingDirectory` 三态），因为项目作用域重排（跨项目条目降权）只认这一个来源——尾部段曾因拿不到工作目录而没有这一步，导致「前缀滤掉的异项目条目从尾部注入」（2026-12 审查 P1，实测做天演时注入 DevScaffold 端口记忆）。**顺序契约 `compress_for_session` → 落库成功 → `ws.reshape_after_compression()`（ADR-035 §2）留在内核执行**，不进本 trait，插件只产出压缩结果。未装配时内核用 `NullContextPort` 兜底（`start_server*` 另有启动期硬守卫）。冻结时点（期 3 结束）再评估升不升 A 级 |
 | ~~37~~ | ~~`SkillReviewPort`~~ | | **已退役（ADR-049 期 4c）**：技能质量判断改由**演化智能体**依据「技能使用统计（近 30 天调用次数 / 处理异常 / 均耗时 / 最后调用）+ 用户原话材料 + 技能清单」承担；契约 `SkillReviewPort` / `SkillReview`、实现 `SkillReviewer`（`review_conversation`）与插槽 `SkillReviewFactory` 一并删除，`/api/v1/skills/stats` 的 `reviews` 字段与前端两处渲染同步下线。**编号留空不重排**（重排会牵动全表引用）。`REVIEWS_PREFIX` 常量保留在 `core/src/skills/mod.rs`（历史 `_reviews` 目录仍须排除在技能列表外）。原为 B 级（期 3-T3 新增，1 个消费者 + 1 个实现） |
 | 38 | `ConnectionProbe` | `core/src/model/assembly.rs` | 连通性探测 seam（**ADR-049 期 2 序 6 新增，期 2 唯一新增 trait**）：通道层只认 `Arc<dyn ConnectionProbe>`，实现 `ProviderConnectionProbe` 在 `plugins/provider-llm`，随 `ProviderLlmServices::probe` 由工厂产出。方法集 **1 个**（`probe(endpoint, api_key, model) -> Result<Vec<String>>`）。**为什么不给探针单开插槽**：探测用用户当场输入的 endpoint/key 造**临时**客户端，必须复用插件那套构造语义（UA 单点 / 方言解析 / 双预算超时 / 动态会话头 / 重试策略）；独立插槽会让装配层多一个必填项，或让第二个工厂复制这套语义。**错误分类不进契约**：`is_permission` / `is_not_found` / `is_timeout` → 用户文案仍是通道层的事（ADR-014 消费端）。未装配 provider 工厂时探针为 `None` → `POST /api/config/test-connection` 返回「连接测试不可用」 |
 

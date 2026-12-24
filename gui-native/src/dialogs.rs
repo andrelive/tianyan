@@ -63,6 +63,20 @@ impl ClientApp {
         self.respond_approval(request_id, "approve", Some(edited), cx);
     }
 
+    /// 关掉当前模态对话框（Esc / 点「取消」的唯一入口）。
+    ///
+    /// 收成一处而不是各按钮各写两行：对话框有两个**必须一起**清掉的字段
+    /// （`dialog` 与 `dialog_input` 实体，后者残留会让下次重命名沿用旧文本）。
+    /// Esc 关闭走同一条路，于是「按 Esc」与「点取消」不可能清出两种状态。
+    pub(crate) fn close_dialog(&mut self, cx: &mut Context<Self>) {
+        if self.dialog.is_none() && self.dialog_input.is_none() {
+            return;
+        }
+        self.dialog = None;
+        self.dialog_input = None;
+        cx.notify();
+    }
+
     /// 模态对话框覆盖层（删除确认 / 重命名）：整窗半透明遮罩 + 居中卡片。
     ///
     /// 自绘而不接组件库 `Dialog`：只有两种形态，自绘更可控（遮罩色、按钮危险色
@@ -238,11 +252,7 @@ impl ClientApp {
                         .text_sm()
                         .text_color(rgb(colors::TEXT_SECONDARY()))
                         .child("取消")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.dialog = None;
-                            this.dialog_input = None;
-                            cx.notify();
-                        })),
+                        .on_click(cx.listener(|this, _, _, cx| this.close_dialog(cx))),
                 )
                 .child(
                     div()

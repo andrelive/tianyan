@@ -74,6 +74,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **GUI 两条**：`send_draft` / `send_text` 在 busy 时返回 `Err`（不再静默成功
   并清空草稿）；客户端 HTTP client 加超时（普通 30s / 建连 5s / 上传 600s，
   SSE 只对建连+首包 15s、长连接不设总超时）。
+- **尾部动态段也走项目作用域降权**：`ContextPort::load_turn_memories` 新增
+  `working_directory: &WorkingDirectory` 入参（与 `load_injectable` 同一份判定结果）；
+  `policy-context` 尾部段复用前缀段同一 `classify_scope` / `scope_factor`（此前前缀
+  滤掉的异项目条目会从尾部注入回来）。
+- **`reminder_task` 采样**：改递归采集（此前只看 `memory/` 顶层目录 → 常空转）+
+  过滤归档/系统路径（`is_system_path`，不采已退役条目）+ 按 `updated_at` 取最新 N 条；
+  `summary_task` 的 `processed` 假门控（`if is_processed { return Ok(false) }` 后紧跟
+  `Ok(false)`）删除。
+- **GUI 性能 / 交互**：消息图片解码结果跨帧缓存（`thread_local` 有界 24 张，
+  `Arc<Image>` 复用）；消息表派生值（高度表 / 时间锚 / 产出物）按表版本缓存；3s 轮询
+  值未变不再 `notify()`；尺寸表键改 `(seq, role)`（占位行 `seq==0` 不再相撞）；
+  模态框支持 Esc 关闭。
+- **文档漂移**：`AGENTS.md` 插槽数（10 工厂 / 10 插槽 / 8 前缀）；`module-map.md` 补
+  `memory` 模块行、清 `executor`/`snapshot` 过期文件清单、去 `tauri/` 残留、补
+  `tools-ops` 命令清单；`data-health-check.md` 表清单（17 张）；`api-endpoints.md`
+  与 routes 对账；`contracts.md` 失效引用修正。
+- **低风险清理**：删未使用 workspace 依赖（`clap` / `cargo_metadata`）；
+  `check-plugin-deps.py` 把 `provider-client` 收窄到 `provider-llm`/`provider-embed`；
+  收起死入口 `execute_command_action(_cancellable)` 的公开导出（`pub(crate)`，不再 re-export）；
+  删 `fetch_text` 的 `content_type` 死分支；`TOOL_HEALTH_BAD_RATE` 改名
+  `TOOL_HEALTH_SUCCESS_FLOOR`；演化报告「上次周期」取摘要行而非标题行。
+- **Agent 两条**：`normalize_tool_pairs` 认领上界 = 下一个 `assistant(tool_calls)`
+  （不再跨轮错配 / 视图随链漂移）；`execute_tool_calls_with_role` 按**原始 tool_calls
+  顺序**回填（被拒与放行交错时不再乱序）。
+- **记忆本体**：`reorg` 每日变更上限覆盖合并（合并 + 归档合计 ≤ 10，截断数可见）；
+  `ontology` 读改写加进程级互斥；别名解析不再因动态关系缓存未加载而丢动态目标
+  （改形状校验）；`normalize_fact_subjects` 幂等快路径（全库已合规时不开写事务）。
+- **存储**：`move_entry_structure` 一并迁移 `vfs_entries.topic`（此前 `write_entry`
+  列清单不含 topic → 搬家后主题键丢失）；迁移 v5 在建 `uq_facts_value` 前先按
+  (confidence 高, id 小) 去重（存量重复不再导致启动失败）。
 
 ## [1.3.6] - 2026-12-23
 

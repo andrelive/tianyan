@@ -50,7 +50,6 @@ reqwest = { version = "0.12", features = ["json", "multipart", "stream"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 schemars = { version = "1.0", features = ["derive"] }
-clap = { version = "4.4", features = ["derive", "env", "string"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 config = "0.15"
@@ -119,9 +118,6 @@ similar = "3.1.2"
 
 # 压缩 / 解压
 flate2 = "1"
-
-# Cargo 元数据解析（Message::parse_stream 默认可用）
-cargo_metadata = "0.23"
 
 # 语法解析（tree-sitter）
 # 注意：runtime 需 ≥0.25 —— 最新 grammar 补丁（tree-sitter-rust 0.24.x、

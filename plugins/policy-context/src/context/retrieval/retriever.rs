@@ -44,7 +44,11 @@ pub const MIN_SEMANTIC_SCORE: f32 = 0.35;
 pub const USER_EXTRA_THRESHOLD: f32 = 0.08;
 
 /// 按命名空间取组合分门槛：只有 `User` 上浮 [`USER_EXTRA_THRESHOLD`]。
-fn threshold_for(namespace: ContextNamespace, base: f32) -> f32 {
+///
+/// 公开到 crate 内是为了让**管线侧**的项目作用域重排（`pipeline::rerank_by_project_scope`）
+/// 与这里用同一口径：重排后再判一次门槛时若忘了 `User` 的上浮，画像条目就会在
+/// 「多了作用域降权这一步」之后被变相放宽。两处各写一份常量迟早漂移。
+pub(crate) fn threshold_for(namespace: ContextNamespace, base: f32) -> f32 {
     match namespace {
         ContextNamespace::User => base + USER_EXTRA_THRESHOLD,
         _ => base,

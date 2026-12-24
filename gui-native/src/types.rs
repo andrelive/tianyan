@@ -448,7 +448,7 @@ pub(crate) struct SessionRow {
 /// （分组把全局时间线打散：实测时间线第 2 名的会话在分组列表里排第 21 名）。
 /// 与 `SessionRow`（原始会话数据）分开：一行的「是什么」由选中态、
 /// 后台任务数、是否已绑定工作区共同决定，不能从会话数据直接推出来。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum SessionListRow {
     /// 会话行
     Session {
@@ -589,7 +589,7 @@ impl Dialog {
 /// 注意 `GET /goals` 的元素是**嵌套结构**：`{ goal: {title, status, ...},
 /// progress, todo_total, todo_done }`（`server/src/api/goals/handlers.rs` 现场组装，
 /// 不是 core 的 `Goal` 平铺）。早先按平铺解析导致标题空白、进度丢失。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct GoalRow {
     pub(crate) title: String,
     pub(crate) status: String,
@@ -1323,7 +1323,7 @@ pub(crate) struct Notice {
 }
 
 /// 待审批操作（对齐 `GET /api/v1/approval/status` 的 `pending_approvals[]`）。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ApprovalRow {
     pub(crate) request_id: String,
     pub(crate) description: String,
@@ -1336,7 +1336,7 @@ pub(crate) struct ApprovalRow {
 }
 
 /// 后台任务面板的一行（对齐 Tauri 版 `AgentTasksPanel` 的展示字段）。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct TaskRow {
     /// 任务 id（`bt_xxx` 委托 / `cmd_xxx` 终端；也是子代理的**子会话 id**）
     pub(crate) id: String,

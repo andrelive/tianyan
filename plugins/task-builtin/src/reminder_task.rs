@@ -5,13 +5,16 @@
 //! 评估失败静默（下一次调度自然重试，不重试、不堆积）。
 use async_trait::async_trait;
 use std::sync::Arc;
-use tianyan::common::types::{ContentLevel, ContextNamespace, TianyanUri};
+use tianyan::common::types::{system_paths, ContentLevel, ContextNamespace, TianyanUri};
 use tianyan::model::ChatService;
 use tianyan::notification::SharedNotificationSink;
 use tianyan::scheduler::{TaskContext, TaskHandler, TaskResult};
 use tianyan::session::SessionManager;
+use tianyan::vfs::ContextEntry;
 /// 每次评估采样的记忆条目数上限。
 const MAX_MEMORY_SAMPLES: usize = 10;
+/// 记忆递归采集的深度上限（`memory/<category>/<sub>/<entry>` 足够；防失控）。
+const MAX_MEMORY_DEPTH: usize = 4;
 /// 单条记忆文本截断字符数。
 const MEMORY_SAMPLE_CHARS: usize = 200;
 /// 提醒文本注入会话时的角色消息构建（复用 SessionTaskNotifier 模式）。
@@ -72,32 +75,31 @@ impl ReminderTask {
         self.working_sets = working_sets;
         self
     }
-    /// 采样最近记忆（memory 命名空间，深度 2：类别目录 → 条目）。
+    /// 采样最近记忆（memory 命名空间**递归**采集，按 `updated_at` 取最新 N 条）。
+    ///
+    /// 历史缺陷（两面对立）：旧实现只列 `memory/` 顶层、再对每个「category」取
+    /// 其下最后一个**非目录条目**——但 `memory/` 顶层是 `facts` / `cases` /
+    /// `events` / `archive` 等**目录**，深层条目（`memory/facts/*.md`）取不到 ⇒
+    /// 采样常为空（任务空转）；一旦 `memory/archive/` 下存在文件，它反而是唯一
+    /// 的「非目录条目」⇒ 提醒素材来自**已退役条目**。
+    ///
+    /// 现口径：递归采集叶子条目，路径过滤复用 [`system_paths::is_system_path`]
+    /// （判定单一真相源，含 `memory/archive/` 软删归档与记忆运维子域）——
+    /// 已退役内容不得复活注入提醒；再按 `updated_at` 取最新
+    /// [`MAX_MEMORY_SAMPLES`] 条（旧条目对「当前值得提醒」无意义）。
     async fn sample_memories(&self, ctx: &TaskContext) -> Vec<String> {
         let root = TianyanUri::new(ContextNamespace::Memory, vec![]);
+        let mut leaves: Vec<ContextEntry> = Vec::new();
+        collect_memory_leaves(ctx, &root, 0, &mut leaves).await;
+        leaves.sort_by_key(|e| std::cmp::Reverse(e.metadata.updated_at));
+        leaves.truncate(MAX_MEMORY_SAMPLES);
+
         let mut samples = Vec::new();
-        let Ok(categories) = ctx.vfs.list(&root).await else {
-            return samples;
-        };
-        for category in categories.iter().take(MAX_MEMORY_SAMPLES) {
-            let Ok(entries) = ctx.vfs.list(category.uri()).await else {
-                continue;
-            };
-            // 每个类别取最新一条（list 返回顺序与写入顺序一致，取末尾）
-            let mut latest: Option<TianyanUri> = None;
-            for entry in entries {
-                if !entry.is_directory() {
-                    latest = Some(entry.uri().clone());
-                }
-            }
-            if let Some(uri) = latest {
-                if let Ok(content) = ctx.vfs.read_content(&uri, ContentLevel::Detail).await {
-                    let truncated: String = content.chars().take(MEMORY_SAMPLE_CHARS).collect();
-                    samples.push(format!("- {}: {}", uri, truncated));
-                }
-            }
-            if samples.len() >= MAX_MEMORY_SAMPLES {
-                break;
+        for entry in &leaves {
+            let uri = entry.uri();
+            if let Ok(content) = ctx.vfs.read_content(uri, ContentLevel::Detail).await {
+                let truncated: String = content.chars().take(MEMORY_SAMPLE_CHARS).collect();
+                samples.push(format!("- {}: {}", uri, truncated));
             }
         }
         samples
@@ -165,6 +167,35 @@ impl ReminderTask {
         .await;
     }
 }
+/// 递归采集记忆叶子条目（系统/运维/归档路径一律跳过，深度上限防失控）。
+///
+/// 过滤复用 [`system_paths::is_system_path`]（与摘要任务、语义检索同一判定
+/// 单点）：记忆运维子域（含 `memory/archive/` 软删归档）与已退役内容不得
+/// 作为提醒素材。
+async fn collect_memory_leaves(
+    ctx: &TaskContext,
+    dir: &TianyanUri,
+    depth: usize,
+    out: &mut Vec<ContextEntry>,
+) {
+    if depth > MAX_MEMORY_DEPTH {
+        return;
+    }
+    let Ok(entries) = ctx.vfs.list(dir).await else {
+        return;
+    };
+    for entry in entries {
+        if system_paths::is_system_path(entry.uri()) {
+            continue;
+        }
+        if entry.is_directory() {
+            Box::pin(collect_memory_leaves(ctx, entry.uri(), depth + 1, out)).await;
+            continue;
+        }
+        out.push(entry);
+    }
+}
+
 #[async_trait]
 impl TaskHandler for ReminderTask {
     async fn execute(&self, ctx: &TaskContext) -> TaskResult {
@@ -419,5 +450,77 @@ mod tests {
         let result = t.execute(&ctx).await;
         assert!(result.success);
         assert_eq!(calls.load(AtomicOrdering::SeqCst), 0, "禁用时跳过");
+    }
+
+    /// 回归（P2）：采样必须递归到深层条目（`memory/facts/*`），
+    /// 且不得采样已归档/运维路径（`memory/archive/*`）。
+    ///
+    /// 判别力：旧实现只列 `memory/` 顶层（全是目录）⇒ 采样为空（任务空转）；
+    /// 而 `memory/archive/` 一旦有文件，反而是它被采到（已退役条目复活）。
+    #[tokio::test]
+    async fn test_sample_memories_recursive_and_excludes_archive() {
+        let vfs = Arc::new(MockVfs::new());
+        let root = TianyanUri::new(ContextNamespace::Memory, vec![]);
+        let facts = root.append("facts");
+        let archive = root.append("archive");
+        let live = facts.append("fact-1.md");
+        let archived = archive.append("old-rule.md");
+        vfs.add_directory(&root, &facts);
+        vfs.add_directory(&root, &archive);
+        vfs.add_entry(&facts, &live);
+        vfs.add_entry(&archive, &archived);
+        vfs.set_content(
+            &live,
+            ContentLevel::Detail,
+            "用户要求每天 9 点提醒检查项目进度",
+        );
+        vfs.set_content(&archived, ContentLevel::Detail, "已退役的旧规则，不得复活");
+
+        let ctx = make_ctx(vfs);
+        let t = task(
+            Arc::new(RecordingSink {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let samples = t.sample_memories(&ctx).await;
+
+        assert!(
+            samples.iter().any(|s| s.contains("fact-1.md")),
+            "深层条目 memory/facts/* 必须被采到（旧实现采不到 ⇒ 任务空转）：{samples:?}"
+        );
+        assert!(
+            samples.iter().all(|s| !s.contains("archive")),
+            "已归档条目不得作为提醒素材（已退役内容不得复活）：{samples:?}"
+        );
+    }
+
+    /// 采样上限：深层条目多于 [`MAX_MEMORY_SAMPLES`] 时只取最新 N 条。
+    #[tokio::test]
+    async fn test_sample_memories_capped_at_max_samples() {
+        let vfs = Arc::new(MockVfs::new());
+        let root = TianyanUri::new(ContextNamespace::Memory, vec![]);
+        let facts = root.append("facts");
+        vfs.add_directory(&root, &facts);
+        for i in 0..(MAX_MEMORY_SAMPLES + 5) {
+            let uri = facts.append(&format!("f{}.md", i));
+            vfs.add_entry(&facts, &uri);
+            vfs.set_content(&uri, ContentLevel::Detail, "记忆条目内容");
+        }
+
+        let ctx = make_ctx(vfs);
+        let t = task(
+            Arc::new(RecordingSink {
+                calls: Arc::new(AtomicUsize::new(0)),
+            }),
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let samples = t.sample_memories(&ctx).await;
+
+        assert_eq!(
+            samples.len(),
+            MAX_MEMORY_SAMPLES,
+            "采样应受 MAX_MEMORY_SAMPLES 上限约束：{samples:?}"
+        );
     }
 }

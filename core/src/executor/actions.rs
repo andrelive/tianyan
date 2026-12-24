@@ -4,10 +4,12 @@ use crate::common::binary::{sniff_binary, sniff_binary_format};
 use crate::common::error::TianyanError;
 
 pub use crate::executor::command::{
-    execute_command_action, execute_command_action_cancellable, kill_all_running_children,
-    CommandEventSink, CommandManager, CommandNotifier, CommandTask, CommandTaskStatus,
-    CommandWaker,
+    kill_all_running_children, CommandEventSink, CommandManager, CommandNotifier, CommandTask,
+    CommandTaskStatus, CommandWaker,
 };
+// 非生产路径（ADR-057）：`execute_command` 走 `CommandManager::spawn_with_wait`，
+// `execute_command_action` / `execute_command_action_cancellable` 只剩
+// `executor::command` 内测试调用 → 已收窄为 `pub(crate)`，不在此再导出。
 pub use crate::executor::security::SecurityPolicy;
 
 use std::path::Path;

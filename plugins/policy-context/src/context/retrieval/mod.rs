@@ -11,6 +11,7 @@ mod retriever;
 mod types;
 
 pub use intent::{Intent, IntentAnalyzer};
+pub(crate) use retriever::threshold_for;
 pub use retriever::{min_combined_score, DualLayerRetriever, MIN_SEMANTIC_SCORE};
 pub use types::RetrievalResult;
 

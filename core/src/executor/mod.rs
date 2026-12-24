@@ -31,10 +31,15 @@ pub mod search_types;
 pub mod truncate;
 
 pub use actions::{
-    execute_command_action, execute_command_action_cancellable, execute_read_file,
-    execute_write_file, kill_all_running_children, CommandEventSink, CommandManager,
-    CommandNotifier, CommandTask, CommandTaskStatus, CommandWaker, SecurityPolicy,
+    execute_read_file, execute_write_file, kill_all_running_children, CommandEventSink,
+    CommandManager, CommandNotifier, CommandTask, CommandTaskStatus, CommandWaker, SecurityPolicy,
 };
+/// 命令行同步执行入口（**非生产路径**，ADR-057 起）。
+///
+/// `execute_command` 工具已改走 [`CommandManager::spawn_with_wait`]（默认后台启动
+/// 并带前台等待窗口）；`execute_command_action` / `execute_command_action_cancellable`
+/// 只被 `executor::command` 内的取消/超时测试使用，已收窄为 `pub(crate)` 且不再
+/// 从这里再导出（原先 `pub` 导出但 core 外零调用者，全仓 grep 已验证）。
 pub use command::CancelSource;
 pub use security::DEFAULT_BLOCKED_COMMANDS;
 /// 命令风险定级与分段（**审批层与执行层共用的单一事实源**；B 级契约，ADR-049 期 3-T1）。

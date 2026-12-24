@@ -1,5 +1,8 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+// `Path` 只出现在 `#[cfg(test)]` 的同步执行入口签名里（非测试构建无使用）。
+#[cfg(test)]
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1585,6 +1588,7 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
 async fn read_reader_to_vec<R>(mut reader: R) -> Vec<u8>
 where
     R: AsyncRead + Unpin,
@@ -1754,6 +1758,7 @@ pub fn judged_command_name(segment: &str) -> String {
 /// 文件名带 uuid 前 **12** 位 hex（48 bit）而不是 8 位（32 bit）：目录是跨进程
 /// 持久的共享目录（实测 1.7 万个 `exec-*.log`），32 bit 在 1.7 万文件量级下生日
 /// 碰撞概率约 3.4%——撞了就静默覆盖另一条命令的日志。
+#[cfg(test)]
 async fn write_full_output_log(
     log_dir: Option<&Path>,
     command: &str,
@@ -1791,6 +1796,7 @@ async fn write_full_output_log(
 }
 
 /// 命令等待结果（`Cancelled` 与 `TimedOut` 分开——取消不是超时）。
+#[cfg(test)]
 enum CommandWaitOutcome {
     Exited(std::process::ExitStatus),
     Failed(String),
@@ -1817,7 +1823,12 @@ enum CommandWaitOutcome {
 /// `log_dir` 配置时：**截断前**将完整输出（header + stdout + stderr 分节）
 /// 落盘（best effort），结果附 `log_file` / `*_total_bytes`；截断标记指引
 /// 路径——模型可经 `read_file` 的 offset/limit 回读完整内容（消除"截断即丢失"）。
-pub async fn execute_command_action(
+///
+/// `#[cfg(test)]`：生产零调用者（ADR-057），只服务本模块的取消/超时测试；
+/// 不加这个门控时 `pub(crate)` 仍然会被 `dead_code` 报错（
+/// `cargo clippy --all-targets -- -D warnings`）。
+#[cfg(test)]
+pub(crate) async fn execute_command_action(
     command: &str,
     cwd: Option<&str>,
     timeout_secs: Option<u64>,
@@ -1830,7 +1841,8 @@ pub async fn execute_command_action(
 ///
 /// `cancel` 置位时：杀进程树 → 返回 `executor: 命令已取消`（**不**标 timeout——
 /// 取消不是超时）。取消检查粒度 50ms；正常退出路径仍是零延迟等待。
-pub async fn execute_command_action_cancellable(
+#[cfg(test)]
+pub(crate) async fn execute_command_action_cancellable(
     command: &str,
     cwd: Option<&str>,
     timeout_secs: Option<u64>,

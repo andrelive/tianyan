@@ -9,7 +9,8 @@ use chrono;
 use tokio::sync::Mutex as TokioMutex;
 
 use crate::context::compression::ContextCompressor;
-use crate::context::retrieval::DualLayerRetriever;
+use crate::context::project_scope;
+use crate::context::retrieval::{self, DualLayerRetriever, RetrievalResult};
 use tianyan::common::error::Result;
 use tianyan::common::types::{
     AgentPath, CacheUsage, ContentLevel, ContextNamespace, DetailedTokenUsage, Message,
@@ -378,10 +379,10 @@ impl ContextPipeline {
         query: &str,
         working_directory: Option<&std::path::Path>,
     ) -> (Vec<String>, Vec<String>) {
-        let min_score = crate::context::retrieval::min_combined_score();
+        let min_score = retrieval::min_combined_score();
         // 候选拉宽一倍：作用域降权发生在 truncate 之前，不能先按原始分数截断
         let fetch_k = (self.learned_rules_top_k + self.default_top_k) * 2;
-        let project_root = crate::context::project_scope::project_root(working_directory);
+        let project_root = project_scope::project_root(working_directory);
 
         match self
             .retriever
@@ -397,30 +398,14 @@ impl ContextPipeline {
                 // 项目作用域重排：明确写着**其它项目**路径的条目降权（跨项目记忆污染，
                 // 见 `project_scope` 模块文档）；降权后低于门槛的直接丢弃，与
                 // `retrieve_merged` 同一口径。无路径的条目是中性（多为通用经验）。
-                let mut scored: Vec<(f32, crate::context::retrieval::RetrievalResult)> = results
-                    .into_iter()
-                    .filter_map(|r| {
-                        let scope = match (project_root.as_deref(), r.content.as_deref()) {
-                            (Some(root), Some(content)) => {
-                                crate::context::project_scope::classify_scope(content, root)
-                            }
-                            _ => crate::context::project_scope::ScopeMatch::Unknown,
-                        };
-                        let adjusted = r.score * crate::context::project_scope::scope_factor(scope);
-                        if adjusted < min_score {
-                            return None;
-                        }
-                        Some((adjusted, r))
-                    })
-                    .collect();
-                scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+                let scored = rerank_by_project_scope(results, project_root.as_deref(), min_score);
 
                 let mut rules = Vec::new();
                 let mut memories = Vec::new();
                 // 真正进了上下文的记忆 URI：只有这些算「被使用」（见
                 // `VirtualFileSystem::touch_access` 的调用契约）
                 let mut touched: Vec<tianyan::common::types::TianyanUri> = Vec::new();
-                for (_, r) in scored {
+                for r in scored {
                     let Some(content) = r.content else { continue };
                     if content.trim().is_empty() {
                         continue;
@@ -531,20 +516,28 @@ impl ContextPipeline {
     ///
     /// 命中即 `touch_access`：进了上下文才算「被使用」，这是消费回执与零命中淘汰的
     /// 唯一数据源（ADR-062 §2.6）。计数失败只 debug。
-    async fn load_turn_memories(&self, query: &str, limit: usize) -> Result<Vec<TurnMemory>> {
+    ///
+    /// 项目作用域：与前缀段**同一份**规则（[`rerank_by_project_scope`]）——`working_directory`
+    /// 就是 `load_injectable` 收到的那份判定结果，两段据此得到同一个项目根。缺这一步时
+    /// 前缀滤掉的异项目条目会从尾部注入（实测做天演时注入 DevScaffold 端口记忆，审查 P1）。
+    async fn load_turn_memories(
+        &self,
+        query: &str,
+        limit: usize,
+        working_directory: &WorkingDirectory,
+    ) -> Result<Vec<TurnMemory>> {
         if query.trim().is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
+        let min_score = retrieval::min_combined_score();
+        let project_root = project_scope::project_root(working_directory.path());
         // 候选拉宽一倍：与 `load_rules_and_memories` 同口径（裁剪发生在合并排序之后）。
         let results = self
             .retriever
-            .retrieve_merged(
-                query,
-                &turn_memory_namespaces(),
-                limit * 2,
-                crate::context::retrieval::min_combined_score(),
-            )
+            .retrieve_merged(query, &turn_memory_namespaces(), limit * 2, min_score)
             .await?;
+        // 项目作用域重排（跨项目降权 → 低于门槛丢弃 → 重排）：与前缀段同一份函数。
+        let results = rerank_by_project_scope(results, project_root.as_deref(), min_score);
         let mut out = Vec::new();
         for r in results {
             let Some(content) = r.content.filter(|c| !c.trim().is_empty()) else {
@@ -563,6 +556,42 @@ impl ContextPipeline {
         }
         Ok(out)
     }
+}
+
+/// 检索候选的项目作用域重排：跨项目条目降权 → 低于门槛即丢弃 → 按降权后分数降序。
+///
+/// **前缀段（[`ContextPipeline::load_injectable`] 那条路）与尾部动态段
+/// （[`ContextPipeline::load_turn_memories`]）共用这一份**，不是两处各抄一遍：
+/// 尾部段原先完全没有这一步，于是「前缀把异项目条目滤掉了、尾部照样把它注入回来」
+/// ——实测做天演时从尾部注入 DevScaffold 的端口记忆（审查 P1）。规则本身见
+/// `project_scope` 模块文档（内容里只写着别的项目绝对路径 → ×0.55）。
+///
+/// 门槛按命名空间取（[`retrieval::threshold_for`]），与 `retrieve_merged` 内部同一
+/// 口径：`User` 池上浮的那档门槛不能因为多跑一次作用域重排就被抹平。
+///
+/// 无工作目录、或内容尚未加载（`content == None`）→ [`project_scope::ScopeMatch::Unknown`]，
+/// 中性（不加不减），与「内容不含绝对路径的通用经验」同等对待。
+fn rerank_by_project_scope(
+    results: Vec<RetrievalResult>,
+    project_root: Option<&std::path::Path>,
+    min_score: f32,
+) -> Vec<RetrievalResult> {
+    let mut scored: Vec<(f32, RetrievalResult)> = results
+        .into_iter()
+        .filter_map(|r| {
+            let scope = match (project_root, r.content.as_deref()) {
+                (Some(root), Some(content)) => project_scope::classify_scope(content, root),
+                _ => project_scope::ScopeMatch::Unknown,
+            };
+            let adjusted = r.score * project_scope::scope_factor(scope);
+            if adjusted < retrieval::threshold_for(r.uri.namespace(), min_score) {
+                return None;
+            }
+            Some((adjusted, r))
+        })
+        .collect();
+    scored.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    scored.into_iter().map(|(_, r)| r).collect()
 }
 
 /// 内核视角的上下文端口（ADR-049 期 3-T2）。
@@ -628,8 +657,13 @@ impl tianyan::context::ContextPort for ContextPipeline {
     }
 
     /// 当轮相关记忆的检索委托（ADR-062 §2.5）。
-    async fn load_turn_memories(&self, query: &str, limit: usize) -> Result<Vec<TurnMemory>> {
-        ContextPipeline::load_turn_memories(self, query, limit).await
+    async fn load_turn_memories(
+        &self,
+        query: &str,
+        limit: usize,
+        working_directory: &WorkingDirectory,
+    ) -> Result<Vec<TurnMemory>> {
+        ContextPipeline::load_turn_memories(self, query, limit, working_directory).await
     }
 }
 
@@ -713,7 +747,7 @@ mod tests {
         let (pipeline, _vfs) = make_pipeline(Arc::new(MockVfs::new()));
         assert!(
             pipeline
-                .load_turn_memories("", 5)
+                .load_turn_memories("", 5, &WorkingDirectory::Unavailable)
                 .await
                 .expect("空 query 不报错")
                 .is_empty(),
@@ -721,11 +755,87 @@ mod tests {
         );
         assert!(
             pipeline
-                .load_turn_memories("有内容", 0)
+                .load_turn_memories("有内容", 0, &WorkingDirectory::Unavailable)
                 .await
                 .expect("零上限不报错")
                 .is_empty(),
             "零上限必须返回空"
+        );
+    }
+    /// 尾部动态段同样做项目作用域降权：异项目条目不得从尾部注入。
+    ///
+    /// 判别力：这一步缺位时（`load_turn_memories` 只有 `min_combined_score()` 门槛，
+    /// 不做作用域重排），异项目条目照样进尾部——前缀滤掉、尾部注入，实测「做天演时
+    /// 注入 DevScaffold 端口记忆」正是这条路径（审查 P1）。构造手法与
+    /// `test_run_drops_other_project_entries` 一致：异项目条目 0.6 分（组合分 0.752）
+    /// 被 0.55 折成 0.414 < 门槛 0.48 → 丢弃。
+    ///
+    /// 反向断言（本项目条目必须留下）锁住「不是把整段关掉了」：只断言「没有 5180」
+    /// 的话，`load_turn_memories` 恒返回空也能过。
+    #[tokio::test]
+    async fn test_load_turn_memories_drops_other_project_entries() {
+        let mine_uri = make_uri(ContextNamespace::Memory, &["facts", "mine"]);
+        let other_uri = make_uri(ContextNamespace::Memory, &["facts", "other"]);
+        let cwd = std::env::temp_dir();
+        let mine_text = format!("临时脚本写在 {} 下的会话目录", cwd.display());
+        let other_text =
+            "DevScaffold 端口：docs-site 5180（F:\\work\\git\\framework\\DevScaffold）";
+
+        let vfs = Arc::new(
+            MockVfs::builder()
+                .with_content(&mine_uri, ContentLevel::Overview, &mine_text)
+                .with_content(&mine_uri, ContentLevel::Detail, &mine_text)
+                .with_content(&other_uri, ContentLevel::Overview, other_text)
+                .with_content(&other_uri, ContentLevel::Detail, other_text)
+                .with_search_results(vec![
+                    make_search_result(&other_uri, 0.6),
+                    make_search_result(&mine_uri, 0.6),
+                ])
+                .build(),
+        );
+        let (pipeline, _) = make_pipeline(vfs);
+
+        let items = pipeline
+            .load_turn_memories("端口配置", 5, &WorkingDirectory::Bound(cwd))
+            .await
+            .unwrap();
+
+        assert!(
+            items.iter().any(|m| m.content.contains("临时脚本")),
+            "本项目条目必须保留（尾部段不是被关掉了）：{items:?}"
+        );
+        assert!(
+            !items.iter().any(|m| m.content.contains("5180")),
+            "尾部段也不得注入其它项目条目（跨项目污染）：{items:?}"
+        );
+    }
+
+    /// 尾部段的作用域判定与「内容无关」的兜底：`Unavailable`（无工作目录）时不降权。
+    ///
+    /// 这是上面那条用例的反面：没有可用项目根就无从判断项目归属，异项目条目必须照常
+    /// 注入（宁可不降权，也不能让「未绑定工作目录」的会话整段记忆空掉）。
+    #[tokio::test]
+    async fn test_load_turn_memories_without_workdir_keeps_entries() {
+        let other_uri = make_uri(ContextNamespace::Memory, &["facts", "other"]);
+        let other_text =
+            "DevScaffold 端口：docs-site 5180（F:\\work\\git\\framework\\DevScaffold）";
+        let vfs = Arc::new(
+            MockVfs::builder()
+                .with_content(&other_uri, ContentLevel::Overview, other_text)
+                .with_content(&other_uri, ContentLevel::Detail, other_text)
+                .with_search_results(vec![make_search_result(&other_uri, 0.6)])
+                .build(),
+        );
+        let (pipeline, _) = make_pipeline(vfs);
+
+        let items = pipeline
+            .load_turn_memories("端口配置", 5, &WorkingDirectory::Unavailable)
+            .await
+            .unwrap();
+
+        assert!(
+            items.iter().any(|m| m.content.contains("5180")),
+            "无可用工作目录时不得降权（无从判断项目归属）：{items:?}"
         );
     }
 

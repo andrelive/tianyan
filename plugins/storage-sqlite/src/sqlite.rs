@@ -652,6 +652,18 @@ impl StorageBackend for SqliteBackend {
             rusqlite::params![from],
         )
         .map_err(|e| TianyanError::Custom(format!("存储后端错误：清理冲突实体关联失败: {e}")))?;
+        // 主题键（`topic`）：`write_entry` 的 UPSERT 列清单不含它、`read_entry` 也不读
+        // ——搬家后的目标行 topic 恒 NULL（退出同主题分组，下期重整又判成「无主题碎片」）。
+        // 在删源之前把源行的 topic 搬过去（源行此刻还在）。
+        tx.execute(
+            "UPDATE vfs_entries
+                SET topic = (SELECT src.topic FROM vfs_entries src WHERE src.uri = ?1)
+              WHERE uri = ?2
+                AND EXISTS (SELECT 1 FROM vfs_entries src
+                             WHERE src.uri = ?1 AND src.topic IS NOT NULL)",
+            rusqlite::params![from, to],
+        )
+        .map_err(|e| TianyanError::Custom(format!("存储后端错误：迁移主题键失败: {e}")))?;
         tx.commit()
             .map_err(|e| TianyanError::Custom(format!("存储后端错误：提交结构迁移失败: {e}")))?;
         Ok(facts + links)

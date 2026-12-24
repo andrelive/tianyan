@@ -1,9 +1,11 @@
 # 天演数据体检（data health check）
 
-> 适用版本：1.1.0（撰写基线 0.5.2 / HEAD `732e44c`；2026-11 复核：表清单仍与代码一致）
+> 适用版本：1.3.6（撰写基线 0.5.2 / HEAD `732e44c`；**2026-12-24 复核**（HEAD `9c10a286`）：表清单按
+> `SCHEMA_SQL` + `MIGRATIONS` 全量对账 —— **17 张实表 + 1 张 FTS5**，原「10 张实表」口径已过期）
 > 目的：只读检查 SQLite（`tianyan.db`）与向量库（`lancedb/`）的体量、一致性、脏数据；
 > 提供**可直接复制执行**的巡检 SQL 集与解读/处置。全部 SQL 均按 `core/src/db/sqlite_db.rs`
-> 的 `SCHEMA_SQL`（`sqlite_db.rs:219` 起）实写，未核实项标注 **待核实**。
+> 的 `SCHEMA_SQL`（`sqlite_db.rs:483` 起，v1 基线）+ `MIGRATIONS`（`sqlite_db.rs:302` 起，v2–v11
+> 加列/加索引）实写，未核实项标注 **待核实**。
 
 ---
 
@@ -26,21 +28,31 @@ python -c "import sqlite3; c=sqlite3.connect(r'file:$env:LOCALAPPDATA\tianyan\ti
 
 ## 1. 表清单（Schema 唯一真相源：`core/src/db/sqlite_db.rs`）
 
-共 **10 张实表 + 1 张 FTS5 虚拟表**（合计 11 个 `sqlite_master` 条目）。
+共 **17 张实表 + 1 张 FTS5 虚拟表**（合计 18 个 `sqlite_master` 条目）。
+`SCHEMA_SQL` 是 v1 基线（幂等，`CREATE TABLE IF NOT EXISTS`），之后的列变更走 `MIGRATIONS`
+（ADR-060）；下表的列清单已把迁移加列合并进来 —— 凡标「+ 迁移加列」的列**在 v1 基线里不存在**，
+老库靠迁移补、新库由 `SCHEMA_SQL` 直接建出。
 
 | # | 表名 | 类型 | 关键列 | 用途 |
 | --- | --- | --- | --- | --- |
-| 1 | `skill_calls` | 实表 | `id, skill_id, success, time_us, recorded_at` | 技能调用统计 |
-| 2 | `doc_access` | 实表 | `id, uri, event_type, score, recorded_at` | 文档访问统计 |
-| 3 | `daily_search_queries` | 实表 | `id, query_text, result_count, top_namespace, recorded_at` | 搜索查询日志 |
-| 4 | `vfs_entries` | 实表 | `uri(PK), is_directory, abstract_content, overview_content, detail_content, created_at, updated_at` | VFS 条目内容（L0/L1/L2） |
-| 5 | `background_tasks` | 实表 | `id(PK), kind, description, status, parent_session_id, result, error, created_at, completed_at, seq` | 后台任务/命令状态（ADR-013/026） |
-| 6 | `trace_spans` | 实表 | `id, session_id, task_id, turn_index, kind, name, detail, duration_ms, tokens, success, error, recorded_at` | 结构化 Trace（G6） |
-| 7 | `executions` | 实表 | `id, session_id, tool_name, category, task_description, success, execution_time_ms, skills_used, steps_json, result, ts, recorded_at` | GEPA 执行记录（ADR-017） |
-| 8 | `session_messages` | 实表 | `id, session_id, seq, message_id, role, text, tool_text, tokens, ts, content_parts, recorded_at` | **会话消息权威存储**（ADR-018），`content_parts` = 完整 `StructuredMessage` JSON |
-| 9 | `session_meta` | 实表 | `session_id(PK), header_json, created_at, updated_at, parent_session_id` | 会话级状态（标题/父会话引用） |
-| 10 | `usage_logs` | 实表 | `id, session_id, provider, model, uncached_input, cached_input, completion_tokens, total_tokens, ts, recorded_at` | LLM 用量（每轮一行） |
-| 11 | `session_messages_fts` | **FTS5 虚拟表** | `text`（`tokenize='trigram'`），`rowid` = `session_messages.id` | 中文子串回忆检索 |
+| 1 | `schema_migrations` | 实表 | `version(PK), applied_at` | 版本化迁移台账（ADR-060）；`MAX(version)` = 当前生效的迁移号（现为 11） |
+| 2 | `skill_calls` | 实表 | `id, skill_id, success, time_us, recorded_at` | 技能调用统计 |
+| 3 | `doc_access` | 实表 | `id, uri, event_type, score, recorded_at` | 文档访问统计 |
+| 4 | `daily_search_queries` | 实表 | `id, query_text, result_count, top_namespace, recorded_at` | 搜索查询日志 |
+| 5 | `vfs_entries` | 实表 | `uri(PK), is_directory, abstract_content, overview_content, detail_content, created_at, updated_at, importance, access_count, last_accessed, topic` | VFS 条目内容（L0/L1/L2）；`importance` / `access_count` / `last_accessed` 由 `SCHEMA_SQL` 之前的幂等 ALTER 补丁添加，`topic` 由迁移 v8 添加（ADR-062 §2.2） |
+| 6 | `vfs_relations` | 实表 | `from_uri, to_uri, kind, weight, occurrences, evidence, updated_at`，PK `(from_uri, to_uri, kind)` | 知识关系派生索引（ADR-058）：正文显式引用的懒抽取**覆盖写**，可重建 |
+| 7 | `vfs_aliases` | 实表 | `old_uri(PK), new_uri, moved_at` | 条目别名（ADR-058）：移动/归档后「旧 URI → 新 URI」 |
+| 8 | `vfs_entities` | 实表 | `id(PK), kind, name, aliases, updated_at` | 结构层·实体（ADR-059）；`id` = 归一化名（小写 + 压空白） |
+| 9 | `vfs_entry_entities` | 实表 | `uri, entity_id, salience, updated_at`，PK `(uri, entity_id)` | 结构层·条目-实体关联（ADR-059） |
+| 10 | `vfs_facts` | 实表 | `id, subject, predicate, object, source_uri, confidence, updated_at` + 迁移加列 `state`(v3) / `superseded_by`(v4) / `valid_from`(v10；v11 回填) | 结构层·事实（ADR-059）+ 记忆闭环状态机（ADR-062，`state` = `active`/`superseded`）；唯一索引 `uq_facts_value(subject, predicate, object, source_uri)`（v5） |
+| 11 | `fact_predicate_candidates` | 实表 | `predicate(PK), attempts, first_seen, last_seen, sample` | 词表外谓词候选池（记忆本体 v0 第四批） |
+| 12 | `background_tasks` | 实表 | `id(PK), kind, description, status, parent_session_id, result, error, created_at, completed_at, seq, working_directory` | 后台任务/命令状态（ADR-013/026） |
+| 13 | `trace_spans` | 实表 | `id, session_id, task_id, turn_index, kind, name, detail, duration_ms, tokens, success, error, recorded_at` | 结构化 Trace（G6） |
+| 14 | `executions` | 实表 | `id, session_id, tool_name, category, task_description, success, execution_time_ms, skills_used, steps_json, result, ts, recorded_at` + 迁移加列 `injected_uris`(v7) | GEPA 执行记录（ADR-017）；`injected_uris` = 消费回执（ADR-062 §2.6） |
+| 15 | `session_messages` | 实表 | `id, session_id, seq, message_id, role, text, tool_text, tokens, ts, content_parts, recorded_at` | **会话消息权威存储**（ADR-018），`content_parts` = 完整 `StructuredMessage` JSON |
+| 16 | `session_meta` | 实表 | `session_id(PK), header_json, created_at, updated_at, parent_session_id, first_request_tokens, visible_from_seq` + 迁移加列 `archived_at`(v2) / `notice_cursor`(v9) | 会话级状态（标题/父会话引用/首请求 token 基线/回退水位/归档时刻/通知已交付水位） |
+| 17 | `usage_logs` | 实表 | `id, session_id, provider, model, uncached_input, cached_input, completion_tokens, total_tokens, ttft_ms, duration_ms, ts, recorded_at` | LLM 用量（每轮一行） |
+| 18 | `session_messages_fts` | **FTS5 虚拟表** | `text`（`tokenize='trigram'`），`rowid` = `session_messages.id` | 中文子串回忆检索 |
 
 **关键口径**
 
@@ -52,6 +64,17 @@ python -c "import sqlite3; c=sqlite3.connect(r'file:$env:LOCALAPPDATA\tianyan\ti
   全程**不写 FTS**（`session_meta.parent_session_id IS NOT NULL` 的会话）。
 - `compression_marker` **不是独立列**，它是 `content_parts` JSON 里的一个布尔字段
   （`"compression_marker":true`）；压缩点以 **user 角色**锚定（旧数据可能为 system）。
+- **回退水位 `session_meta.visible_from_seq`（ADR-056）**：`seq >= visible_from_seq` 的行
+  「已回退但尚未清理」——**仍在表里但对一切读不可见**（`NULL` = 全部可见，`seq < 水位`）。
+  本文的巡检 SQL 都**没有**加可见性条件，因此统计的是**物理行**（含已隐藏行）；
+  要按应用口径看会话体量 / 压缩点，得自己补 `AND m.seq < COALESCE(s.visible_from_seq, 9223372036854775807)`
+  并 JOIN `session_meta s ON s.session_id = m.session_id`。
+- **归档（ADR-061）**：`session_meta.archived_at` 非 NULL = 已归档（`epoch 毫秒`）；
+  两级（先归档、再物理删除）由 `session_retention` 定时任务按
+  `storage.session_archive_after_days`（默认 90）/ `session_delete_after_days`（默认 180）执行，
+  物理删除前都能在库里看得到；`storage.auto_cleanup = false` 时两级都不做。
+- **通知水位（`session_meta.notice_cursor`）**：单调前推的小整数，`NULL` = 尚未初始化
+  （加载时按库尾起算）。它只影响通知汇总，不影响消息可见性。
 - 时间列：`ts` / `created_at` / `completed_at` 为**毫秒 epoch**；`recorded_at` / `updated_at`
   等文本列为 SQLite `datetime('now')`（UTC，`YYYY-MM-DD HH:MM:SS`）。
 
@@ -69,6 +92,13 @@ SELECT 'skill_calls' t, COUNT(*) n FROM skill_calls
 UNION ALL SELECT 'doc_access', COUNT(*) FROM doc_access
 UNION ALL SELECT 'daily_search_queries', COUNT(*) FROM daily_search_queries
 UNION ALL SELECT 'vfs_entries', COUNT(*) FROM vfs_entries
+UNION ALL SELECT 'vfs_relations', COUNT(*) FROM vfs_relations
+UNION ALL SELECT 'vfs_aliases', COUNT(*) FROM vfs_aliases
+UNION ALL SELECT 'vfs_entities', COUNT(*) FROM vfs_entities
+UNION ALL SELECT 'vfs_entry_entities', COUNT(*) FROM vfs_entry_entities
+UNION ALL SELECT 'vfs_facts', COUNT(*) FROM vfs_facts
+UNION ALL SELECT 'fact_predicate_candidates', COUNT(*) FROM fact_predicate_candidates
+UNION ALL SELECT 'schema_migrations', COUNT(*) FROM schema_migrations
 UNION ALL SELECT 'background_tasks', COUNT(*) FROM background_tasks
 UNION ALL SELECT 'trace_spans', COUNT(*) FROM trace_spans
 UNION ALL SELECT 'executions', COUNT(*) FROM executions
@@ -77,6 +107,11 @@ UNION ALL SELECT 'session_meta', COUNT(*) FROM session_meta
 UNION ALL SELECT 'usage_logs', COUNT(*) FROM usage_logs
 ORDER BY n DESC;
 ```
+
+> **可重建的派生索引**（`vfs_relations` / `vfs_entities` / `vfs_entry_entities` / `vfs_facts`，
+> ADR-058/059）：删表重抽不丢用户数据，行数异常偏少只影响检索质量；
+> `vfs_aliases` **不在此列**（移动/归档时写入的「旧 URI → 新 URI」身份映射，删了就解析不回最新条目）；
+> `schema_migrations` 正常只有 **10 行**（v2–v11 各一行，`MAX(version)` = 11）。
 
 ```sql
 -- 会话消息体量 TOP-10（按 content_parts 字符总量）
@@ -277,7 +312,7 @@ VACUUM;
 
 ## 附：核实来源
 
-- `core/src/db/sqlite_db.rs`（`SCHEMA_SQL`，约第 159–301 行：全部 10 张实表 + FTS5）
+- `core/src/db/sqlite_db.rs`（`SCHEMA_SQL`，约第 483–745 行：17 张实表 + FTS5；`MIGRATIONS` 约第 302–372 行：v2–v11 加列/加索引；`SCHEMA_SQL` 之前的幂等 ALTER 补丁约第 126–278 行）
 - `core/src/session/store.rs`（`append_message_inner`、FTS 写入条件、`MAX_TEXT_CHARS=4000`、
   `MAX_TOOL_TEXT_CHARS=500`、`extract_parts`）
 - `core/src/session/search.rs`（FTS 查询、`sanitize_fts_query`：查询词 < 3 字符返回空）
