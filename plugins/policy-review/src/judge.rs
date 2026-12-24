@@ -5,9 +5,12 @@
 //!
 //! ADR-049 期 3-T3：本文件原在 `core/src/executor/judge.rs`，与
 //! [`tianyan::executor::review`] 的契约（`TaskReviewer` / `Judgment` / `Verdict`）分家后
-//! 迁入 `plugins/policy-review`。**逐字未改**：判定提示词全文、`VERDICT:` 行扫描顺序
-//! （先 `PASS` 再 `NEEDS_CHANGES`）、无判定行时按退出码回退、`REASON:` 缺失时的默认
-//! 文案、故障与空结果的兜底（默认通过）。
+//! 迁入 `plugins/policy-review`。判定提示词全文、无判定行时按退出码回退、
+//! `REASON:` 缺失时的默认文案、故障与空结果的兜底（默认通过）均与迁入前一致。
+//!
+//! `VERDICT:` 行扫描顺序为 `NEEDS_CHANGES` → `FAIL` → `PASS`：三者互不为子串，
+//! 因此顺序不影响歧义判定，而 `FAIL` 必须被**显式**识别（生产调用点恒传
+//! `exit_code = 0`，`FAIL` 若落到 else 分支就会被误判成 `Pass` —— 见 H1 修复）。
 
 use tianyan::common::llm_judge::truncate_output;
 use tianyan::executor::review::{Judgment, TaskReviewer, Verdict};
@@ -137,19 +140,27 @@ fn parse_judgment(content: &str, exit_code: i32) -> Judgment {
         .find(|l| l.starts_with("SUGGESTION:"))
         .unwrap_or("");
 
-    let verdict = if verdict_line.contains("PASS") {
-        Verdict::Pass
-    } else if verdict_line.contains("NEEDS_CHANGES") {
+    // 判定顺序：NEEDS_CHANGES → FAIL → PASS → 兜底。
+    //
+    // 三个标记互不为子串，顺序本身不改变歧义结果；但 `FAIL` 必须在 `PASS` 之前
+    // 显式命中——生产调用点在自审路径恒传 `exit_code = 0`，若把 `FAIL` 留给 else
+    // 分支（配合 exit_code），模型答 `VERDICT: FAIL` 会被静默判成 `Pass`（H1）。
+    // `exit_code` 只在**完全没有 `VERDICT:` 行**（或行内无任何可识别标记）时兜底。
+    let verdict = if verdict_line.contains("NEEDS_CHANGES") {
         let suggestion = suggestion_line
             .strip_prefix("SUGGESTION:")
             .unwrap_or("")
             .trim()
             .to_string();
         Verdict::NeedsChanges { suggestion }
+    } else if verdict_line.contains("FAIL") {
+        Verdict::Fail
+    } else if verdict_line.contains("PASS") {
+        Verdict::Pass
     } else {
-        // Default: FAIL — and fall back to exit code if ambiguous
+        // 兜底：LLM 没有给出可识别的 VERDICT 行，按退出码判断
         if exit_code == 0 {
-            Verdict::Pass // LLM couldn't find failure, exit code says OK
+            Verdict::Pass // 无判据且退出码为 0 → 通过
         } else {
             Verdict::Fail
         }
@@ -210,6 +221,38 @@ mod tests {
         assert!(matches!(j.verdict, Verdict::NeedsChanges { .. }));
     }
 
+    /// H1 回归：`exit_code == 0`（生产自审路径的恒定入参）时 `VERDICT: FAIL`
+    /// 必须判 `Fail`，不能因为「else + exit_code==0 → Pass」被吞掉。
+    #[test]
+    fn test_parse_judgment_fail_with_zero_exit_code() {
+        let j = parse_judgment("VERDICT: FAIL\nREASON: 编译失败", 0);
+        assert_eq!(j.verdict, Verdict::Fail);
+        assert!(!j.verdict.is_pass());
+        assert_eq!(j.reason, "编译失败");
+    }
+
+    /// 完全没有 `VERDICT:` 行 → 才允许按退出码兜底。
+    #[test]
+    fn test_parse_judgment_no_verdict_line_falls_back_to_exit_code() {
+        let ok = parse_judgment("REASON: 没写结论行", 0);
+        assert_eq!(ok.verdict, Verdict::Pass);
+
+        let bad = parse_judgment("REASON: 没写结论行", 1);
+        assert_eq!(bad.verdict, Verdict::Fail);
+        assert_eq!(bad.reason, "没写结论行");
+    }
+
+    /// 空回复：既无 VERDICT 也无 REASON → 兜底走退出码 + 默认文案。
+    #[test]
+    fn test_parse_judgment_empty_content_uses_default_reason() {
+        let j = parse_judgment("", 0);
+        assert_eq!(j.verdict, Verdict::Pass);
+        assert_eq!(j.reason, "无法解析 LLM 判断结果");
+
+        let j = parse_judgment("", 2);
+        assert_eq!(j.verdict, Verdict::Fail);
+    }
+
     // ── G4 任务结果自审 ───────────────────────────────────────
 
     use tianyan::common::error::TianyanError;
@@ -260,6 +303,21 @@ mod tests {
             .await;
         assert!(!judgment.verdict.is_pass());
         assert!(judgment.reason.contains("一半"));
+    }
+
+    /// H1 回归（生产路径）：`LlmTaskReviewer::review` 恒以 `exit_code = 0` 调解析，
+    /// 模型回 `VERDICT: FAIL` 时自审结论必须是 `Fail` —— 否则自审形同虚设。
+    #[tokio::test]
+    async fn test_task_reviewer_fail_is_not_swallowed_as_pass() {
+        let mut mock = MockChatService::new();
+        mock.expect_chat_completion()
+            .returning(|_| Ok(mock_response("VERDICT: FAIL\nREASON: 编译失败")));
+        let judgment = reviewer_with(mock)
+            .review("修复编译错误", "命令以 0 退出但实际未修复任何问题")
+            .await;
+        assert_eq!(judgment.verdict, Verdict::Fail);
+        assert!(!judgment.verdict.is_pass());
+        assert_eq!(judgment.reason, "编译失败");
     }
 
     #[tokio::test]

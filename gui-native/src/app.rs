@@ -2471,6 +2471,12 @@ impl ClientApp {
                     println!("[消息] 拉取失败: {e}");
                     cx.update(|app| {
                         let _ = this.update(app, |this, cx| {
+                            // 请求期间切走了 → 丢弃（否则失败提示 / 分页元信息会写到
+                            // 当前会话上：表现为 B 的标题变成 A 的「加载失败」、
+                            // B 的「加载更早」游标被清空）
+                            if this.is_stale_for(&session_id) {
+                                return;
+                            }
                             this.data_mut().current_title = format!("加载失败：{e}");
                             // 失败时把分页元信息清掉（vite `reloadSession` 的失败
                             // 回退同口径）：否则「加载更早」会拿着作废的游标反复请求。
@@ -2526,7 +2532,12 @@ impl ClientApp {
             );
             let res = fetch_json(url).await;
             let _ = this.update(cx, |this, cx| {
-                this.data_mut().loading_older = false;
+                // 先按**发起时的会话槽**清零，再判 stale。
+                // 顺序反了会漏掉一种情况：A 上滚请求在飞时切到 B → 响应落地时
+                // `data_mut()` 写的是 B 的槽、接着 stale 就直接 return，A 的
+                // `loading_older` 永远停在 true → 切回 A 后按钮卡在「正在加载…」
+                // 且 `load_older_messages` 早退，再也拉不动更早的消息。
+                this.data_mut_of(&sid).loading_older = false;
                 // 加载期间切走了 → 丢弃这一页（否则会把上一个会话的更早消息前插进来）
                 if this.is_stale_for(&sid) {
                     return;

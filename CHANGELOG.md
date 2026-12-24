@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **自审 `VERDICT: FAIL` 被判成 Pass**：`plugins/policy-review/src/judge.rs` 的
+  `parse_judgment` 先判 `PASS`、再判 `NEEDS_CHANGES`，`FAIL` 落进 else 分支
+  （`exit_code == 0` → `Pass`），而生产调用点 `LlmTaskReviewer::review` 恒传
+  `exit_code = 0` ⇒ 模型答 `VERDICT: FAIL` 永远判通过（自审形同虚设）。改为显式
+  识别 `FAIL`（顺序 `NEEDS_CHANGES` → `FAIL` → `PASS`），`exit_code` 只在
+  **完全没有 `VERDICT:` 行**时兜底；补零退出码 `FAIL` 与 `review()` 入口用例。
+- **`move_entry` 丢断言与实体关联**：`VfsCore::move_entry` 只搬家
+  relations/aliases，随后的 `delete_entry(source)` 按前缀级联删 `vfs_facts` 与
+  `vfs_entry_entities`（ADR-058/059）。新增 `StorageBackend::move_entry_structure`
+  （默认空实现 + sqlite 实现：`UPDATE OR IGNORE` 迁移 facts / 关联并清掉冲突残留），
+  在删源前调用，失败即中止移动（事实不可重建）。
+- **工作集 `append` 非原子**：`core/src/agent/working_set.rs` 加 `append_lock`
+  串行化 `append` 与 `ensure_fresh` 的比对/重建，`last_seq` 改 `fetch_max`；并发
+  `ensure` 不再因「误报收口违规 → 重建 → 原 append 再 push」产生重复条目或
+  seq 索引错位。补并发回归用例。
+- **失败轮也提交通知水位**：`Agent::finish_turn` 的 `cancelled: bool` 换成
+  `TurnOutcome { Success, Cancelled, Failed }`（`agent/types.rs`）——`AgentLoop` 的
+  `Err` 分支与唤醒轮重试耗尽不再被当成正常收尾；只有 `Success` 提交 `notice_cursor`，
+  `Failed`/`Cancelled` 不续跑也不补唤醒。补失败收尾用例。
+- **配置保存非原子写**：`service/config/src/loader.rs::save_to_file` 改「同目录
+  temp + rename」并加进程级互斥（段保全的读改写变成原子）；加载解析失败时
+  保留坏文件副本（`.corrupt-<ts>`）并 `warn!`。
+- **REST 创建定时任务零校验**：`POST /api/v1/scheduled-tasks` 创建先过
+  `validate_create`（名称/指令非空、间隔 ≥ 60 秒、日历时刻可解析、weekdays 合法）
+  → `invalid_input` 映射 400；工具创建走同一份校验；`update` 的 schedule 改动同口径。
+- **GUI `loading_older` 跨会话写错槽**：`gui-native/src/app.rs` 的
+  `load_older_messages` 落地时先按**发起会话**清 `loading_older` 再判 stale
+  （此前写的是当前会话槽 → A 的槽永远 true，切回后「加载更早」永久失效）；
+  `load_messages_with` 失败分支补 `is_stale_for` 守卫。
+
 ## [1.3.6] - 2026-12-23
 
 ### Added

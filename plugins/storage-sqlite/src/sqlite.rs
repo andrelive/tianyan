@@ -578,6 +578,55 @@ impl StorageBackend for SqliteBackend {
         Ok(out_rows.max(in_rows))
     }
 
+    /// 条目移动时迁移结构层：`vfs_facts.source_uri` 与 `vfs_entry_entities.uri`。
+    ///
+    /// 为什么必须与 `move_relations` 分开：`VfsCore::move_entry` 的流程是
+    /// 「写目标 → move_relations → delete_entry(源)」，而 `delete_entry` 会按源
+    /// URI 前缀级联删 `vfs_facts` 与 `vfs_entry_entities`（ADR-058/059）。不先
+    /// 迁移，被移动条目上的断言（写入侧声明、无第二份来源）就随源一起消失——
+    /// 归档 / 改名 / GC 都走这条路径。
+    ///
+    /// 冲突口径与 [`Self::move_relations`] 一致：目标已存在同键（事实的
+    /// `uq_facts_value(subject, predicate, object, source_uri)`、关联的
+    /// `(uri, entity_id)` 主键）时保留目标既有行，`UPDATE OR IGNORE` 跳过的
+    /// 旧行随后被清掉，不留指向旧 URI 的悬空引用。
+    async fn move_entry_structure(&self, from: &str, to: &str) -> Result<usize> {
+        if from == to {
+            return Ok(0);
+        }
+        let mut conn = self.db.lock().await;
+        let tx = conn
+            .transaction()
+            .map_err(|e| TianyanError::Custom(format!("存储后端错误：结构迁移事务失败: {e}")))?;
+        let facts = tx
+            .execute(
+                "UPDATE OR IGNORE vfs_facts SET source_uri = ?2, updated_at = datetime('now')
+                  WHERE source_uri = ?1",
+                rusqlite::params![from, to],
+            )
+            .map_err(|e| TianyanError::Custom(format!("存储后端错误：事实迁移失败: {e}")))?;
+        tx.execute(
+            "DELETE FROM vfs_facts WHERE source_uri = ?1",
+            rusqlite::params![from],
+        )
+        .map_err(|e| TianyanError::Custom(format!("存储后端错误：清理冲突事实失败: {e}")))?;
+        let links = tx
+            .execute(
+                "UPDATE OR IGNORE vfs_entry_entities SET uri = ?2, updated_at = datetime('now')
+                  WHERE uri = ?1",
+                rusqlite::params![from, to],
+            )
+            .map_err(|e| TianyanError::Custom(format!("存储后端错误：实体关联迁移失败: {e}")))?;
+        tx.execute(
+            "DELETE FROM vfs_entry_entities WHERE uri = ?1",
+            rusqlite::params![from],
+        )
+        .map_err(|e| TianyanError::Custom(format!("存储后端错误：清理冲突实体关联失败: {e}")))?;
+        tx.commit()
+            .map_err(|e| TianyanError::Custom(format!("存储后端错误：提交结构迁移失败: {e}")))?;
+        Ok(facts + links)
+    }
+
     /// 解析别名（单层：链式移动在 [`Self::move_relations`] 里已把别名改指最终目标）。
     async fn resolve_alias(&self, uri: &str) -> Result<Option<String>> {
         use rusqlite::OptionalExtension;
@@ -1246,6 +1295,97 @@ mod tests {
         );
         // 别名本身可解析
         assert_eq!(be.resolve_alias(old).await.unwrap().as_deref(), Some(new));
+    }
+
+    #[tokio::test]
+    async fn test_move_entry_structure_moves_facts_and_entity_links() {
+        let be = setup().await;
+        let from = "tianyan://memory/facts/a";
+        let to = "tianyan://memory/facts/a-moved";
+        {
+            let conn = be.db.lock().await;
+            conn.execute(
+                "INSERT INTO vfs_facts(subject, predicate, object, source_uri, confidence)
+                 VALUES('用户', 'preference', '简洁表格', ?1, 0.6)",
+                rusqlite::params![from],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO vfs_entities(id, kind, name, aliases)
+                 VALUES('用户', 'person', '用户', '[]')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO vfs_entry_entities(uri, entity_id, salience)
+                 VALUES(?1, '用户', 1.0)",
+                rusqlite::params![from],
+            )
+            .unwrap();
+        }
+
+        let moved = be.move_entry_structure(from, to).await.unwrap();
+        assert_eq!(moved, 2, "应迁移 1 条事实 + 1 条实体关联");
+
+        let conn = be.db.lock().await;
+        let fact_src: String = conn
+            .query_row(
+                "SELECT source_uri FROM vfs_facts WHERE subject = '用户'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            fact_src, to,
+            "事实必须改指向新 URI（否则会随源条目被 delete_entry 级联删掉）"
+        );
+        let link: String = conn
+            .query_row(
+                "SELECT uri FROM vfs_entry_entities WHERE entity_id = '用户'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(link, to, "实体关联必须随条目迁移");
+        let leftover: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM vfs_entry_entities WHERE uri = ?1",
+                rusqlite::params![from],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leftover, 0, "源 URI 不得留残留");
+    }
+
+    #[tokio::test]
+    async fn test_move_entry_structure_conflict_keeps_target_row() {
+        // 目标已有同值事实：保留目标行（不因唯一索引撞断迁移），源行被清掉。
+        let be = setup().await;
+        let from = "tianyan://memory/facts/a";
+        let to = "tianyan://memory/facts/b";
+        {
+            let conn = be.db.lock().await;
+            for uri in [from, to] {
+                conn.execute(
+                    "INSERT INTO vfs_facts(subject, predicate, object, source_uri, confidence)
+                     VALUES('用户', 'preference', '简洁表格', ?1, 0.6)",
+                    rusqlite::params![uri],
+                )
+                .unwrap();
+            }
+        }
+
+        be.move_entry_structure(from, to).await.unwrap();
+
+        let conn = be.db.lock().await;
+        let n: i64 = conn
+            .query_row("SELECT COUNT(*) FROM vfs_facts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(n, 1, "目标已有同值事实时应只保留一行（源行被丢弃）");
+        let remaining: String = conn
+            .query_row("SELECT source_uri FROM vfs_facts", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, to, "保留的应是目标行");
     }
 
     #[tokio::test]

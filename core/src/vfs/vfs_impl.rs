@@ -295,6 +295,13 @@ impl VfsCore for VirtualFileSystemImpl {
         {
             tracing::warn!(error = %e, source = %source, destination = %destination, "改写关系端点失败");
         }
+        // 结构层迁移（ADR-058/059）：`delete_entry` 会按源 URI 级联清理
+        // `vfs_facts` 与 `vfs_entry_entities`——不先迁移，写入侧声明的断言
+        // （无第二份来源）就随源条目一起消失。与 move_relations 不同，这一步
+        // **失败必须中止移动**：关系可重抽，事实不可重建。
+        self.storage
+            .move_entry_structure(source.as_str(), destination.as_str())
+            .await?;
         self.storage.delete_entry(source).await?;
         // 迁移向量点：克隆源点（保留 abstract/overview/visual 向量与 payload 元数据），
         // 强制 id = destination.to_point_id()——LanceDB 以 id 为主键 merge_insert，

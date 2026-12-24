@@ -8,6 +8,7 @@ use axum::{
     Json,
 };
 
+use crate::scheduled_tasks::manager::validate_create;
 use crate::scheduled_tasks::types::{
     CreateScheduledTaskRequest, ScheduledTaskResponse, UpdateScheduledTaskRequest,
 };
@@ -25,7 +26,12 @@ pub async fn list_tasks(State(state): State<Arc<AppState>>) -> Json<Vec<Schedule
     Json(tasks.iter().map(ScheduledTaskResponse::from).collect())
 }
 
-/// 创建定时任务（未装配 agent 时返回 503）。
+/// 创建定时任务（未装配 agent 时返回 503；参数非法 → 400）。
+///
+/// **先校验再写入**（审查 H6）：`interval_secs` 是 `#[serde(default)]`，缺省 0 会被
+/// `effective_schedule()` 兜成 `Every { secs: 1 }` → 每分钟起一轮完整 agent；而
+/// `{"kind":"daily","at":"25:99"}` 时间解析返回 None → 任务永不触发。两种情况都必须
+/// 在建之前拒掉，与 [`update_task`] 的错误映射同口径（`invalid_input` → 400）。
 pub async fn create_task(
     State(state): State<Arc<AppState>>,
     Json(req): Json<CreateScheduledTaskRequest>,
@@ -36,6 +42,14 @@ pub async fn create_task(
             "定时任务未装配".to_string(),
         )
     })?;
+    // 与 `update_task` 同样的 match 写法：校验在写入前（失败不留半成品到磁盘）
+    match validate_create(&req) {
+        Ok(()) => {}
+        Err(e) if e.is_invalid_input() => {
+            return Err((StatusCode::BAD_REQUEST, e.to_string()));
+        }
+        Err(e) => return Err((StatusCode::INTERNAL_SERVER_ERROR, e.to_string())),
+    }
     Ok(Json(ScheduledTaskResponse::from(&m.create(&req).await)))
 }
 

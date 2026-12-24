@@ -124,6 +124,21 @@ pub trait StorageBackend: Send + Sync {
         Ok(0)
     }
 
+    /// 条目移动时迁移**结构层**：事实的 `source_uri` 与条目-实体关联的 `uri`。
+    ///
+    /// 为什么必须是独立一步：`VfsCore::move_entry` 的流程是「写目标 →
+    /// move_relations → delete_entry(源)」，而 `delete_entry` 会按源 URI 前缀
+    /// 级联清理 `vfs_facts` 与 `vfs_entry_entities`（ADR-058/059）。不先迁移，
+    /// 写入侧声明的断言（无第二份来源）就随源条目一起消失。
+    ///
+    /// 冲突口径与 [`Self::move_relations`] 一致：目标已存在同键（事实的
+    /// `(subject, predicate, object, source_uri)` 唯一索引、关联的
+    /// `(uri, entity_id)` 主键）时保留目标既有行，并清掉源侧未迁走的残留。
+    /// 默认实现：无结构表的后端为无操作。
+    async fn move_entry_structure(&self, _from: &str, _to: &str) -> Result<usize> {
+        Ok(0)
+    }
+
     /// 解析条目别名（移动后的旧 URI → 新 URI）；无别名返回 `None`。
     ///
     /// 用途：正文里的引用不会随移动改写（不改用户内容），抽取与查询都必须

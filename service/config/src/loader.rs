@@ -16,6 +16,18 @@
 //! `security.normalize()`、`validate` 的调用顺序与错误前缀（`配置加载失败：…`）、
 //! 段保全的合并规则（未建模键保留 / 建模键以内存值为准）、`config 加载失败（路径：…）：…`
 //! 这条诊断文案。
+//!
+//! **1.3.6 加固（审查高危 H5）**——`save_to_file` 的三处可靠性缺口：
+//!
+//! 1. **原子写**：此前 `std::fs::write(path, …)` 是裸写（先截断再写），截断 / 断电 /
+//!    磁盘满会留下半截 `tianyan.toml` → 下次启动反序列化失败 → 回退默认配置 →
+//!    `storage.data_dir` 变回默认值，用户视角「数据全没了」。现在改为同目录临时文件
+//!    → `rename` 覆盖（[`write_atomic`]），失败时清理临时文件；
+//! 2. **保存互斥**：[`SAVE_LOCK`] 把「读旧文件 → `merge_unknown_keys` → 写新文件」
+//!    整段进临界区——此前并发保存会互相覆盖对方刚合并进去的未建模键；
+//! 3. **坏配置留证**：解析失败时把坏文件复制为同目录 `tianyan.toml.corrupt-<ts>`
+//!    （[`preserve_corrupt_copy`]，best effort，失败仅 `warn`）并 `tracing::warn!`——
+//!    此前坏文件被默认配置「静默顶掉」，现场无据可查。
 
 use std::path::{Path, PathBuf};
 
@@ -48,14 +60,16 @@ pub fn load() -> Result<TianyanConfig, TianyanError> {
 pub fn load_from_file(path: &Path) -> Result<TianyanConfig, TianyanError> {
     use config::{File, FileFormat};
 
+    // 解析失败时（TOML 语法错 / 类型不匹配）先把坏文件留副本再上抛：
+    // 回退默认配置会把坏文件静默顶掉，没有副本就无据可查（1.3.6 加固）。
     let config_raw = config::Config::builder()
         .add_source(File::from(path).format(FileFormat::Toml))
         .build()
-        .map_err(|e| TianyanError::Custom(format!("配置加载失败：构建配置失败：{}", e)))?;
+        .map_err(|e| parse_failure(path, "构建配置失败：", &e))?;
 
     let mut config: TianyanConfig = config_raw
         .try_deserialize()
-        .map_err(|e| TianyanError::Custom(format!("配置加载失败：反序列化配置失败：{}", e)))?;
+        .map_err(|e| parse_failure(path, "反序列化配置失败：", &e))?;
 
     // 规范化路径类配置：展开 `~` 前缀（`~/.tianyan` 等常见写法；
     // 不展开时会被当作相对路径落在进程 cwd 下——历史上数据落到了
@@ -139,16 +153,41 @@ pub fn generate_default_toml() -> Result<String, TianyanError> {
     Ok(toml::to_string_pretty(&TianyanConfig::default())?)
 }
 
+/// 保存互斥锁：保护「读旧文件 → `merge_unknown_keys` → 写新文件」整段临界区。
+///
+/// 没有这把锁时，两个并发 `save_to_file` 会各自读到同一份旧内容、各自合并、
+/// 再各自覆盖——后写者会把先写者刚合并进去的未建模键整段吃掉（段保全在并发下
+/// 失效，用户自定义段随机消失）。
+///
+/// 锁中毒用 `into_inner()` 恢复而不 panic：临界区内只有文件 IO，没有需要
+/// 「中毒即拒绝服务」的内存不变量（最坏是磁盘上的文件仍是上一版完整内容）。
+static SAVE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// 临时文件序号：同进程内并发（或同一纳秒内）调用时保证临时文件名互不冲突。
+static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// 将配置保存到文件。
 ///
 /// **段保全（T0-6）**：保存前读取现有文件，把程序**未建模**的键（用户
 /// 自定义段、未来版本字段、版本回滚场景）合并回输出——此前全量序列化
 /// 覆盖会把它们静默清掉（跨版本回滚时配置退化）。程序建模的键以内存值
 /// 为准。
+///
+/// **原子写（1.3.6 加固）**：落盘走「同目录临时文件 → `rename` 覆盖」
+/// （[`write_atomic`]），读方要么看到旧的完整文件、要么看到新的完整文件，
+/// 不会看到被截断的半截 TOML。
+///
+/// **互斥**：[`SAVE_LOCK`] 覆盖整段「读旧 → 合并 → 写新」，并发保存不再
+/// 互相吃掉对方的未建模键。
 pub fn save_to_file(config: &TianyanConfig, path: &Path) -> Result<(), TianyanError> {
+    // 整段临界区（含读旧文件）：锁中毒时取回内部值继续，不 panic。
+    let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| TianyanError::Custom(format!("配置保存失败：创建目录失败：{}", e)))?;
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| TianyanError::Custom(format!("配置保存失败：创建目录失败：{}", e)))?;
+        }
     }
 
     let mut new_value = toml::Value::try_from(config)
@@ -163,10 +202,123 @@ pub fn save_to_file(config: &TianyanConfig, path: &Path) -> Result<(), TianyanEr
     let content = toml::to_string_pretty(&new_value)
         .map_err(|e| TianyanError::Custom(format!("配置保存失败：序列化失败：{}", e)))?;
 
-    std::fs::write(path, content)
-        .map_err(|e| TianyanError::Custom(format!("配置保存失败：写入文件失败：{}", e)))?;
+    write_atomic(path, &content)
+}
+
+/// 原子写入：同目录临时文件 → `rename` 覆盖目标。
+///
+/// 临时文件与目标同目录（保证 `rename` 不跨卷、保持同盘原子性）；写或 `rename`
+/// 失败都会清理临时文件，错误统一映射成 `配置保存失败：…`。目标文件已存在时
+/// `rename` 直接覆盖（POSIX `rename` / Windows `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`）。
+fn write_atomic(path: &Path, content: &str) -> Result<(), TianyanError> {
+    let tmp_path = tmp_sibling_path(path);
+
+    if let Err(e) = std::fs::write(&tmp_path, content) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(TianyanError::Custom(format!(
+            "配置保存失败：写入临时文件失败（{}）：{}",
+            tmp_path.display(),
+            e
+        )));
+    }
+
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(TianyanError::Custom(format!(
+            "配置保存失败：替换目标文件失败（{}）：{}",
+            path.display(),
+            e
+        )));
+    }
 
     Ok(())
+}
+
+/// 目标文件同目录下的临时文件名：`{filename}.tmp.{pid}.{nanos}.{seq}`。
+///
+/// 带 pid / 时间 / 序号后缀：多进程（`app` + `gui-native` 并存）与同进程并发
+/// 都不会撞名，避免两个写者互删对方的临时文件。
+fn tmp_sibling_path(path: &Path) -> PathBuf {
+    let base = sibling_base_name(path);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_name = format!("{}.tmp.{}.{}.{}", base, std::process::id(), nanos, seq);
+
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(tmp_name),
+        _ => PathBuf::from(tmp_name),
+    }
+}
+
+/// 目标文件同目录下的坏文件副本名：`{filename}.corrupt-{unix_secs}`。
+fn corrupt_backup_path(path: &Path) -> PathBuf {
+    let base = sibling_base_name(path);
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let backup_name = format!("{}.corrupt-{}", base, secs);
+
+    match path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(backup_name),
+        _ => PathBuf::from(backup_name),
+    }
+}
+
+/// 取目标文件的文件名部分（用于派生同目录的临时/备份文件名）。
+fn sibling_base_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| CONFIG_FILE_NAME.to_string())
+}
+
+/// 解析失败时保留坏文件副本（best effort）：同目录 `{filename}.corrupt-<ts>`。
+///
+/// 返回副本路径（成功）；原文件不存在或复制失败时返回 `None`——失败只 `warn`，
+/// 不阻断错误上抛（回退默认配置的路径必须照旧可用）。
+fn preserve_corrupt_copy(path: &Path) -> Option<PathBuf> {
+    if !path.is_file() {
+        return None;
+    }
+
+    let backup = corrupt_backup_path(path);
+    match std::fs::copy(path, &backup) {
+        Ok(_) => Some(backup),
+        Err(e) => {
+            tracing::warn!(
+                path = %path.display(),
+                backup = %backup.display(),
+                error = %e,
+                "配置解析失败，且未能保留坏文件副本（忽略，继续回退默认配置）"
+            );
+            None
+        }
+    }
+}
+
+/// 构造解析失败错误，并顺手把坏文件留一份副本（[`preserve_corrupt_copy`]）。
+///
+/// `stage` 是既有错误前缀（`构建配置失败：` / `反序列化配置失败：`），文案口径
+/// 与加固前逐字一致；`detail` 为底层错误。
+fn parse_failure(path: &Path, stage: &str, detail: &dyn std::fmt::Display) -> TianyanError {
+    match preserve_corrupt_copy(path) {
+        Some(backup) => tracing::warn!(
+            path = %path.display(),
+            backup = %backup.display(),
+            error = %detail,
+            "配置解析失败，已保留坏文件副本（回退默认配置后可据此排查）"
+        ),
+        None => tracing::warn!(
+            path = %path.display(),
+            error = %detail,
+            "配置解析失败，无可保留的坏文件副本"
+        ),
+    }
+
+    TianyanError::Custom(format!("配置加载失败：{stage}{detail}"))
 }
 
 /// 合并“程序未建模的键”（段保全，T0-6）：以 `new`（当前配置序列化结果）为
@@ -532,6 +684,200 @@ mod tests {
         assert!(
             tianyan::config::last_config_error().is_some(),
             "失败原因应可从诊断槽位查询（含路径上下文）"
+        );
+    }
+
+    /// 一份能过 `validate` 的配置（`ModelsConfig::validate` 要求至少一个 provider）。
+    fn make_valid_config() -> TianyanConfig {
+        use tianyan::config::{ModelCapability, ModelEntry, ProviderConfig};
+
+        let mut config = TianyanConfig::default();
+        config.models.providers = vec![ProviderConfig {
+            name: "test".to_string(),
+            endpoint: "http://localhost:11434/v1".to_string(),
+            api_key: Some("test-key".to_string()),
+            models: vec![ModelEntry {
+                name: "test-model".to_string(),
+                capabilities: vec![ModelCapability::Chat],
+                ..Default::default()
+            }],
+            timeout: 30,
+            first_token_timeout: 300,
+            enabled: true,
+            headers: std::collections::HashMap::new(),
+            thinking_field: None,
+            dialect: None,
+            ..Default::default()
+        }];
+        config
+    }
+
+    /// 列出目录下文件名包含 `needle` 的条目。
+    fn entries_containing(dir: &Path, needle: &str) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .map(|rd| {
+                rd.filter_map(|e| e.ok())
+                    .map(|e| e.path())
+                    .filter(|p| {
+                        p.file_name()
+                            .map(|n| n.to_string_lossy().contains(needle))
+                            .unwrap_or(false)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// 1.3.6 加固：保存→读回内容一致（含原子写后的文件完整性）。
+    #[test]
+    fn test_save_to_file_roundtrip_content_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tianyan.toml");
+
+        let mut config = make_valid_config();
+        config.agent.max_turns = 42;
+        config.storage.data_dir = dir.path().join("data");
+
+        save_to_file(&config, &path).unwrap();
+
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        let expected = toml::to_string_pretty(&toml::Value::try_from(&config).unwrap()).unwrap();
+        assert_eq!(
+            on_disk, expected,
+            "首次保存（无旧文件时无未建模键可合并）落盘内容应与序列化结果逐字一致"
+        );
+
+        // 重新走加载路径：建模值原样回来
+        let reloaded = load_from_file(&path).unwrap();
+        assert_eq!(reloaded.agent.max_turns, 42);
+        assert_eq!(reloaded.storage.data_dir, config.storage.data_dir);
+
+        // 临时文件不得残留
+        assert!(
+            entries_containing(dir.path(), ".tmp.").is_empty(),
+            "原子写完成后不应残留临时文件"
+        );
+    }
+
+    /// 1.3.6 加固（rename 路径）：目标文件已存在时也能成功覆盖，
+    /// 且段保全依旧生效、不遗留临时文件。
+    #[test]
+    fn test_save_to_file_overwrites_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tianyan.toml");
+        std::fs::write(
+            &path,
+            "[agent]\nmax_turns = 7\n\n[custom_section]\nkeep = 'yes'\n",
+        )
+        .unwrap();
+
+        let mut config = make_valid_config();
+        config.agent.max_turns = 55;
+        save_to_file(&config, &path).unwrap();
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            content.contains("max_turns = 55"),
+            "建模值应被覆盖：{content}"
+        );
+        assert!(
+            !content.contains("max_turns = 7\n"),
+            "旧值不得残留：{content}"
+        );
+        assert!(
+            content.contains("custom_section"),
+            "未建模段必须保全：{content}"
+        );
+        assert!(
+            entries_containing(dir.path(), ".tmp.").is_empty(),
+            "rename 覆盖后必须清理临时文件"
+        );
+
+        // 目标文件仍是完整可解析的 TOML
+        let parsed: toml::Value = content.parse().expect("覆盖后应为合法 TOML");
+        assert_eq!(parsed["agent"]["max_turns"].as_integer(), Some(55));
+    }
+
+    /// 1.3.6 加固：解析失败时保留了坏文件副本（`<filename>.corrupt-<ts>`），
+    /// 且副本内容与坏文件一致、原文件不被破坏。
+    #[test]
+    fn test_load_from_file_preserves_corrupt_backup_on_syntax_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tianyan.toml");
+        let broken = "this is not [valid toml = [";
+        std::fs::write(&path, broken).unwrap();
+
+        assert!(load_from_file(&path).is_err(), "非法 TOML 应加载失败");
+
+        let backups = entries_containing(dir.path(), "tianyan.toml.corrupt-");
+        assert_eq!(backups.len(), 1, "应留下恰好一份坏文件副本：{backups:?}");
+        assert_eq!(
+            std::fs::read_to_string(&backups[0]).unwrap(),
+            broken,
+            "副本内容应与坏文件一致"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            broken,
+            "原文件不得被改动"
+        );
+    }
+
+    /// 1.3.6 加固：类型不匹配（语法合法但反序列化失败）也算解析失败，同样留副本。
+    #[test]
+    fn test_load_from_file_preserves_corrupt_backup_on_type_mismatch() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tianyan.toml");
+        let broken = "[agent]\nmax_turns = 'not-a-number'\n";
+        std::fs::write(&path, broken).unwrap();
+
+        assert!(load_from_file(&path).is_err(), "类型不匹配应加载失败");
+
+        let backups = entries_containing(dir.path(), "tianyan.toml.corrupt-");
+        assert_eq!(backups.len(), 1, "应留下一份坏文件副本：{backups:?}");
+        assert_eq!(std::fs::read_to_string(&backups[0]).unwrap(), broken);
+    }
+
+    /// 1.3.6 加固：并发 `save_to_file` 后文件仍是合法 TOML，
+    /// 未建模段不被吃掉（「读旧→合并→写新」在互斥锁内），且无临时文件残留。
+    #[test]
+    fn test_save_to_file_concurrent_writes_stay_valid() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tianyan.toml");
+        std::fs::write(&path, "[custom_section]\nkeep = 'yes'\n").unwrap();
+
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    let mut config = TianyanConfig::default();
+                    config.agent.max_turns = 100 + i;
+                    for _ in 0..10 {
+                        save_to_file(&config, &path).expect("并发保存不应失败");
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().expect("保存线程不应 panic");
+        }
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        let parsed: toml::Value = content.parse().expect("并发保存后文件必须仍是合法 TOML");
+        assert!(
+            parsed.get("custom_section").is_some(),
+            "并发保存不得吃掉未建模段：{content}"
+        );
+        let max_turns = parsed["agent"]["max_turns"]
+            .as_integer()
+            .expect("max_turns 应为整数");
+        assert!(
+            (100..108).contains(&max_turns),
+            "落盘值应是某个线程写的完整值（非半截内容）：{max_turns}"
+        );
+        assert!(
+            entries_containing(dir.path(), ".tmp.").is_empty(),
+            "并发保存后不得残留临时文件"
         );
     }
 }

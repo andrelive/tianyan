@@ -704,3 +704,85 @@ fn test_should_touch_access_by_content_not_shape() {
     let file = ContextEntry::new_file(uri);
     assert!(should_touch_access(&file), "文件条目恒记");
 }
+
+/// P0：`move_entry` 不得让被移动条目的断言（`vfs_facts`）与实体关联消失。
+///
+/// 判别力：去掉 `VirtualFileSystemImpl::move_entry` 里的 `move_entry_structure`
+/// 调用，本条两条断言红——`delete_entry(source)` 会按源 URI 前缀级联删掉
+/// `vfs_facts` 与 `vfs_entry_entities`（ADR-058/059）。reorg 归档、技能归档、
+/// snapshot GC 的 `move_entry` 都走同一条路径。
+#[tokio::test]
+async fn test_move_entry_preserves_facts_and_entity_links() {
+    use std::sync::Arc;
+
+    use crate::config::StorageConfig;
+    use crate::db::Database;
+    use crate::test_utils::InMemoryVectorStorage;
+    use crate::vfs::backend::SqliteBackend;
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = StorageConfig {
+        data_dir: dir.path().into(),
+        ..Default::default()
+    };
+    let db = Database::open_in_memory().unwrap();
+    db.init_schemas().await.unwrap();
+    let backend = Arc::new(SqliteBackend::new(db.clone()));
+    backend.ensure_schema().await.unwrap();
+    let vfs = VirtualFileSystemImpl::new(backend, Arc::new(InMemoryVectorStorage::new()), config);
+
+    let source = TianyanUri::new(
+        ContextNamespace::Memory,
+        vec!["facts".to_string(), "a".to_string()],
+    );
+    let dest = TianyanUri::new(
+        ContextNamespace::Memory,
+        vec!["facts".to_string(), "b".to_string()],
+    );
+    vfs.create_file(&source).await.unwrap();
+    vfs.write(&source, ContentLevel::Detail, "正文")
+        .await
+        .unwrap();
+    {
+        let conn = db.lock().await;
+        conn.execute(
+            "INSERT INTO vfs_facts(subject, predicate, object, source_uri, confidence)
+             VALUES('用户', 'preference', '简洁表格', ?1, 0.6)",
+            rusqlite::params![source.to_string()],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO vfs_entities(id, kind, name, aliases) VALUES('用户', 'person', '用户', '[]')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO vfs_entry_entities(uri, entity_id, salience) VALUES(?1, '用户', 1.0)",
+            rusqlite::params![source.to_string()],
+        )
+        .unwrap();
+    }
+
+    vfs.move_entry(&source, &dest).await.unwrap();
+
+    let conn = db.lock().await;
+    let facts: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM vfs_facts WHERE source_uri = ?1",
+            rusqlite::params![dest.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        facts, 1,
+        "move 后断言必须仍挂在目标条目上（不得被级联删除）"
+    );
+    let links: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM vfs_entry_entities WHERE uri = ?1",
+            rusqlite::params![dest.to_string()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(links, 1, "实体关联必须随条目迁移");
+}

@@ -100,6 +100,15 @@ pub struct SessionWorkingSet {
     pending_notice_upto: AtomicI64,
     /// 最后活动时间（空闲卸载判定）。
     last_activity: TokioMutex<Instant>,
+    /// `append` 与 `ensure_fresh` 的串行化锁。
+    ///
+    /// 为什么需要：`append` 的三步（落库 → 内存 push → 推进 `last_seq`）跳越 await
+    /// 点。并发写者（后台任务完成通知在会话锁外 `persist_system_message`）若在
+    /// 中间触发 `ensure_fresh` 的比对，会看到 db_last 已前移而 `last_seq` 还没推进
+    /// → 误报「写侧收口违规」+ 重建（段里已含该消息）→ 原 append 恢复后再 push
+    /// 一次 → 重复条目 + `seq = start_seq + idx` 映射整体错位。
+    /// `ensure_fresh` 的比对与重建也在这把锁内，两端就串成一条。
+    append_lock: TokioMutex<()>,
     /// 边界消息推送回调槽（与注册表共享同一实例，见 [`BoundaryPushSlot`]）。
     boundary_push: Arc<BoundaryPushSlot>,
 }
@@ -122,6 +131,7 @@ impl SessionWorkingSet {
             notice_cursor: AtomicI64::new(-1),
             pending_notice_upto: AtomicI64::new(-1),
             last_activity: TokioMutex::new(Instant::now()),
+            append_lock: TokioMutex::new(()),
             boundary_push,
         }
     }
@@ -380,6 +390,11 @@ impl SessionWorkingSet {
     /// **相同长度**、或两个写操作在窗口内相互抵消（delete+redo 复原长度）时
     /// 检测不到；仅 header 变化也不在信号内。故**不得**用它替代写侧收口。
     async fn ensure_fresh(&self) -> Result<()> {
+        // 与 `append` 同一把锁（见字段文档）：append 的三步跳 await 点，比对若
+        // 落在中间会误判「有写路径绕过工作集」并重建（随后原 append 再 push →
+        // 重复条目）。持锁后 append 要么已完成（db_last == last_seq，不重建），
+        // 要么尚未开始（重建后 append 再 append 一次——顺序也正确）。
+        let _guard = self.append_lock.lock().await;
         let db_last = self.store.last_seq(&self.session_id).await?;
         if db_last != self.last_seq() {
             tracing::warn!(
@@ -418,20 +433,29 @@ impl SessionWorkingSet {
     ///
     /// `index_fts = false` 用于子智能体会话（ADR-026：不索引 FTS）。
     pub async fn append(&self, msg: &StructuredMessage, index_fts: bool) -> Result<i64> {
-        let seq = if index_fts {
-            self.store.append_message(&self.session_id, msg).await?
-        } else {
-            self.store
-                .append_message_no_fts(&self.session_id, msg)
-                .await?
+        // 三步（落库 → 内存 push → 推进 last_seq）对外原子：见 `append_lock` 字段文档。
+        // 锁在回调之前释放（回调可能重入工作集，如再 `ensure`，持锁回调会自死锁）。
+        let seq = {
+            let _guard = self.append_lock.lock().await;
+            let seq = if index_fts {
+                self.store.append_message(&self.session_id, msg).await?
+            } else {
+                self.store
+                    .append_message_no_fts(&self.session_id, msg)
+                    .await?
+            };
+            let mut st = self.state.write().await;
+            st.structured_messages.push(msg.clone());
+            st.last_activity = Instant::now();
+            drop(st);
+            // 按**库返回的**真实 seq 落位（此前自推 `last_seq()+1`：绕过工作集的
+            // 直写/并发写会让自推值与库实际分配值错位）。
+            //
+            // `fetch_max` 而非 `store`：并发 append 完成顺序不保证与取号顺序
+            // 一致——`store` 会把已推进的库尾回拨（漏判 `has_pending_notice`）。
+            self.last_seq.fetch_max(seq, Ordering::SeqCst);
+            seq
         };
-        let mut st = self.state.write().await;
-        st.structured_messages.push(msg.clone());
-        st.last_activity = Instant::now();
-        drop(st);
-        // 按**库返回的**真实 seq 落位（此前自推 `last_seq()+1`：绕过工作集的
-        // 直写/并发写会让自推值与库实际分配值错位）
-        self.last_seq.store(seq, Ordering::SeqCst);
         // ADR-028「落库即推送」（ADR-035 §3 补记）：写侧收口后所有写入经工作集，
         // 边界消息（System 通知 / 压缩点）的推送改挂此处——与旧
         // `BroadcastingSessionManager` 同门控、同映射（core 不感知通道，
@@ -961,6 +985,55 @@ mod tests {
         assert_eq!(ws.last_seq(), 2);
         assert_eq!(ws.last_consumed_seq(), 2, "重建后应视为已消费到库尾");
         assert!(!ws.has_unconsumed(), "重建后不应有未消费消息（T1-24 语义）");
+    }
+
+    /// H3 回归：并发 `append` 与 `ensure` 不得产生重复条目 / `last_seq` 回退。
+    ///
+    /// 判别力：把 `append_lock` 去掉（回到「三步跳 await」+ `last_seq.store`），
+    /// 并发下 `ensure` 的 `ensure_fresh` 会在 append 的落库与内存 push 之间看到
+    /// `db_last != last_seq` → 重建（段里已含该消息）→ 原 append 再 push → 重复
+    /// 一条；`store` 乱序完成还会把 `last_seq` 回拨。两者任一发生即红。
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn test_concurrent_append_and_ensure_never_duplicates() {
+        let store = test_store().await;
+        create_session(&store, "s1").await;
+        let reg = Arc::new(WorkingSetRegistry::new(Some(store)));
+        let ws = reg.ensure("s1").await.unwrap();
+
+        let mut tasks = Vec::new();
+        for i in 0..24 {
+            let ws = ws.clone();
+            tasks.push(tokio::spawn(async move {
+                ws.append(&user_msg("s1", &format!("m{i}")), true)
+                    .await
+                    .unwrap();
+            }));
+        }
+        for _ in 0..12 {
+            let reg = reg.clone();
+            tasks.push(tokio::spawn(async move {
+                let _ = reg.ensure("s1").await.unwrap();
+            }));
+        }
+        for t in tasks {
+            t.await.unwrap();
+        }
+
+        let n = ws.message_count().await;
+        assert_eq!(n, 24, "并发 append 不得重复或丢失（实际 {n} 条）");
+        let last = ws.last_seq();
+        assert_eq!(last, 23, "库尾 seq 必须推到 23（`store` 乱序回拨会小于它）");
+        let seqs: Vec<i64> = ws
+            .delta_since(-1)
+            .await
+            .into_iter()
+            .map(|(seq, _)| seq)
+            .collect();
+        assert_eq!(
+            seqs,
+            (0..24).collect::<Vec<_>>(),
+            "段内 seq 必须连续无重复（重复条目会把索引映射整体错位）"
+        );
     }
 
     #[tokio::test]

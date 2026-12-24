@@ -134,6 +134,11 @@ impl DynamicToolExecutor for ScheduleTaskTool {
             workspace: args.workspace,
             prompt: args.prompt,
         };
+        // 与 REST 创建**同一份**校验（名称 / 指令非空、间隔 ≥ 60、日历时刻可解析、
+        // 星期合法）：装配层的通道消费者是直调 `manager.create`，不过这里就没人拦得住
+        // `{"kind":"daily","at":"25:99"}` 这类「永不触发」的规格落盘。
+        crate::scheduled_tasks::manager::validate_create(&req)
+            .map_err(|e| TianyanError::Custom(format!("tool: schedule_task {e}")))?;
         // 经通道发送创建请求（不持有 manager），等待装配层消费者响应
         let (resp_tx, resp_rx) = oneshot::channel();
         let request = TaskAdminRequest::Create { req, resp_tx };

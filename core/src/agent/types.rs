@@ -257,6 +257,40 @@ impl TurnKind {
     }
 }
 
+/// 一轮的结局（`Agent::finish_turn` 的输入）：决定「本轮注入过的通知算不算已交付」。
+///
+/// 为什么不是 `cancelled: bool`：取消与**失败**在旧布尔信号里不可区分——
+/// `apply_loop_result` 的 `Err` 分支不外抛、唤醒轮三次重试耗尽同样传
+/// `cancelled=false`，于是一轮失败的轮也会把 `notice_cursor` 前推到库尾：模型
+/// 从未读到那些通知，`has_pending_notice()` 却已为假、不再补唤醒（用户症状：
+/// 「后台命令完成却没有汇总」）。at-least-once 的落地点在 `Agent::finish_turn` ①
+/// ——只有 [`TurnOutcome::Success`] 才确认交付。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnOutcome {
+    /// 正常收尾（含空输出 / 达到轮数上限）：本轮注入的通知算已交付。
+    Success,
+    /// 用户「停止」：不确认交付，且不续跑、不补唤醒。
+    Cancelled,
+    /// 失败（请求 / 加载 / 模型选择无效 / 重试耗尽）：不确认交付（通知下次重投），
+    /// 但不续跑也不补唤醒（失败后立刻再唤醒同一条通知只会原地再失败）。
+    Failed,
+}
+
+impl TurnOutcome {
+    /// 本轮注入的通知是否算「已交付」（只有正常收尾才算——at-least-once 的唯一判据）。
+    pub fn commits_notice(self) -> bool {
+        matches!(self, TurnOutcome::Success)
+    }
+
+    /// 是否停止自动接力链（取消或失败：不 flush 续跑、不补唤醒）。
+    ///
+    /// 失败也停：轮内重试已用尽（`WAKE_RETRY_LIMIT`），再补一发只会原地再失败；
+    /// 通知留在库里，用户下一条消息 / 下一次后台任务完成会自然把它带进来。
+    pub fn stops_auto_chain(self) -> bool {
+        !self.commits_notice()
+    }
+}
+
 /// 工具执行结果事件（Observation chunk 携带）。
 ///
 /// 工具执行完成后随观察结果透传：耗时/成败/错误结构化下发，

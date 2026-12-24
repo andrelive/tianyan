@@ -323,6 +323,113 @@ impl ScheduledAgentTaskHandler {
     }
 }
 
+/// 间隔下限（秒）：个人 PC 上更短的间隔只会刷屏（创建 / 更新 / 工具同一口径）。
+const MIN_INTERVAL_SECS: u64 = 60;
+
+/// 时刻字符串是否**能被调度器解析**（= 该任务至少存在一个绝对时刻点）。
+///
+/// 复用 `Schedule` 自己的实现（`most_recent_occurrence` / `next_occurrence_after`
+/// 内部走同一个 `parse_time` / `parse_datetime`）——**不在这里写第二份时间解析**：
+/// 否则「校验认为合法」与「调度器算不出时刻点（→ 永不触发）」会分叉，正是 H6 的
+/// 那类静默失效。日历类规格的 `at` 解析不出来时两个函数都返回 `None`，合法时刻
+/// 必有其一（过去的 `Once` 命中前者、未来的命中后者）。
+///
+/// `Every` 是相对语义（两者恒 `None`），不适用本函数（间隔另有下限校验）。
+fn occurrence_resolvable(schedule: &tianyan::scheduler::Schedule, now: i64) -> bool {
+    schedule.most_recent_occurrence(now).is_some() || schedule.next_occurrence_after(now).is_some()
+}
+
+/// 校验一条**调度规格**（间隔下限 / 日历时刻可解析 / 星期合法）。
+///
+/// 时刻合法性一律交给 `Schedule` 自己的解析（见 [`occurrence_resolvable`]）。
+fn validate_schedule(
+    schedule: &tianyan::scheduler::Schedule,
+    now: i64,
+) -> Result<(), TianyanError> {
+    match schedule {
+        tianyan::scheduler::Schedule::Every { secs } => {
+            if *secs < MIN_INTERVAL_SECS {
+                return Err(TianyanError::invalid_input(format!(
+                    "server: scheduled_tasks: 间隔最小 {MIN_INTERVAL_SECS} 秒（收到 {secs} 秒）"
+                )));
+            }
+        }
+        tianyan::scheduler::Schedule::Daily { at } => {
+            if !occurrence_resolvable(schedule, now) {
+                return Err(TianyanError::invalid_input(format!(
+                    "server: scheduled_tasks: 每天的时刻必须能解析为 HH:MM（收到 {at:?}），\
+                     否则这个任务永远不会触发"
+                )));
+            }
+        }
+        tianyan::scheduler::Schedule::Weekly { weekdays, at } => {
+            // 空 weekdays 的 Weekly 语义上是「永不触发」（`most_recent_occurrence`
+            // 直接返回 None），写进磁盘只会留下一个看不见的死任务
+            if weekdays.is_empty() {
+                return Err(TianyanError::invalid_input(
+                    "server: scheduled_tasks: 每周任务至少要选一天（weekdays 不能为空）",
+                ));
+            }
+            if let Some(bad) = weekdays.iter().find(|d| !(1..=7).contains(*d)) {
+                return Err(TianyanError::invalid_input(format!(
+                    "server: scheduled_tasks: weekdays 取值为 1（周一）…7（周日），收到 {bad}"
+                )));
+            }
+            if !occurrence_resolvable(schedule, now) {
+                return Err(TianyanError::invalid_input(format!(
+                    "server: scheduled_tasks: 每周的时刻必须能解析为 HH:MM（收到 {at:?}），\
+                     否则这个任务永远不会触发"
+                )));
+            }
+        }
+        tianyan::scheduler::Schedule::Once { at } => {
+            if !occurrence_resolvable(schedule, now) {
+                return Err(TianyanError::invalid_input(format!(
+                    "server: scheduled_tasks: 一次性任务的时刻必须能解析为本地日期时间\
+                     （YYYY-MM-DDTHH:MM，收到 {at:?}）"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// **创建请求校验**（REST create 与工具创建共用这一份；`update` 的逐字段校验见
+/// [`apply_update`]，两者对「名称 / 指令非空、间隔 ≥ 60 秒」同口径）。
+///
+/// 为什么创建必须有校验（审查 H6）：
+/// - `CreateScheduledTaskRequest.interval_secs` 是 `#[serde(default)]`，缺省 0 会被
+///   [`ScheduledAgentTask::effective_schedule`] 兜成 `Every { secs: 1 }` —— 每分钟
+///   起一轮**完整 agent**；
+/// - `{"schedule":{"kind":"daily","at":"25:99"}}` 照收：时间解析返回 `None` →
+///   `most_recent_occurrence` 恒 `None` → 任务写进磁盘却永不触发（静默失效）。
+///
+/// 非法一律 `invalid_input`（handler 映射 400），不做字符串分类。
+pub(crate) fn validate_create(req: &CreateScheduledTaskRequest) -> Result<(), TianyanError> {
+    if req.name.trim().is_empty() {
+        return Err(TianyanError::invalid_input(
+            "server: scheduled_tasks: 任务名称不能为空",
+        ));
+    }
+    if req.prompt.trim().is_empty() {
+        return Err(TianyanError::invalid_input(
+            "server: scheduled_tasks: 任务指令不能为空",
+        ));
+    }
+    let now = chrono::Utc::now().timestamp();
+    match &req.schedule {
+        // 显式调度规格优先（`interval_secs` 此时只作旧版本兼容双写）
+        Some(schedule) => validate_schedule(schedule, now),
+        // 没给 `schedule` → 落到间隔制；缺省 `interval_secs = 0` 在这里被拒
+        None => validate_schedule(
+            &tianyan::scheduler::Schedule::Every {
+                secs: req.interval_secs,
+            },
+            now,
+        ),
+    }
+}
+
 /// 把**部分字段**更新应用到任务定义（纯函数：校验 + 落盘双写 + 重算 `next_run_at`）。
 ///
 /// 抽成自由函数是为了可测：`update` 要碰调度器注册（装配件），而「哪些字段被改、
@@ -371,12 +478,23 @@ fn apply_update(
     if let Some(enabled) = req.enabled {
         task.enabled = enabled;
     }
-    // 间隔下限与创建 / 工具同口径：个人 PC 上更短的间隔只会刷屏
+    // 本次给的调度规格按**创建同口径**完整校验（间隔下限 / 时刻可解析 / 星期合法）——
+    // `{"kind":"daily","at":"25:99"}` 这类「解析不出来 → 永不触发」的规格必须在这里
+    // 就拒掉，而不是悄悄写进磁盘。
+    match (&req.schedule, req.interval_secs) {
+        (Some(schedule), _) => validate_schedule(schedule, now)?,
+        (None, Some(secs)) => {
+            validate_schedule(&tianyan::scheduler::Schedule::Every { secs }, now)?
+        }
+        (None, None) => {}
+    }
+    // 没改规格的编辑仍守住间隔下限（与既有行为一致）：历史脏数据（如 at 解析不出来的
+    // 旧任务）不该连改名 / 停用都做不到，所以这里只查间隔，不重查日历时刻。
     if let tianyan::scheduler::Schedule::Every { secs } = task.effective_schedule() {
-        if secs < 60 {
-            return Err(TianyanError::invalid_input(
-                "server: scheduled_tasks: 间隔最小 60 秒",
-            ));
+        if secs < MIN_INTERVAL_SECS {
+            return Err(TianyanError::invalid_input(format!(
+                "server: scheduled_tasks: 间隔最小 {MIN_INTERVAL_SECS} 秒（收到 {secs} 秒）"
+            )));
         }
     }
     // 落盘双写：`schedule` → `interval_secs`（旧版本读新文件仍能跑）
@@ -546,6 +664,10 @@ impl ScheduledAgentTaskManager {
     }
 
     /// 创建定时任务（持久化 + 注册进调度器）。
+    ///
+    /// **调用方必须先过 [`validate_create`]**：本方法只负责「落盘 + 注册」，不做参数
+    /// 校验（`create` 的签名保持「总是成功」，装配层的工具通道消费者直调它）。REST
+    /// 路径在 `handlers::create_task` 里先校验（→ 400）再调用。
     pub async fn create(self: &Arc<Self>, req: &CreateScheduledTaskRequest) -> ScheduledAgentTask {
         let mut task = ScheduledAgentTask::new(
             req.name.clone(),
@@ -925,6 +1047,151 @@ mod tests {
         };
         let task = apply_update(&old, &req, 1_800_000_000).expect("空工作区应合法");
         assert!(task.workspace.is_empty());
+    }
+
+    /// 创建请求样本：合法的最小请求（间隔制 60 秒）。
+    fn create_sample() -> CreateScheduledTaskRequest {
+        CreateScheduledTaskRequest {
+            name: "收盘复盘".to_string(),
+            interval_secs: 60,
+            schedule: None,
+            missed: None,
+            workspace: "F:\\trade".to_string(),
+            prompt: "跑收盘管线".to_string(),
+        }
+    }
+
+    /// 审查 H6：**缺省 `interval_secs`（= 0）的创建请求必须被拒**。
+    ///
+    /// 判别力：`CreateScheduledTaskRequest.interval_secs` 是 `#[serde(default)]`，
+    /// 缺省 0 会被 `effective_schedule()` 兜成 `Every { secs: 1 }` → 每分钟起一轮
+    /// 完整 agent。把 `validate_create` 里 `None` 分支的间隔校验删掉，本用例立刻红。
+    #[test]
+    fn create_rejects_default_interval_secs() {
+        let req: CreateScheduledTaskRequest = serde_json::from_str(
+            r#"{"name":"收盘复盘","workspace":"F:\\trade","prompt":"跑收盘管线"}"#,
+        )
+        .expect("缺省 interval_secs 的请求应可解析");
+        assert_eq!(req.interval_secs, 0, "缺省即 0 —— 这是 H6 的入口");
+        assert!(
+            req.schedule.is_none() && req.missed.is_none(),
+            "缺省 schedule/missed 也是 None"
+        );
+        let err = validate_create(&req).expect_err("缺省间隔必须被拒");
+        assert!(
+            err.is_invalid_input(),
+            "应是 invalid_input（handler 映射 400），实际：{err}"
+        );
+    }
+
+    /// 间隔下限 60 秒：59 拒、60 过（`schedule=None + interval_secs` 与
+    /// `schedule=Every` 两种写法同口径）。
+    #[test]
+    fn create_interval_bounds_are_60_secs() {
+        let mut req = create_sample();
+        req.interval_secs = 59;
+        let err = validate_create(&req).expect_err("interval_secs = 59 必须被拒");
+        assert!(err.is_invalid_input(), "实际：{err}");
+
+        req.interval_secs = 60;
+        validate_create(&req).expect("interval_secs = 60 应通过");
+
+        req.schedule = Some(tianyan::scheduler::Schedule::Every { secs: 59 });
+        let err = validate_create(&req).expect_err("Every { secs: 59 } 必须被拒");
+        assert!(err.is_invalid_input(), "实际：{err}");
+
+        req.schedule = Some(tianyan::scheduler::Schedule::Every { secs: 60 });
+        validate_create(&req).expect("Every { secs: 60 } 应通过");
+    }
+
+    /// 空名称 / 空指令：创建与更新同口径（去空白后非空）。
+    #[test]
+    fn create_rejects_blank_name_and_prompt() {
+        let mut req = create_sample();
+        req.name = "   ".to_string();
+        assert!(validate_create(&req)
+            .expect_err("空名称必须被拒")
+            .is_invalid_input());
+
+        let mut req = create_sample();
+        req.prompt = String::new();
+        assert!(validate_create(&req)
+            .expect_err("空指令必须被拒")
+            .is_invalid_input());
+    }
+
+    /// 日历类规格的**时刻必须可解析**：`25:99` 这类「解析不出来 → 永不触发」的
+    /// 规格必须在创建时被拒（H6 的第二个入口）。
+    ///
+    /// 判别力：时刻合法性走 `Schedule` 自己的解析（`most_recent_occurrence` /
+    /// `next_occurrence_after`）——只校验 `Every` 间隔的实现会让下面每一条都通过。
+    #[test]
+    fn create_rejects_unparsable_calendar_schedules() {
+        let mut req = create_sample();
+        for bad in [
+            tianyan::scheduler::Schedule::Daily { at: "25:99".into() },
+            tianyan::scheduler::Schedule::Daily { at: String::new() },
+            tianyan::scheduler::Schedule::Weekly {
+                weekdays: vec![1],
+                at: "25:99".into(),
+            },
+            tianyan::scheduler::Schedule::Weekly {
+                weekdays: vec![],
+                at: "09:00".into(),
+            },
+            tianyan::scheduler::Schedule::Weekly {
+                weekdays: vec![0],
+                at: "09:00".into(),
+            },
+            tianyan::scheduler::Schedule::Weekly {
+                weekdays: vec![8],
+                at: "09:00".into(),
+            },
+            tianyan::scheduler::Schedule::Once {
+                at: "not-a-date".into(),
+            },
+            tianyan::scheduler::Schedule::Once {
+                at: "2026-13-45T99:99".into(),
+            },
+        ] {
+            req.schedule = Some(bad.clone());
+            let err = validate_create(&req).expect_err(&format!("非法调度必须被拒：{bad:?}"));
+            assert!(err.is_invalid_input(), "{bad:?} → 实际：{err}");
+        }
+    }
+
+    /// 正常创建**仍然成功**：合法的间隔制与三种日历类规格都放行。
+    #[test]
+    fn create_accepts_valid_requests() {
+        validate_create(&create_sample()).expect("合法间隔制应通过");
+
+        for ok in [
+            tianyan::scheduler::Schedule::Daily { at: "15:30".into() },
+            tianyan::scheduler::Schedule::Weekly {
+                weekdays: vec![1, 3, 5],
+                at: "09:00".into(),
+            },
+            tianyan::scheduler::Schedule::Once {
+                at: "2099-11-05T15:30".into(),
+            },
+        ] {
+            let mut req = create_sample();
+            req.schedule = Some(ok.clone());
+            validate_create(&req).unwrap_or_else(|e| panic!("合法调度应通过 {ok:?}：{e}"));
+        }
+    }
+
+    /// 更新路径同口径：`daily at` 非法同样 `invalid_input`（不能只在创建拦、
+    /// 编辑时又放进一个永不触发的规格）。
+    #[test]
+    fn update_rejects_unparsable_calendar_schedule() {
+        let old = sched_sample();
+        let req = UpdateScheduledTaskRequest {
+            schedule: Some(tianyan::scheduler::Schedule::Daily { at: "25:99".into() }),
+            ..Default::default()
+        };
+        let err = apply_update(&old, &req, 1_800_000_000).expect_err("非法时刻必须被拒");
+        assert!(err.is_invalid_input(), "实际：{err}");
     }
 
     /// 「按 id 或名称定位」的**歧义**与**候选提示**（工具侧 `task` 参数靠它）。

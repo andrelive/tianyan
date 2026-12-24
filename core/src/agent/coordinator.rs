@@ -85,7 +85,7 @@ use async_trait::async_trait;
 
 use crate::agent::agent_core::Agent;
 use crate::agent::stream_forward::spawn_null_forwarder;
-use crate::agent::types::{AgentResponse, AgentState, StreamEventSender, TurnKind};
+use crate::agent::types::{AgentResponse, AgentState, StreamEventSender, TurnKind, TurnOutcome};
 use crate::common::error::Result;
 use crate::common::types::Message;
 
@@ -332,7 +332,7 @@ impl AgentCoordinator for Agent {
 
         // 2-6. 共享编排骨架：快照 → 持久化 → 上下文 → AgentLoop → 结果 → 指标 → 压缩
         // 非流式路径无可取消源（HTTP 请求生命周期内），传 None
-        let response = self
+        let (response, outcome) = self
             .run_agent_turn(
                 &state,
                 session_id,
@@ -353,18 +353,19 @@ impl AgentCoordinator for Agent {
             .await?;
 
         // 收尾（唯一出口）：非流式没有 `turn_state` 可发，只清槽。
-        // 非流式路径没有取消源（`cancel` 传 None），`cancelled` 恒为 false。
-        self.finish_turn(session_id, None, TurnKind::User, false)
+        // 结局来自本轮真实结局（非流式没有取消源，只可能是 Success / Failed）。
+        self.finish_turn(session_id, None, TurnKind::User, outcome)
             .await;
+        let stop = outcome.stops_auto_chain();
         // 锁释放后才 flush「压缩后续跑」：锁内唤醒会被 `turn_try_lock` 判为
         // 「已有 loop 在跑」而丢弃（ADR-053 实测 bug）。
         drop(turn_guard);
-        self.flush_continuation_unless_cancelled(session_id, false)
+        self.flush_continuation_unless_cancelled(session_id, stop)
             .await;
         // 放锁后再判一次「有没有未交付通知」：落在轮内最后一个检查点之后的通知
         // 只能靠这里补一发，否则没有任何人再唤醒（2026-12-14 实测缺口的落点）。
-        // 非流式路径没有取消源 → `cancelled` 恒为 false。
-        self.wake_for_pending_notice(session_id, false).await;
+        // 失败也停（重试已用尽，再补一发只会原地再失败；通知留在库里）。
+        self.wake_for_pending_notice(session_id, stop).await;
         Ok(response)
     }
 
@@ -396,8 +397,13 @@ impl AgentCoordinator for Agent {
             Err(e) => {
                 // 早期失败出口也必须走唯一收尾：否则加载失败会留下残留取消槽，
                 // `has_active_turn` 恒真 → 快照帧永久 running、停止端点恒 cancelling。
-                self.finish_turn(session_id, Some(&sender), TurnKind::User, false)
-                    .await;
+                self.finish_turn(
+                    session_id,
+                    Some(&sender),
+                    TurnKind::User,
+                    TurnOutcome::Failed,
+                )
+                .await;
                 sender.send_error(&format!("处理失败：{}", e)).await;
                 return Ok(());
             }
@@ -412,8 +418,13 @@ impl AgentCoordinator for Agent {
             Err(e) => {
                 // 选择不合法是「前端/调用方可以修正的错误」：走与加载失败相同的早期
                 // 出口（finish_turn 清槽 + idle；error 事件让前端看见「发送失败」）。
-                self.finish_turn(session_id, Some(&sender), TurnKind::User, false)
-                    .await;
+                self.finish_turn(
+                    session_id,
+                    Some(&sender),
+                    TurnKind::User,
+                    TurnOutcome::Failed,
+                )
+                .await;
                 sender.send_error(&format!("模型选择无效：{e}")).await;
                 return Ok(());
             }
@@ -428,7 +439,10 @@ impl AgentCoordinator for Agent {
             .await;
         // 共享编排骨架：快照 → 持久化 → 上下文 → run_stream → 流式事件 → 指标 → 压缩
         // （do_compress = true：修复流式路径缺失压缩检查的漂移，与 process_message 对齐）
-        let _ = self
+        //
+        // 结局从返回值拿：失败的轮（循环 Err）不外抛，只有它能把「通知已交付」
+        // 判成假（否则模型没读到的通知会被记成已交付、再也不补发）。
+        let outcome = match self
             .run_agent_turn(
                 &state,
                 session_id,
@@ -448,7 +462,14 @@ impl AgentCoordinator for Agent {
                     provider: resolved.provider,
                 },
             )
-            .await;
+            .await
+        {
+            Ok((_, outcome)) => outcome,
+            Err(e) => {
+                tracing::warn!(session = %session_id, error = %e, "本轮编排失败（按失败收尾）");
+                TurnOutcome::Failed
+            }
+        };
         // 收尾（唯一出口，见 `Agent::finish_turn` 的文档）：清会话取消槽 +
         // 发 `turn_state(idle)`（与开头 running 配对，ADR-035 §9）。
         //
@@ -459,12 +480,9 @@ impl AgentCoordinator for Agent {
         // 恒 running、停止端点恒 cancelling，前端按钮再也按不回来（2026-12-14 实测）。
         //
         // `cancelled` 在这里就要算出来：它同时决定「本轮注入的通知算不算已交付」
-        // （见 `finish_turn` 的 ①）与「续跑意图丢不丢」。
-        let cancelled = cancel
-            .as_ref()
-            .map(|c| c.load(std::sync::atomic::Ordering::SeqCst))
-            .unwrap_or(false);
-        self.finish_turn(session_id, Some(&sender), TurnKind::User, cancelled)
+        // （见 `finish_turn` 的 ①）与「续跑意图丢不丢」——现在由 `outcome` 承担：
+        // 取消 / 失败都不得确认通知交付，也不得续跑 / 补唤醒。
+        self.finish_turn(session_id, Some(&sender), TurnKind::User, outcome)
             .await;
 
         // 用户停止时**丢弃**续跑意图：`pending_continuation` 是「压缩后接着干」的
@@ -474,12 +492,14 @@ impl AgentCoordinator for Agent {
         // 新轮接手，界面上一直是「思考中 + 工具步骤」）。
         // idle 之后再放锁、再 flush：前端先看到这一轮收尾，再看到下一轮开始
         // （顺序与唤醒轮一致）；锁内唤醒会被 `turn_try_lock` 丢弃。
+        let stop = outcome.stops_auto_chain();
         drop(turn_guard);
-        self.flush_continuation_unless_cancelled(session_id, cancelled)
+        self.flush_continuation_unless_cancelled(session_id, stop)
             .await;
         // 同上：轮外补偿唤醒（用户轮 / 唤醒轮共用同一处判断）。
         // 被「停止」的轮不得补唤醒（否则收尾立刻起一条新轮，用户看到「停不下来」）。
-        self.wake_for_pending_notice(session_id, cancelled).await;
+        // 失败同样不得补唤醒（重试已用尽，再补一发只会原地再失败）。
+        self.wake_for_pending_notice(session_id, stop).await;
         Ok(())
     }
 
