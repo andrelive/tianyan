@@ -124,6 +124,15 @@ impl FactsRepo {
             .transaction()
             .map_err(|e| TianyanError::Custom(format!("db: 事实写入事务开启失败：{e}")))?;
 
+        // 记忆本体 v0 第七批：subject 必须是实体 id（压空白 + 小写）——
+        // 归一 + 确保实体存在（同一事务；不覆盖已有实体的 kind / name / aliases）。
+        let subject = crate::memory::ensure_entity_on(&tx, subject)
+            .map_err(|e| TianyanError::Custom(format!("db: 实体写入失败：{e}")))?;
+        if subject.is_empty() {
+            return Err(TianyanError::invalid_input("db: 事实 subject 不能为空"));
+        }
+        let subject = subject.as_str();
+
         // ① 同值已存在（同 subject/predicate/object/source_uri 由唯一索引保证至多一行）：
         //    只刷新置信度，不动状态——它若已被取代，再见到一次旧说法不该让它复活。
         let same: Option<(i64, f64)> = tx
@@ -405,6 +414,56 @@ mod tests {
             Some("tianyan://memory/facts/a")
         );
         assert_eq!(repo.violating_topics().await.unwrap(), 0);
+    }
+
+    /// 记忆本体 v0 第七批：subject 必须是实体 id——put 归一（压空白 + 小写）并自动建实体；
+    /// 已存在的实体不覆盖（kind / name 保留已有）。
+    #[tokio::test]
+    async fn test_put_normalizes_subject_to_entity_id() {
+        let db = Database::open_in_memory().expect("内存库");
+        db.init_schemas().await.expect("schema 初始化");
+        let repo = FactsRepo::new(db.clone());
+        repo.put("Godot 4.7", "constraint", "x", 0.6, "tianyan://m/a")
+            .await
+            .unwrap();
+        let facts = repo.facts_of("tianyan://m/a").await.unwrap();
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].subject, "godot 4.7", "subject 归一为实体 id");
+
+        let (kind, name): (String, String) = {
+            let conn = db.lock().await;
+            conn.query_row(
+                "SELECT kind, name FROM vfs_entities WHERE id = 'godot 4.7'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(kind, "other", "新建实体默认 kind=other");
+        assert_eq!(name, "Godot 4.7", "name 保留原文展示");
+
+        // 已存在的实体不被覆盖
+        {
+            let conn = db.lock().await;
+            conn.execute(
+                "UPDATE vfs_entities SET kind = 'project' WHERE id = 'godot 4.7'",
+                [],
+            )
+            .unwrap();
+        }
+        repo.put("GODOT 4.7", "constraint", "y", 0.6, "tianyan://m/b")
+            .await
+            .unwrap();
+        let kind: String = {
+            let conn = db.lock().await;
+            conn.query_row(
+                "SELECT kind FROM vfs_entities WHERE id = 'godot 4.7'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(kind, "project", "不覆盖已有 kind");
     }
 
     /// 同值重复写入：刷新置信度，**不叠行**（唯一索引 + 查重路径）。

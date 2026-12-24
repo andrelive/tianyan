@@ -174,8 +174,9 @@ impl MemoryWriter {
                 }
                 if let Some(first) = draft.facts.first() {
                     let first_predicate = canonical_predicate(&first.predicate);
+                    let first_subject = super::normalize_entity_id(&first.subject);
                     topic_owner = facts
-                        .topic_owner(&first.subject, &first_predicate)
+                        .topic_owner(&first_subject, &first_predicate)
                         .await
                         .ok()
                         .flatten();

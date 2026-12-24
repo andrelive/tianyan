@@ -10,6 +10,7 @@ use std::sync::Arc;
 use tianyan::common::error::{Result, TianyanError};
 use tianyan::common::types::{ContentLevel, EntryMetadata, TianyanUri};
 use tianyan::db::Database;
+use tianyan::memory::normalize_entity_id;
 use tianyan::vfs::ExtractedEntity;
 use tianyan::vfs::{ContextEntry, EntryAttributes, StorageBackend, CURRENT_SCHEMA_VERSION};
 use tianyan::vfs::{DuplicatePair, EntityStat, FactSubject, StructureOverview};
@@ -33,14 +34,6 @@ fn parse_stored_timestamp(ts: &str) -> Option<chrono::DateTime<chrono::Utc>> {
     chrono::NaiveDateTime::parse_from_str(ts, "%Y-%m-%d %H:%M:%S")
         .ok()
         .map(|naive| naive.and_utc())
-}
-
-/// 实体 id 归一化：压空白 + 小写（同一实体的不同写法落到同一个 id）。
-fn normalize_entity_id(name: &str) -> String {
-    name.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
 }
 
 impl SqliteBackend {

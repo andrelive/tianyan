@@ -1239,6 +1239,21 @@ impl AppState {
                     "启动期事实谓词归并失败（下次启动 / 次日演化任务再试）"
                 ),
             }
+            // 记忆本体 v0 第七批：事实主语归一为实体 id（幂等；历史用户升级后零操作）。
+            match tianyan::memory::normalize_fact_subjects(&db).await {
+                Ok(outcome) if outcome.changed() => tracing::info!(
+                    total = outcome.total,
+                    rewritten = outcome.rewritten,
+                    deleted = outcome.deleted,
+                    entities_created = outcome.entities_created,
+                    "启动期事实主语归一完成（记忆本体 v0：subject → 实体 id）"
+                ),
+                Ok(_) => {}
+                Err(e) => tracing::warn!(
+                    error = %e,
+                    "启动期事实主语归一失败（下次启动 / 次日演化任务再试）"
+                ),
+            }
         });
     }
 

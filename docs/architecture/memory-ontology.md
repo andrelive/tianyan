@@ -67,7 +67,8 @@
 ## 3. 写入侧结构约束（硬约束，代码可拒收）
 
 1. **谓词必须命中词表 id**（别名可归一）；自由短语拒收 → 候选池。
-2. **主语必须是实体 id**（`vfs_entities` 已有；或达到引用门槛的候选实体）。
+2. **主语必须是实体 id**（`vfs_entities.id`：写入时压空白 + 小写并确保实体存在；
+   存量由 `normalize_fact_subjects` 兜底，见 §7 第七批）。
 3. **基数事先声明**：单值关系下同一 `(subject, relation)` 只能有一条 `state='active'`。
 4. **必须带 `source_uri`**；断言可带 `valid_from`。
 5. **词表有预算**：数量上限；新增需理由 + 最小引用数（候选词攒够引用才固化）。
@@ -234,3 +235,18 @@ embed-only 命中抽样有明显误判（「需要添加」→location、「岗�
   学新关系 + 把 `from` 学成别名 + 清候选。
 - 类型变动：`normalize::classify` 从 `Option<&'static str>` → `Option<String>`
   （动态关系 id 不再能是 `'static`）。
+
+### 2026-12-23：实体 id 约束（v0 第七批）
+
+- `core/src/memory/entity.rs`：`normalize_entity_id`（压空白 + 小写，与 storage-sqlite 的
+  `replace_entities` 同源——插件改为引用 core 这一份）；`ensure_entity_on(conn, name)`
+  （`INSERT ... ON CONFLICT DO NOTHING`，不覆盖已有实体的 kind / name / aliases）。
+- 写入侧：`FactsRepo::put` 同一事务里先归一 subject + 确保实体存在（空 subject →
+  `invalid_input`）；`topic_owner` 的查词也走归一（`remember` / `MemoryWriter`）。
+- 存量：`normalize_fact_subjects(db)`（幂等单事务）——subject 归一、归并后撞
+  `uq_facts_value` 的按 `(confidence 高, id 小)` 收敛、对 distinct 归一 subject 确保实体
+  存在；启动期（`spawn_fact_predicate_normalize`）与每日演化
+  （`collect_reorg_plan`）各一个触发点。
+- 真库摸底（2026-12-23，只读）：3,938 行 active facts 中 subject 直接匹配
+  `vfs_entities.id` 28.0%；小写/压空白后 +17.1%（→ 45.1%）；再用实体 aliases +1.3%；
+  其余 53.6% 多为旧碎片（其中 1,859 个 distinct 只出现 1 次）。

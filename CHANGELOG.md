@@ -8,6 +8,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **实体 id 约束（记忆本体 v0 第七批）**：`core/src/memory/entity.rs`——
+  `normalize_entity_id`（压空白 + 小写；storage-sqlite 的 `replace_entities` 改为引用
+  core 这一份）+ `ensure_entity_on`（upsert 不覆盖已有实体的 kind / name / aliases）。
+  `FactsRepo::put` 同一事务里先归一 subject + 确保实体存在（空 subject → `invalid_input`）；
+  `topic_owner` 查词同步归一（remember / MemoryWriter）。
+  存量：`normalize_fact_subjects(db)` 幂等单事务（归一 + 撞唯一索引的按
+  `(confidence 高, id 小)` 收敛 + 建缺失实体），启动期与每日演化各一个触发点。
 - **新关系提案：动态关系（记忆本体 v0 第六批）**：`RelationDef { id, label, single }`
   （`core/src/common/types/memory.rs`，`MemoryRelation::def()`）；`core/src/memory/ontology.rs`
   新增动态关系数据 `tianyan://agent/ontology/relations`（JSON）+ 缓存，

@@ -489,6 +489,17 @@ impl EvolutionTask {
             Ok(_) => {}
             Err(e) => tracing::warn!(error = %e, "演化任务：事实谓词归并失败（不影响本期）"),
         }
+        // 记忆本体 v0 第七批：事实主语归一为实体 id（幂等兜底；启动期已做过一次）。
+        match tianyan::memory::normalize_fact_subjects(db).await {
+            Ok(outcome) if outcome.changed() => tracing::info!(
+                rewritten = outcome.rewritten,
+                deleted = outcome.deleted,
+                entities_created = outcome.entities_created,
+                "演化任务：事实主语归一完成（记忆本体 v0）"
+            ),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, "演化任务：事实主语归一失败（不影响本期）"),
+        }
         let reorg = tianyan::memory::MemoryReorg::new(db.clone());
         let plan = match reorg
             .plan(tianyan::memory::ReorgLimits::default(), chrono::Utc::now())
@@ -2529,6 +2540,14 @@ mod tests {
     use tianyan::test_utils::MockVfs;
     use tianyan::vfs::{ContentStore, SummaryEngine, VfsCore, VirtualFileSystem};
 
+    /// 动态本体是进程级缓存（`resolve_relation` / `learn_relation_aliases` 共用）：
+    /// 涉及它的测试必须串行——并行时一条测试的 `clear_dynamic_*` 会打掉另一条的断言。
+    static ONTOLOGY_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn ontology_lock() -> std::sync::MutexGuard<'static, ()> {
+        ONTOLOGY_TEST_LOCK.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
     struct FakeExecutor {
         response: String,
     }
@@ -2610,7 +2629,9 @@ mod tests {
     /// 记忆本体 v0 第五批：`predicate_merges` 把候选池里的词学成别名（VFS 数据）并清候选；
     /// `drop` 只清候选；`from` 不在候选池 → 跳过（防凭空造别名）。
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn test_apply_predicate_merges_learns_alias_or_drops() {
+        let _g = ontology_lock();
         let vfs = Arc::new(MockVfs::new());
         let db = tianyan::db::Database::open_in_memory().unwrap();
         db.init_schemas().await.unwrap();
@@ -2670,7 +2691,9 @@ mod tests {
     /// 记忆本体 v0 第六批：`relation_proposals` 把候选池里的词立为新关系（写 VFS + 学别名 + 清候选）；
     /// 引用数不足（attempts 合计 < 3）或 from 不在候选池 → 跳过。
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
     async fn test_apply_relation_proposals_learns_new_relation() {
+        let _g = ontology_lock();
         let vfs = Arc::new(MockVfs::new());
         let db = tianyan::db::Database::open_in_memory().unwrap();
         db.init_schemas().await.unwrap();

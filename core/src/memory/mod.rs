@@ -11,6 +11,7 @@
 //! 两条路在同一个函数里合成一次写入，调用方不需要知道这个分工。
 
 pub mod candidate;
+pub mod entity;
 pub mod normalize;
 pub mod ontology;
 pub mod reorg;
@@ -20,6 +21,9 @@ pub mod writer;
 pub use candidate::{
     clear_predicate_candidate, list_predicate_candidates, record_predicate_candidate,
     PredicateCandidate,
+};
+pub use entity::{
+    ensure_entity_on, normalize_entity_id, normalize_fact_subjects, SubjectNormalizeOutcome,
 };
 pub use normalize::{normalize_fact_predicates, NormalizeOutcome};
 pub use ontology::{

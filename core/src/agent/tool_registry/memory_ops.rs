@@ -146,7 +146,10 @@ impl ToolContext {
             .unwrap_or(false);
         let mut owner = if single_valued {
             facts_repo
-                .topic_owner(&first.subject, &first.predicate)
+                .topic_owner(
+                    &crate::memory::normalize_entity_id(&first.subject),
+                    &first.predicate,
+                )
                 .await
                 .map_err(|e| TianyanError::Custom(format!("remember: 主题归属查询失败：{e}")))?
         } else {
