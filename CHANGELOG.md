@@ -7,6 +7,89 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.6] - 2026-12-25
+
+### Added
+- **`valid_from`：断言何时起成立（记忆本体 v0 第八批）**：迁移 10 加列
+  `vfs_facts.valid_from TEXT` + 迁移 11 存量回填（`= updated_at`）；`Fact` 加
+  `valid_from: Option<String>`（`facts_of` / `conflicts` 读取）；`FactsRepo::put` 的两条
+  INSERT 均置 `datetime('now')`（默认 = 写入时刻；同值刷新不动它）。
+- **实体 id 约束（记忆本体 v0 第七批）**：`core/src/memory/entity.rs`——
+  `normalize_entity_id`（压空白 + 小写；storage-sqlite 的 `replace_entities` 改为引用
+  core 这一份）+ `ensure_entity_on`（upsert 不覆盖已有实体的 kind / name / aliases）。
+  `FactsRepo::put` 同一事务里先归一 subject + 确保实体存在（空 subject → `invalid_input`）；
+  `topic_owner` 查词同步归一（remember / MemoryWriter）。
+  存量：`normalize_fact_subjects(db)` 幂等单事务（归一 + 撞唯一索引的按
+  `(confidence 高, id 小)` 收敛 + 建缺失实体），启动期与每日演化各一个触发点。
+- **新关系提案：动态关系（记忆本体 v0 第六批）**：`RelationDef { id, label, single }`
+  （`core/src/common/types/memory.rs`，`MemoryRelation::def()`）；`core/src/memory/ontology.rs`
+  新增动态关系数据 `tianyan://agent/ontology/relations`（JSON）+ 缓存，
+  `MAX_DYNAMIC_RELATIONS = 32`；`resolve_relation` 返回 `RelationDef`（内置 → 动态关系
+  id / label → 动态别名）；`relation_by_id` / `all_relations`（normalize 的 `IN` 列表与
+  `violating_topics` 用动态全集）；演化输出 `relation_proposals`（`from` 在候选池且
+  attempts 合计 ≥ 3）→ `apply_relation_proposals` 学新关系 + 学别名 + 清候选；
+  启动 `reload_ontology`（关系 → 别名）。
+- **词表自长：动态别名（记忆本体 v0 第五批）**：`core/src/memory/ontology.rs`——
+  动态别名的 VFS 数据 `tianyan://agent/ontology/aliases`（JSON `{"别名":"relation_id"}`）+
+  进程内缓存；`resolve_relation`（静态 16 关系 → 动态别名）替换写入侧 6 个
+  `MemoryRelation::resolve` 调用点（remember / FactsRepo::put / MemoryWriter / normalize /
+  演化 facts）。演化输出新增 `predicate_merges`（`from` 必须在候选池，`to` = 16 关系 id
+  或 `drop`）→ `apply_predicate_merges` 学别名并清候选；预算 `MAX_DYNAMIC_ALIASES = 200`
+  （超出整批拒绝）。服务启动先 `reload_relation_aliases`。
+- **词表外谓词候选池（记忆本体 v0 第四批）**：新表 `fact_predicate_candidates`
+  （predicate / attempts / first_seen / last_seen / sample）+ `core/src/memory/candidate.rs`
+  （`record_predicate_candidate` / `list_predicate_candidates` / `clear_predicate_candidate`）。
+  `remember` 词表外拒收与演化任务 facts 词表外跳过都先记候选池（不再只 `warn!` 掉）；
+  演化材料在【知识状态】后附「【本体候选·词表外谓词】」top-20。消费/归并落地尚未做。
+- **存量事实谓词自动归并（记忆本体 v0 第三批）**：`core/src/memory/normalize.rs` 的
+  `normalize_fact_predicates(db)`（幂等、单事务）把 `vfs_facts.predicate` 从自由文本归到
+  16 个受控关系（`MemoryRelation` id/别名 → `MANUAL` top-200 模型判定 → 长尾正则）；
+  未归类行删除；归并后唯一索引冲突 / 单值关系多活值按 `(confidence, id)` 收敛。两个
+  自动触发点：服务启动 `AppState::spawn_fact_predicate_normalize`（历史用户升级零操作）
+  与每日演化任务 `collect_reorg_plan`（兜底）。真库 dry-run：3,898 行 → 可归 2,863（73.4%）
+  / 未归 1,035（26.6%）。
+- **对话内即时写入记忆的工具 `remember`（ADR-062 §9 遗留的「即时工具」）**：模型在会话
+  中调用 `remember(category, topic, content, facts[], basis?, importance?, id?)`，写入走
+  `MemoryWriter` 唯一契约（正文 + L0 摘要 + 结构化事实 + 立即重建向量），写完即可被
+  检索，不再等每日演化。三道闸：① 类别白名单（只收 `preference` / `fact` /
+  `decision`）；② 同主题不新建——先查 `FactsRepo::topic_owner`（首条事实的
+  `(subject, predicate)`），再查 `vfs_entries.topic`，命中即改写既有条目
+  （`action=revise`）；③ 会话配额 `SESSION_REMEMBER_QUOTA = 8`（超出拒绝，留给每日
+  演化）。置信度由 `basis` 映射（服务端定，不进模型数值）：`user` → 1.0、缺省
+  `inferred` → 0.4；`source = "session"`。装配：`ToolContext.database` +
+  `ToolRegistry::with_database`（`AgentBuilder` 与 `with_background_task_db` 同点注入
+  同一 `Database`）。测试：`core/src/agent/tool_registry/memory_ops_tests.rs`。
+
+### Changed
+- **摘要任务停止抽 facts（记忆本体 v0 第二批）**：`SummaryEngine::generate_structured`
+  不再产 `facts`（`StructuredSummary.facts` / `ExtractedFact` 删除，旧输出的 facts
+  被 serde 忽略）；`StorageBackend::replace_structure(uri, entities, facts)` →
+  `replace_entities(uri, entities)`——只替换 `vfs_entry_entities`，不再
+  `DELETE FROM vfs_facts` / 插入 facts（此前每轮摘要都会把 writer 写的词表断言冲掉）。
+  事实（断言）只来自写入者：`remember` / 演化任务。
+- **记忆本体 v0：写入侧改用 16 个受控关系（词表内选）**：新增 `MemoryRelation`
+  （`core/src/common/types/memory.rs`：16 个关系 id + 中文标签 + 单值/多值 + 别名归一
+  `resolve`）。`remember` 的 `facts[].predicate` 必须是关系 id 或中文别名，否则
+  `invalid_input` 拒收（错误信息列出 16 个 id）；`MemoryWriter::write` 把谓词归一为
+  规范 id、正文事实块显示 `id（中文）`；演化任务的 `facts` 谓词词表外跳过（`warn!`），
+  提示词要求写词表 id。`FactsRepo::put` 按基数分叉：多值关系（constraint / preference /
+  …）不再走「同主题单活值」取代状态机（同 object 刷新、否则 active 并存），单值关系
+  （definition / purpose / location / source）照旧按置信度取代；`violating_topics()`
+  只统计单值关系。词表与能力问题见 `docs/architecture/memory-ontology.md`。
+
+- **GPUI 栈升级：`gpui-kit 0.12` → `1.1`（默认后端切到官方独立仓库的 `gpui 0.3.0`）**：
+  Zed 于 2026-12-09 把 GPUI 拆到 `zed-industries/gpui` 并发布 `gpui 0.3.0`，
+  `gpui-pre` 引擎快照包不再存在（gpui-kit 1.1 的默认 feature 仍叫 `gpui-pre`，
+  但它指向官方 `gpui 0.3.0`；另有一个可选后端 feature `gpui-fast`，本仓库未启用，
+  宏 crate `gpui-pre-macros 0.3.16` 仍被 gpui-component 依赖）。改动：
+  `gpui-kit = "1.1"`；`profile.dev.package` 的 `gpui-pre` → `gpui` / `gpui_platform`，
+  并补 `gpui-base` / `gpui-macros`；`[patch.crates-io] gpui = { path = "vendor/gpui" }`（`vendor/gpui-pre`
+  已删，8 个 `[天演 patch]` 逐条平移到 gpui 0.3.0 的 `list.rs`）；`tree-sitter`
+  0.26 → 0.27（gpui-component 1.1 要求 `^0.27.2`，同一二进制 `links = "tree-sitter"`
+  只能一份）；`cx.open_window(...)` 返回 `Task<Result<…>>` → `.await.expect(…)`。
+  验证：`cargo check --all-targets`、gui-native 测试、`scroll-probe` 13 条、
+  `.\scripts\test.ps1 lint` 全绿。
+
 ### Fixed
 - **自审 `VERDICT: FAIL` 被判成 Pass**：`plugins/policy-review/src/judge.rs` 的
   `parse_judgment` 先判 `PASS`、再判 `NEEDS_CHANGES`，`FAIL` 落进 else 分支
@@ -125,97 +208,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   独占写域）移到配置目录侧（与 `tianyan.toml` 同级）+ 原子写 + 旧位置兼容读。
 - **已知限制**：`docs/known-limits.md` 补第 16 条（`executions.injected_uris` 写侧
   零生产者，恒 NULL）。
-
-## [1.3.6] - 2026-12-23
-
-### Added
-- **`valid_from`：断言何时起成立（记忆本体 v0 第八批）**：迁移 10 加列
-  `vfs_facts.valid_from TEXT` + 迁移 11 存量回填（`= updated_at`）；`Fact` 加
-  `valid_from: Option<String>`（`facts_of` / `conflicts` 读取）；`FactsRepo::put` 的两条
-  INSERT 均置 `datetime('now')`（默认 = 写入时刻；同值刷新不动它）。
-- **实体 id 约束（记忆本体 v0 第七批）**：`core/src/memory/entity.rs`——
-  `normalize_entity_id`（压空白 + 小写；storage-sqlite 的 `replace_entities` 改为引用
-  core 这一份）+ `ensure_entity_on`（upsert 不覆盖已有实体的 kind / name / aliases）。
-  `FactsRepo::put` 同一事务里先归一 subject + 确保实体存在（空 subject → `invalid_input`）；
-  `topic_owner` 查词同步归一（remember / MemoryWriter）。
-  存量：`normalize_fact_subjects(db)` 幂等单事务（归一 + 撞唯一索引的按
-  `(confidence 高, id 小)` 收敛 + 建缺失实体），启动期与每日演化各一个触发点。
-- **新关系提案：动态关系（记忆本体 v0 第六批）**：`RelationDef { id, label, single }`
-  （`core/src/common/types/memory.rs`，`MemoryRelation::def()`）；`core/src/memory/ontology.rs`
-  新增动态关系数据 `tianyan://agent/ontology/relations`（JSON）+ 缓存，
-  `MAX_DYNAMIC_RELATIONS = 32`；`resolve_relation` 返回 `RelationDef`（内置 → 动态关系
-  id / label → 动态别名）；`relation_by_id` / `all_relations`（normalize 的 `IN` 列表与
-  `violating_topics` 用动态全集）；演化输出 `relation_proposals`（`from` 在候选池且
-  attempts 合计 ≥ 3）→ `apply_relation_proposals` 学新关系 + 学别名 + 清候选；
-  启动 `reload_ontology`（关系 → 别名）。
-- **词表自长：动态别名（记忆本体 v0 第五批）**：`core/src/memory/ontology.rs`——
-  动态别名的 VFS 数据 `tianyan://agent/ontology/aliases`（JSON `{"别名":"relation_id"}`）+
-  进程内缓存；`resolve_relation`（静态 16 关系 → 动态别名）替换写入侧 6 个
-  `MemoryRelation::resolve` 调用点（remember / FactsRepo::put / MemoryWriter / normalize /
-  演化 facts）。演化输出新增 `predicate_merges`（`from` 必须在候选池，`to` = 16 关系 id
-  或 `drop`）→ `apply_predicate_merges` 学别名并清候选；预算 `MAX_DYNAMIC_ALIASES = 200`
-  （超出整批拒绝）。服务启动先 `reload_relation_aliases`。
-- **词表外谓词候选池（记忆本体 v0 第四批）**：新表 `fact_predicate_candidates`
-  （predicate / attempts / first_seen / last_seen / sample）+ `core/src/memory/candidate.rs`
-  （`record_predicate_candidate` / `list_predicate_candidates` / `clear_predicate_candidate`）。
-  `remember` 词表外拒收与演化任务 facts 词表外跳过都先记候选池（不再只 `warn!` 掉）；
-  演化材料在【知识状态】后附「【本体候选·词表外谓词】」top-20。消费/归并落地尚未做。
-- **存量事实谓词自动归并（记忆本体 v0 第三批）**：`core/src/memory/normalize.rs` 的
-  `normalize_fact_predicates(db)`（幂等、单事务）把 `vfs_facts.predicate` 从自由文本归到
-  16 个受控关系（`MemoryRelation` id/别名 → `MANUAL` top-200 模型判定 → 长尾正则）；
-  未归类行删除；归并后唯一索引冲突 / 单值关系多活值按 `(confidence, id)` 收敛。两个
-  自动触发点：服务启动 `AppState::spawn_fact_predicate_normalize`（历史用户升级零操作）
-  与每日演化任务 `collect_reorg_plan`（兜底）。真库 dry-run：3,898 行 → 可归 2,863（73.4%）
-  / 未归 1,035（26.6%）。
-- **对话内即时写入记忆的工具 `remember`（ADR-062 §9 遗留的「即时工具」）**：模型在会话
-  中调用 `remember(category, topic, content, facts[], basis?, importance?, id?)`，写入走
-  `MemoryWriter` 唯一契约（正文 + L0 摘要 + 结构化事实 + 立即重建向量），写完即可被
-  检索，不再等每日演化。三道闸：① 类别白名单（只收 `preference` / `fact` /
-  `decision`）；② 同主题不新建——先查 `FactsRepo::topic_owner`（首条事实的
-  `(subject, predicate)`），再查 `vfs_entries.topic`，命中即改写既有条目
-  （`action=revise`）；③ 会话配额 `SESSION_REMEMBER_QUOTA = 8`（超出拒绝，留给每日
-  演化）。置信度由 `basis` 映射（服务端定，不进模型数值）：`user` → 1.0、缺省
-  `inferred` → 0.4；`source = "session"`。装配：`ToolContext.database` +
-  `ToolRegistry::with_database`（`AgentBuilder` 与 `with_background_task_db` 同点注入
-  同一 `Database`）。测试：`core/src/agent/tool_registry/memory_ops_tests.rs`。
-
-### Changed
-- **摘要任务停止抽 facts（记忆本体 v0 第二批）**：`SummaryEngine::generate_structured`
-  不再产 `facts`（`StructuredSummary.facts` / `ExtractedFact` 删除，旧输出的 facts
-  被 serde 忽略）；`StorageBackend::replace_structure(uri, entities, facts)` →
-  `replace_entities(uri, entities)`——只替换 `vfs_entry_entities`，不再
-  `DELETE FROM vfs_facts` / 插入 facts（此前每轮摘要都会把 writer 写的词表断言冲掉）。
-  事实（断言）只来自写入者：`remember` / 演化任务。
-- **记忆本体 v0：写入侧改用 16 个受控关系（词表内选）**：新增 `MemoryRelation`
-  （`core/src/common/types/memory.rs`：16 个关系 id + 中文标签 + 单值/多值 + 别名归一
-  `resolve`）。`remember` 的 `facts[].predicate` 必须是关系 id 或中文别名，否则
-  `invalid_input` 拒收（错误信息列出 16 个 id）；`MemoryWriter::write` 把谓词归一为
-  规范 id、正文事实块显示 `id（中文）`；演化任务的 `facts` 谓词词表外跳过（`warn!`），
-  提示词要求写词表 id。`FactsRepo::put` 按基数分叉：多值关系（constraint / preference /
-  …）不再走「同主题单活值」取代状态机（同 object 刷新、否则 active 并存），单值关系
-  （definition / purpose / location / source）照旧按置信度取代；`violating_topics()`
-  只统计单值关系。词表与能力问题见 `docs/architecture/memory-ontology.md`。
-
-- **GPUI 栈升级：`gpui-kit 0.12` → `1.1`（默认后端切到官方独立仓库的 `gpui 0.3.0`）**：
-  Zed 于 2026-12-09 把 GPUI 拆到 `zed-industries/gpui` 并发布 `gpui 0.3.0`，
-  `gpui-pre` 引擎快照包不再存在（gpui-kit 1.1 的默认 feature 仍叫 `gpui-pre`，
-  但它指向官方 `gpui 0.3.0`；另有一个可选后端 feature `gpui-fast`，本仓库未启用，
-  宏 crate `gpui-pre-macros 0.3.16` 仍被 gpui-component 依赖）。改动：
-  `gpui-kit = "1.1"`；`profile.dev.package` 的 `gpui-pre` → `gpui` / `gpui_platform`，
-  并补 `gpui-base` / `gpui-macros`；`[patch.crates-io] gpui = { path = "vendor/gpui" }`（`vendor/gpui-pre`
-  已删，8 个 `[天演 patch]` 逐条平移到 gpui 0.3.0 的 `list.rs`）；`tree-sitter`
-  0.26 → 0.27（gpui-component 1.1 要求 `^0.27.2`，同一二进制 `links = "tree-sitter"`
-  只能一份）；`cx.open_window(...)` 返回 `Task<Result<…>>` → `.await.expect(…)`。
-  验证：`cargo check --all-targets`、gui-native 测试、`scroll-probe` 13 条、
-  `.\scripts\test.ps1 lint` 全绿。
-
-### Fixed
 - **定时任务触发消息缺任务名与触发时间**：`ScheduledAgentTaskHandler` 此前把任务指令原文
   直接作为用户消息（`Message::user(&self.prompt)`）——模型看不到「今天几号」，只能顺着
   上文猜日期（实测「认知拓展」第 011 篇标成 2026-12-20，实际触发 2026-12-23 09:00；
   顺着时间戳核对另有 4 篇日期同错）。现在新增 `fire_message(name, prompt, now)`：消息头
   一行 `【定时任务「<任务名>」触发 · 2026-12-23 09:00（周三，+08:00）】` + 空行 + 指令原文；
   `ensure_session` 与 `run_agent` 都走它（handler 新增 `name` 字段，`register` 传入）。
+
 ## [1.3.5] - 2026-12-15
 
 ### Changed

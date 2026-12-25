@@ -187,7 +187,7 @@ agent 没有 system 前缀、上下文只增不减，服务起得来但行为已
 
 **完整文档地图 → [`docs/README.md`](docs/README.md)**（按「我要做什么」索引）。这里只留最常查的。
 
-核心架构决策 → [`docs/architecture/decisions/`](docs/architecture/decisions/)（54 份，全量索引见该目录 `README.md`）。最常查的九份：
+核心架构决策 → [`docs/architecture/decisions/`](docs/architecture/decisions/)（66 份，全量索引见该目录 `README.md`）。最常查的九份：
 
 - [ADR-001: VFS 双层摘要索引](docs/architecture/decisions/001-vfs-dual-layer-index.md)：项目基础机制（**检索两铁律**见「模块速览」下方注）
 - [ADR-018: 会话权威存储迁至 SQLite](docs/architecture/decisions/018-session-authoritative-sqlite.md)：会话不经 VFS 的唯一例外

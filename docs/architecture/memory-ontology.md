@@ -143,10 +143,16 @@ embed-only 命中抽样有明显误判（「需要添加」→location、「岗�
 
 ---
 
-## 6. 未实施
+## 6. 未实施 / 未验证
 
-- 实体约束（`subject` 必须是 `vfs_entities` id）与时间（`valid_from`）未做；
-- embedding 对照已做（见 §4.1）。
+- **词表自增长的生产验证**（2026-12-25 核查）：候选池 `fact_predicate_candidates`
+  仍为 0 行，`tianyan://agent/ontology/aliases` 与 `relations` 两个动态条目未创建——
+  `predicate_merges` / `relation_proposals` / 动态别名 / 动态关系只有代码与单测，
+  尚无真实数据走过；等第一条词表外谓词进入候选池后可验闭环。
+- **能力问题的历史空白**：`rejected` 1 条、`preference` 14 条（见 §4「空白」）；
+  靠新写入（`remember` / 演化）自然累积。
+- 已实施（至第八批止，落点见 §7）：实体约束（第七批）、`valid_from`（第八批）；
+  embedding 对照见 §4.1。
 
 ---
 
@@ -259,3 +265,20 @@ embed-only 命中抽样有明显误判（「需要添加」→location、「岗�
   （`row_to_fact` 第 9 列）。
 - `FactsRepo::put` 的两条 INSERT 均置 `valid_from = datetime('now')`（默认 = 写入时刻；
   同值刷新不动它）。
+
+### 2026-12-25：1.3.6 安装后的运行验证（首日）
+
+- **启动期归并（12-24 13:56 本地首启）**：`启动期事实谓词归并完成 total=3928
+  mapped=2882 unmapped=1046 deleted=1047 rewritten=2874 superseded=30`；
+  `启动期事实主语归一完成 total=2881 rewritten=874 deleted=0 entities_created=1528`；
+  迁移 10/11 应用。
+- **实测（12-25 08:36）**：active 2855 / superseded 30；distinct 谓词 15（全词表
+  id）；`valid_from` 2885/2885 非空；单值关系多活值 0 组；摘要任务（run_count 301）
+  未再写 facts（归并后只有 12-24 14:45 演化写 5 条，谓词 decision / preference）。
+- **实体约束被回退后修复**：12-24 21:09 GC 清理 1 条过期记忆（`delete_entry`）触发
+  1.3.6 旧「无主实体」判据（只查 `vfs_entry_entities`）→ 1528 个只被事实引用的实体
+  被删，subject 匹配跌到 43.4%（1238/2855）。修复 = `9c10a286`（审查第 2 波 G：
+  `AND id NOT IN (SELECT DISTINCT subject FROM vfs_facts)` + 单测
+  `test_delete_entry_keeps_entities_referenced_by_facts`）；12-25 08:59 重装含修复
+  的 1.3.6 → `entities_created=1527`，匹配恢复 100%（2855/2855，实体 5993）。
+- **未验证**：候选池仍 0 行（见 §6）；第一次真实删除后的实体保持靠单测锁定。
