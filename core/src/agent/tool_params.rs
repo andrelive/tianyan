@@ -294,46 +294,6 @@ pub struct WebFetchParams {
     pub max_chars: Option<usize>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_read_file_params_schema() {
-        let def = crate::model::FunctionDefinition::from_schema::<ReadFileParams>(
-            "read_file",
-            "Read a file",
-        );
-        assert_eq!(def.name, "read_file");
-        assert!(def.parameters.get("properties").is_some());
-    }
-
-    #[test]
-    fn test_ask_user_params_single_shape() {
-        // 单一形态：questions 数组（单问题 = 长度 1）
-        let params: AskUserParams = serde_json::from_str(
-            r#"{"questions":[{"question":"确认吗？","options":["是","否"]}]}"#,
-        )
-        .unwrap();
-        assert_eq!(params.questions.len(), 1);
-        assert_eq!(params.questions[0].question, "确认吗？");
-        assert_eq!(params.questions[0].options.as_ref().map(Vec::len), Some(2));
-
-        // 判别力：旧「单问题快捷形态」（顶层 question）现在必须失败——
-        // 该字段已移除，而 questions 为必填
-        assert!(serde_json::from_str::<AskUserParams>(r#"{"question":"旧形态"}"#).is_err());
-        // 判别力：旧富对象形态（[{label, description?}]）已淘汰——options 只收字符串
-        assert!(serde_json::from_str::<AskUserParams>(
-            r#"{"questions":[{"question":"确认吗？","options":[{"label":"是"}]}]}"#
-        )
-        .is_err());
-
-        // 序列化只产出 questions
-        let json = serde_json::to_string(&params).unwrap();
-        assert!(json.starts_with(r#"{"questions":["#), "{json}");
-    }
-}
-
 /// glob 查找文件参数。
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 pub struct GlobParams {
@@ -469,4 +429,44 @@ pub struct RememberFact {
     pub predicate: String,
     /// 客体（值）。
     pub object: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_read_file_params_schema() {
+        let def = crate::model::FunctionDefinition::from_schema::<ReadFileParams>(
+            "read_file",
+            "Read a file",
+        );
+        assert_eq!(def.name, "read_file");
+        assert!(def.parameters.get("properties").is_some());
+    }
+
+    #[test]
+    fn test_ask_user_params_single_shape() {
+        // 单一形态：questions 数组（单问题 = 长度 1）
+        let params: AskUserParams = serde_json::from_str(
+            r#"{"questions":[{"question":"确认吗？","options":["是","否"]}]}"#,
+        )
+        .unwrap();
+        assert_eq!(params.questions.len(), 1);
+        assert_eq!(params.questions[0].question, "确认吗？");
+        assert_eq!(params.questions[0].options.as_ref().map(Vec::len), Some(2));
+
+        // 判别力：旧「单问题快捷形态」（顶层 question）现在必须失败——
+        // 该字段已移除，而 questions 为必填
+        assert!(serde_json::from_str::<AskUserParams>(r#"{"question":"旧形态"}"#).is_err());
+        // 判别力：旧富对象形态（[{label, description?}]）已淘汰——options 只收字符串
+        assert!(serde_json::from_str::<AskUserParams>(
+            r#"{"questions":[{"question":"确认吗？","options":[{"label":"是"}]}]}"#
+        )
+        .is_err());
+
+        // 序列化只产出 questions
+        let json = serde_json::to_string(&params).unwrap();
+        assert!(json.starts_with(r#"{"questions":["#), "{json}");
+    }
 }

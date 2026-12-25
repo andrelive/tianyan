@@ -189,94 +189,6 @@ pub fn validate_model_selection(
     })
 }
 
-#[cfg(test)]
-mod model_selection_tests {
-    use super::*;
-
-    fn cfg() -> crate::config::TianyanConfig {
-        let mut config = crate::config::TianyanConfig::default();
-        let provider: crate::config::ProviderConfig = serde_json::from_value(serde_json::json!({
-            "name": "ollama",
-            "endpoint": "http://localhost:11434",
-            "enabled": true,
-            "models": [
-                { "name": "glm", "reasoning_efforts": ["low", "high", "max"] },
-                { "name": "plain" }
-            ]
-        }))
-        .expect("构造测试 provider");
-        config.models.providers.push(provider);
-        let disabled: crate::config::ProviderConfig = serde_json::from_value(serde_json::json!({
-            "name": "offline",
-            "endpoint": "http://localhost:1",
-            "enabled": false,
-            "models": [{ "name": "glm" }]
-        }))
-        .expect("构造禁用 provider");
-        config.models.providers.push(disabled);
-        config
-    }
-
-    #[test]
-    fn valid_selection_is_normalized() {
-        let c = cfg();
-        let s = validate_model_selection(&c, "ollama", "glm", Some("max")).unwrap();
-        assert_eq!(s.provider, "ollama");
-        assert_eq!(s.model, "glm");
-        assert_eq!(s.thinking.as_deref(), Some("max"));
-
-        // off / 空串 / 空白 一律归一成 None（「不附加思考参数」）
-        for v in [Some("off"), Some(""), Some("  "), None] {
-            let s = validate_model_selection(&c, "ollama", "glm", v).unwrap();
-            assert_eq!(s.thinking, None, "thinking 归一：{v:?}");
-        }
-    }
-
-    #[test]
-    fn rejects_unknown_or_disabled_provider_and_unknown_model() {
-        let c = cfg();
-        assert!(
-            validate_model_selection(&c, "nope", "glm", None)
-                .unwrap_err()
-                .is_invalid_input(),
-            "不存在的 provider 应拒"
-        );
-        assert!(
-            validate_model_selection(&c, "offline", "glm", None)
-                .unwrap_err()
-                .is_invalid_input(),
-            "未启用的 provider 应拒"
-        );
-        assert!(
-            validate_model_selection(&c, "ollama", "nope", None)
-                .unwrap_err()
-                .is_invalid_input(),
-            "provider 下不存在的模型应拒"
-        );
-    }
-
-    #[test]
-    fn rejects_undeclared_thinking_effort() {
-        let c = cfg();
-        assert!(
-            validate_model_selection(&c, "ollama", "glm", Some("ultra"))
-                .unwrap_err()
-                .is_invalid_input(),
-            "未声明的档位应拒"
-        );
-        assert!(
-            validate_model_selection(&c, "ollama", "plain", Some("high"))
-                .unwrap_err()
-                .is_invalid_input(),
-            "不支持思考的模型带了档位应拒"
-        );
-        assert!(
-            validate_model_selection(&c, "ollama", "plain", None).is_ok(),
-            "无思考模型 + 默认档位应放行"
-        );
-    }
-}
-
 /// 解析会话 JSONL 文本中的消息行。
 ///
 /// 跳过首行 SessionHeader（`SessionHeader::parse_line` 识别的行）与空行，
@@ -392,6 +304,69 @@ impl Session {
         }
         fallback.map(Path::to_path_buf)
     }
+}
+
+/// 回忆窗口默认半径（命中前后各 N 条）。
+///
+/// 2026-09-29 输出治理：从 5 收紧为 2（默认窗口 11 条 → 5 条；工具层另有
+/// 半径上限 5，见 `agent::tool_registry::evolution_ops`）。
+pub const DEFAULT_WINDOW_RADIUS: i64 = 2;
+
+/// 回忆命中（全文检索结果）。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RecallHit {
+    /// 来源会话。
+    pub session_id: String,
+    /// 消息序号（会话内 0 起始）。
+    pub seq: i64,
+    /// 消息 ID。
+    pub message_id: String,
+    /// 消息角色。
+    pub role: String,
+    /// 文本内容（user/assistant）。
+    pub text: String,
+    /// 相关度（BM25 分数取负，越大越相关）。
+    pub score: f64,
+}
+
+/// 回忆窗口消息。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct RecallMessage {
+    /// 来源会话。
+    pub session_id: String,
+    /// 消息序号。
+    pub seq: i64,
+    /// 消息 ID。
+    pub message_id: String,
+    /// 消息角色。
+    pub role: String,
+    /// 文本内容（user/assistant）。
+    pub text: String,
+    /// 工具文本（截断要点）。
+    pub tool_text: String,
+    /// 消息时间（epoch 毫秒）。
+    pub ts: i64,
+}
+
+/// 会话元数据（轻量列出，不加载消息）。
+#[derive(Debug, Clone)]
+pub struct SessionMeta {
+    /// 会话 ID。
+    pub session_id: String,
+    /// 会话级头部（title/ended_at/injectable 快照）。
+    pub header: SessionHeader,
+    /// 会话创建时间（epoch 毫秒；缺省 0 = 未知，由调用方兜底）。
+    pub created_at: i64,
+    /// 最后一条消息时间（epoch 毫秒；None = 无消息）。
+    pub last_message_at: Option<i64>,
+    /// 会话首条请求的输入 token（`tokens.input`；≈ 系统前缀基线——前端「压缩后
+    /// 上下文」估算的取数点，与分页加载窗口无关）。None = 无带用量消息。
+    pub first_request_tokens: Option<u64>,
+    /// 归档时间（epoch 毫秒；`None` = 未归档，ADR-061）。
+    ///
+    /// 归档 = 从主列表消失但数据完整保留的软删除窗口：可取消归档（置回 `None`），
+    /// 归档满 `storage.session_delete_after_days` 天后由保留任务物理删除。
+    pub archived_at: Option<i64>,
 }
 
 #[cfg(test)]
@@ -531,65 +506,90 @@ mod tests {
     }
 }
 
-/// 回忆窗口默认半径（命中前后各 N 条）。
-///
-/// 2026-09-29 输出治理：从 5 收紧为 2（默认窗口 11 条 → 5 条；工具层另有
-/// 半径上限 5，见 `agent::tool_registry::evolution_ops`）。
-pub const DEFAULT_WINDOW_RADIUS: i64 = 2;
+#[cfg(test)]
+mod model_selection_tests {
+    use super::*;
 
-/// 回忆命中（全文检索结果）。
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct RecallHit {
-    /// 来源会话。
-    pub session_id: String,
-    /// 消息序号（会话内 0 起始）。
-    pub seq: i64,
-    /// 消息 ID。
-    pub message_id: String,
-    /// 消息角色。
-    pub role: String,
-    /// 文本内容（user/assistant）。
-    pub text: String,
-    /// 相关度（BM25 分数取负，越大越相关）。
-    pub score: f64,
-}
+    fn cfg() -> crate::config::TianyanConfig {
+        let mut config = crate::config::TianyanConfig::default();
+        let provider: crate::config::ProviderConfig = serde_json::from_value(serde_json::json!({
+            "name": "ollama",
+            "endpoint": "http://localhost:11434",
+            "enabled": true,
+            "models": [
+                { "name": "glm", "reasoning_efforts": ["low", "high", "max"] },
+                { "name": "plain" }
+            ]
+        }))
+        .expect("构造测试 provider");
+        config.models.providers.push(provider);
+        let disabled: crate::config::ProviderConfig = serde_json::from_value(serde_json::json!({
+            "name": "offline",
+            "endpoint": "http://localhost:1",
+            "enabled": false,
+            "models": [{ "name": "glm" }]
+        }))
+        .expect("构造禁用 provider");
+        config.models.providers.push(disabled);
+        config
+    }
 
-/// 回忆窗口消息。
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct RecallMessage {
-    /// 来源会话。
-    pub session_id: String,
-    /// 消息序号。
-    pub seq: i64,
-    /// 消息 ID。
-    pub message_id: String,
-    /// 消息角色。
-    pub role: String,
-    /// 文本内容（user/assistant）。
-    pub text: String,
-    /// 工具文本（截断要点）。
-    pub tool_text: String,
-    /// 消息时间（epoch 毫秒）。
-    pub ts: i64,
-}
+    #[test]
+    fn valid_selection_is_normalized() {
+        let c = cfg();
+        let s = validate_model_selection(&c, "ollama", "glm", Some("max")).unwrap();
+        assert_eq!(s.provider, "ollama");
+        assert_eq!(s.model, "glm");
+        assert_eq!(s.thinking.as_deref(), Some("max"));
 
-/// 会话元数据（轻量列出，不加载消息）。
-#[derive(Debug, Clone)]
-pub struct SessionMeta {
-    /// 会话 ID。
-    pub session_id: String,
-    /// 会话级头部（title/ended_at/injectable 快照）。
-    pub header: SessionHeader,
-    /// 会话创建时间（epoch 毫秒；缺省 0 = 未知，由调用方兜底）。
-    pub created_at: i64,
-    /// 最后一条消息时间（epoch 毫秒；None = 无消息）。
-    pub last_message_at: Option<i64>,
-    /// 会话首条请求的输入 token（`tokens.input`；≈ 系统前缀基线——前端「压缩后
-    /// 上下文」估算的取数点，与分页加载窗口无关）。None = 无带用量消息。
-    pub first_request_tokens: Option<u64>,
-    /// 归档时间（epoch 毫秒；`None` = 未归档，ADR-061）。
-    ///
-    /// 归档 = 从主列表消失但数据完整保留的软删除窗口：可取消归档（置回 `None`），
-    /// 归档满 `storage.session_delete_after_days` 天后由保留任务物理删除。
-    pub archived_at: Option<i64>,
+        // off / 空串 / 空白 一律归一成 None（「不附加思考参数」）
+        for v in [Some("off"), Some(""), Some("  "), None] {
+            let s = validate_model_selection(&c, "ollama", "glm", v).unwrap();
+            assert_eq!(s.thinking, None, "thinking 归一：{v:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_or_disabled_provider_and_unknown_model() {
+        let c = cfg();
+        assert!(
+            validate_model_selection(&c, "nope", "glm", None)
+                .unwrap_err()
+                .is_invalid_input(),
+            "不存在的 provider 应拒"
+        );
+        assert!(
+            validate_model_selection(&c, "offline", "glm", None)
+                .unwrap_err()
+                .is_invalid_input(),
+            "未启用的 provider 应拒"
+        );
+        assert!(
+            validate_model_selection(&c, "ollama", "nope", None)
+                .unwrap_err()
+                .is_invalid_input(),
+            "provider 下不存在的模型应拒"
+        );
+    }
+
+    #[test]
+    fn rejects_undeclared_thinking_effort() {
+        let c = cfg();
+        assert!(
+            validate_model_selection(&c, "ollama", "glm", Some("ultra"))
+                .unwrap_err()
+                .is_invalid_input(),
+            "未声明的档位应拒"
+        );
+        assert!(
+            validate_model_selection(&c, "ollama", "plain", Some("high"))
+                .unwrap_err()
+                .is_invalid_input(),
+            "不支持思考的模型带了档位应拒"
+        );
+        assert!(
+            validate_model_selection(&c, "ollama", "plain", None).is_ok(),
+            "无思考模型 + 默认档位应放行"
+        );
+    }
 }

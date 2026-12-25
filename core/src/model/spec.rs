@@ -193,6 +193,21 @@ pub static BUILTIN_SPECS: &[BuiltinEntry] = &[
         advertise: false,
         reasoning_efforts: None,
     },
+    // 嵌入模型：此前未入表 → 每次启动对 text-embedding-v4 打「未匹配内置规格表」WARN。
+    // 阿里云百炼官方：单行最大输入 8,192 token，无输出（max_output_tokens = 0）；
+    // 维度（2048 / 1536 / …）是请求参数，不进规格。不进 chat 模型目录（advertise = false）。
+    BuiltinEntry {
+        provider_prefix: "bailian",
+        model_prefix: "text-embedding-v4",
+        spec: ModelSpec {
+            context_length: 8_192,
+            max_output_tokens: 0,
+            max_input_tokens: 8_192,
+        },
+        display_name: Some("Text Embedding v4"),
+        advertise: false,
+        reasoning_efforts: None,
+    },
 ];
 
 /// 在内置规格表中查找条目。
@@ -455,6 +470,22 @@ mod tests {
         assert!(builtin_spec("deepseek", "deepseek-chat").is_none());
         assert!(builtin_spec("openai", "gpt-3.5-turbo").is_none());
         assert!(builtin_spec("unknown-provider", "totally-unknown-model").is_none());
+    }
+
+    /// text-embedding-v4 入表（2026-12-25）：此前未匹配 → 启动对每个 embedding 模型打
+    /// 「未匹配内置规格表」WARN（默认 32K/8K 恰好不是 embedding 的真实规格）。
+    #[test]
+    fn test_builtin_text_embedding_v4() {
+        let spec = builtin_spec("bailian", "text-embedding-v4").unwrap();
+        assert_eq!(spec.context_length, 8_192);
+        assert_eq!(spec.max_input_tokens, 8_192);
+        assert_eq!(spec.max_output_tokens, 0, "嵌入模型无输出");
+        // 网关 provider 挂同名模型也能命中（第三级兜底）
+        assert!(builtin_spec("opencode", "text-embedding-v4").is_some());
+        // 不进 chat 模型目录（advertise = false）
+        assert!(!builtin_catalog_models("bailian")
+            .iter()
+            .any(|m| m.name == "text-embedding-v4"));
     }
 
     #[test]

@@ -192,30 +192,6 @@ fn classify_connection_error(e: &tianyan::TianyanError) -> String {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_classify_connection_error_uses_semantic_predicates() {
-        // ADR-014：消费端按语义谓词分类（不做消息文本匹配）
-        assert_eq!(
-            classify_connection_error(&tianyan::TianyanError::permission("model: 401")),
-            "API 密钥无效或已过期"
-        );
-        assert_eq!(
-            classify_connection_error(&tianyan::TianyanError::not_found("model: 404")),
-            "模型不存在，请检查模型名称"
-        );
-        assert_eq!(
-            classify_connection_error(&tianyan::TianyanError::timeout("model: timeout")),
-            "连接超时，请检查网络或 API 端点"
-        );
-        let other = tianyan::TianyanError::Custom("boom".to_string());
-        assert_eq!(classify_connection_error(&other), "连接失败: boom");
-    }
-}
-
 /// 数据目录搬迁请求体。
 #[derive(Debug, serde::Deserialize)]
 pub struct MigrateDataDirRequest {
@@ -273,4 +249,28 @@ pub async fn switch_model(
         .await
         .inspect_err(|e| error!("切换模型失败: {}", e))
         .map(Json)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_classify_connection_error_uses_semantic_predicates() {
+        // ADR-014：消费端按语义谓词分类（不做消息文本匹配）
+        assert_eq!(
+            classify_connection_error(&tianyan::TianyanError::permission("model: 401")),
+            "API 密钥无效或已过期"
+        );
+        assert_eq!(
+            classify_connection_error(&tianyan::TianyanError::not_found("model: 404")),
+            "模型不存在，请检查模型名称"
+        );
+        assert_eq!(
+            classify_connection_error(&tianyan::TianyanError::timeout("model: timeout")),
+            "连接超时，请检查网络或 API 端点"
+        );
+        let other = tianyan::TianyanError::Custom("boom".to_string());
+        assert_eq!(classify_connection_error(&other), "连接失败: boom");
+    }
 }

@@ -221,6 +221,24 @@ impl MockVfs {
             .push(entry);
     }
 
+    /// 在指定目录下添加**目录**条目（`is_directory = true`），可指定更新时间
+    /// （用于验证「GC 不把目录当过时规则」）。
+    pub fn add_directory_with_updated_at(
+        &self,
+        dir_uri: &TianyanUri,
+        entry_uri: &TianyanUri,
+        updated_at: chrono::DateTime<chrono::Utc>,
+    ) {
+        let mut entry = ContextEntry::new_directory(entry_uri.clone());
+        entry.metadata.updated_at = updated_at;
+        self.entries
+            .write()
+            .unwrap()
+            .entry(dir_uri.to_string())
+            .or_default()
+            .push(entry);
+    }
+
     /// 返回 move_entry 调用记录（(src, dst) 字符串对）。
     pub fn move_calls(&self) -> Vec<(String, String)> {
         self.moved.read().unwrap().clone()

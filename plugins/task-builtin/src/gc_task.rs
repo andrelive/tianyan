@@ -55,6 +55,12 @@ impl GcTask {
         let stale_threshold = Utc::now() - Duration::from_secs(self.rule_stale_days as u64 * 86400);
 
         for entry in &entries {
+            // 目录不是「规则」：`tianyan://agent/learned/archive` 这类目录也会被 `list`
+            // 返回，而 `move_entry` 不支持移动含子条目的目录 → 每轮 GC 一条 WARN 空转
+            // （2026-12-25 日志每 6h 一条）。跳过目录。
+            if entry.is_directory() {
+                continue;
+            }
             let metadata_updated = entry.metadata.updated_at;
             if metadata_updated >= stale_threshold {
                 continue;
@@ -330,6 +336,24 @@ mod tests {
 
         assert_eq!(stale, 0, "新规则不应计数");
         assert!(vfs.move_calls().is_empty(), "新规则不应被归档");
+    }
+
+    /// 回归：`learned` 下的目录（如 `agent/learned/archive`）不得被当「过时规则」归档
+    /// —— `move_entry` 不支持含子条目的目录，旧行为每轮 GC 一条 WARN 空转。
+    #[tokio::test]
+    async fn test_scan_learned_rules_skips_directories() {
+        let vfs = Arc::new(MockVfs::new());
+        vfs.add_directory_with_updated_at(
+            &AgentPath::Learned.uri(),
+            &learned_uri("archive"),
+            Utc::now() - ChronoDuration::days(102),
+        );
+
+        let ctx = make_context(vfs.clone());
+        let stale = GcTask::default().scan_learned_rules(&ctx).await.unwrap();
+
+        assert_eq!(stale, 0, "目录不是规则，不得计入过时");
+        assert!(vfs.move_calls().is_empty(), "目录不得被尝试归档");
     }
 
     // ── scan_memory ──────────────────────────────────────────────────

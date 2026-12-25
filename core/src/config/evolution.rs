@@ -6,8 +6,12 @@ fn default_true() -> bool {
     true
 }
 
+/// 默认 cron（每天 0:00）。**必须能被 `interval_from_cron` 换算**——旧默认
+/// `0 0 */24 * * *` 换算不了（`*/N` 只识别秒/分位）→ 每次启动一条「无法换算为
+/// 间隔…可从配置中删除该字段」WARN；而删掉字段后又回落同一个默认 → 告警永不
+/// 消失。`0 0 0 * * *`（每天 0 点）→ 24h 间隔（ADR-024 迁移语义）。
 fn default_cron() -> String {
-    "0 0 */24 * * *".to_string()
+    "0 0 0 * * *".to_string()
 }
 
 fn default_review_role() -> String {
@@ -74,7 +78,7 @@ mod tests {
     fn test_evolution_config_defaults() {
         let cfg = EvolutionConfig::default();
         assert!(cfg.enabled);
-        assert_eq!(cfg.cron, "0 0 */24 * * *");
+        assert_eq!(cfg.cron, "0 0 0 * * *");
         assert_eq!(cfg.review_role, "evolution_reviewer");
         assert_eq!(cfg.max_items_per_run, 200);
     }

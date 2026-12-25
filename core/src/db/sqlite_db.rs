@@ -387,6 +387,23 @@ const MIGRATIONS: &[(u32, &str)] = &[
         11,
         "UPDATE vfs_facts SET valid_from = updated_at WHERE valid_from IS NULL",
     ),
+    // v12：会话消息 `message_id` 去重（`idx_session_messages_msgid` 升级 UNIQUE 的前置）。
+    //
+    // `ensure_msgid_unique_index`（在迁移之后跑）遇存量重复只能降级回普通索引
+    // （保「服务起得来」）。实测 3 组 6 行重复（全为 role='tool' 的空占位、seq 相邻
+    // 的双写残留）：按 (session_id, message_id) 分组保留 seq 最小的一行、删其余。
+    // 去重后同一次启动里 ensure 即可把索引升成 UNIQUE。
+    (
+        12,
+        "DELETE FROM session_messages WHERE id IN ( \
+             SELECT id FROM ( \
+                 SELECT id, ROW_NUMBER() OVER ( \
+                     PARTITION BY session_id, message_id \
+                     ORDER BY seq ASC, id ASC \
+                 ) AS rn FROM session_messages \
+             ) WHERE rn > 1 \
+         )",
+    ),
 ];
 
 /// 应用 `MIGRATIONS` 里尚未执行的迁移，并记录版本。
@@ -1085,11 +1102,11 @@ mod lock_tests {
         );
     }
 
-    /// 存量若有重复 `message_id`（跨进程双写 / 同一毫秒内重启的历史脏数据），
-    /// 建唯一索引必然失败——**降级保留普通索引 + 告警，不让服务起不来**
-    /// （数据安全优先于索引完备；重复行需人工处理）。
+    /// 存量重复 `message_id`（跨进程双写 / 同一毫秒内重启的历史脏数据）——
+    /// v12 迁移先按 (session_id, message_id) 去重（保留 seq 最小一行），随后
+    /// `ensure_msgid_unique_index` 的 UNIQUE 索引就能建成（不再降级）。
     #[tokio::test]
-    async fn test_msgid_index_downgrades_on_existing_duplicates() {
+    async fn test_migration_v12_dedupes_message_ids_and_upgrades_index() {
         let db = SqliteDb::open_in_memory().unwrap();
         {
             let conn = db.lock().await;
@@ -1118,8 +1135,59 @@ mod lock_tests {
         }
         db.init_all_schemas()
             .await
-            .expect("存量重复不应让 schema 初始化失败（降级而非报错）");
+            .expect("存量重复应被 v12 去重后成功初始化");
         let conn = db.lock().await;
+        let sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'index' \
+                 AND name = 'idx_session_messages_msgid'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            sql.to_ascii_uppercase().contains("UNIQUE"),
+            "去重后索引应升级为 UNIQUE：{sql}"
+        );
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM session_messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 1, "重复行应只留一行");
+        let seq: i64 = conn
+            .query_row("SELECT seq FROM session_messages", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(seq, 0, "保留 seq 最小的一行");
+    }
+
+    /// `ensure_msgid_unique_index` 自己的降级分支（直接调用、不经 v12 去重）：
+    /// 仍有重复时降级保留普通索引 + 不改数据，不让服务起不来。
+    #[tokio::test]
+    async fn test_ensure_msgid_unique_index_downgrades_on_duplicates() {
+        let db = SqliteDb::open_in_memory().unwrap();
+        let conn = db.lock().await;
+        conn.execute_batch(
+            "CREATE TABLE session_messages (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                session_id    TEXT    NOT NULL,
+                seq           INTEGER NOT NULL,
+                message_id    TEXT    NOT NULL,
+                role          TEXT    NOT NULL,
+                text          TEXT    NOT NULL DEFAULT '',
+                tool_text     TEXT    NOT NULL DEFAULT '',
+                tokens        INTEGER NOT NULL DEFAULT 0,
+                ts            INTEGER NOT NULL,
+                content_parts TEXT    NOT NULL DEFAULT '',
+                recorded_at   TEXT    NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE INDEX idx_session_messages_msgid
+                ON session_messages(session_id, message_id);
+            INSERT INTO session_messages (session_id, seq, message_id, role, ts)
+                VALUES ('s1', 0, 'dup', 'user', 1);
+            INSERT INTO session_messages (session_id, seq, message_id, role, ts)
+                VALUES ('s1', 1, 'dup', 'user', 2);",
+        )
+        .unwrap();
+        ensure_msgid_unique_index(&conn).expect("应降级而不是报错");
         let sql: String = conn
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE type = 'index' \
@@ -1132,7 +1200,6 @@ mod lock_tests {
             !sql.to_ascii_uppercase().contains("UNIQUE"),
             "有重复行时应降级为普通索引：{sql}"
         );
-        // 数据仍在（降级不删数据）
         let count: i64 = conn
             .query_row("SELECT COUNT(*) FROM session_messages", [], |r| r.get(0))
             .unwrap();

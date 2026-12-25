@@ -91,6 +91,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `.\scripts\test.ps1 lint` 全绿。
 
 ### Fixed
+- **1.101 clippy `items_after_test_module`（3 文件）**：`core/src/agent/tool_params.rs`、
+  `core/src/session/types.rs`（`mod tests` 与 `mod model_selection_tests`）、
+  `server/src/api/config/handlers.rs` 的测试模块之后还有 items → 测试模块整块移到文件末尾。
+  由 CI 的 `rust-toolchain@stable` 拉 1.101（ 12-22 发布）暴露，本地 1.100 看不到。
+- **会话消息 `message_id` 重复（迁移 v12 去重）**：存量 3 组 6 行重复（role='tool' 空
+  占位、seq 相邻）让 `idx_session_messages_msgid` 的 UNIQUE 升级失败（每次启动 2 条 WARN
+  + `find_seq` 不确定）。v12 按 `(session_id, message_id)` 分组保留 `seq` 最小一行、
+  删其余；同次启动 `ensure_msgid_unique_index` 即可升成 UNIQUE。
+- **GC 把 `agent/learned/archive` 目录当「过时规则」**：`scan_learned_rules` 不过滤
+  `is_directory` → `move_entry` 不支持含子条目目录，每 6h 一条 WARN 空转。跳过目录。
+- **`default_cron` 换算不了 → 每次启动 WARN**：旧默认 `0 0 */24 * * *` 不在
+  `interval_from_cron` 的可换算模式里（`*/N` 只认秒/分位），提示「可从配置中删除该字段」
+  而删掉字段又回落同一默认值 → 告警永不消失。默认改 `0 0 0 * * *`（每天 0 点 → 24h）。
+- **`text-embedding-v4` 未入内置规格表**：`bailian / text-embedding-v4` 入表
+  （8,192 输入 / 无输出 / advertise=false，阿里云百炼官方口径）——不再对 embedding
+  模型打「未匹配内置规格表，使用默认 32K/8K」WARN。
+- **GUI ```sql 代码块未注册语言**：启动时把 `sql` 注册为 plain 语言（无语法，走
+  build_inert）→ 不再打 `SyntaxHighlighter init failed … language "sql" is not
+  registered` WARN（组件库内置 tree-sitter 语言 13 种里无 sql）。
 - **自审 `VERDICT: FAIL` 被判成 Pass**：`plugins/policy-review/src/judge.rs` 的
   `parse_judgment` 先判 `PASS`、再判 `NEEDS_CHANGES`，`FAIL` 落进 else 分支
   （`exit_code == 0` → `Pass`），而生产调用点 `LlmTaskReviewer::review` 恒传

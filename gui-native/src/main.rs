@@ -1313,6 +1313,15 @@ fn main() {
     let app = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets::new(""));
     app.run(move |cx| {
         gpui_kit::init(cx);
+        // markdown 代码块写 ```sql 时，组件库的高亮器在 `LanguageRegistry` 里查不到
+        // "sql" → 启动日志一条 WARN（`SyntaxHighlighter init failed, fallback to use
+        // 'text'`）+ 回退纯文本。组件库内置 tree-sitter 语言（rust/json/… 13 种）里
+        // 没有 sql；注册一个**无语法**的 plain 语言即可：`language("sql")` 有配置 →
+        // 不再告警，`has_parser` 为 false → 走 build_inert（与 text 回退等价）。
+        gpui_kit::component::highlighter::LanguageRegistry::singleton().register(
+            "sql",
+            &gpui_kit::component::highlighter::LanguageConfig::plain("sql"),
+        );
         // 应用上次选的外观。组件库内部控件（Input / Textarea / 按钮）走它自己的
         // `ThemeMode`，不一起切就会出现「天演是羊皮纸、输入框还是深灰」。
         let theme = load_theme_pref();
